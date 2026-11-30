@@ -511,7 +511,7 @@ pub(crate) async fn fake_responses(
 
 /// The fake upstream serves both provider URL layouts:
 /// OpenDesign under `/v1/...` and DeepSeek under `/chat/completions`,
-/// `/responses`, `/anthropic/v1/messages` (spec 2.0).
+/// `/responses`, `/anthropic/v1/messages`.
 pub(crate) async fn start_upstream() -> (String, Recorder) {
     let rec = Recorder::default();
     let app = Router::new()
@@ -777,7 +777,7 @@ pub(crate) const MESSAGES_SSE_UPSTREAM_ERROR: &str = concat!(
 );
 
 /// DeepSeek's Anthropic-compatible stream: `cache_creation_input_tokens` is
-/// flat (spec 2.0 / 2.3) instead of OpenDesign's nested `cache_creation`.
+/// flat instead of OpenDesign's nested `cache_creation`.
 pub(crate) const DS_MESSAGES_SSE: &str = concat!(
     "event: message_start\n",
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ds\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"deepseek-flash\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":21,\"output_tokens\":1,\"cache_read_input_tokens\":4,\"cache_creation_input_tokens\":7}}}\n\n",

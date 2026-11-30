@@ -1,16 +1,11 @@
 //! Fails when authored text contains non-Latin scripts.
 //!
-//! AGENTS.md requires every authored string in this repository to be English.
-//! This check walks `git ls-files`, skips binaries, the licence text and the
-//! localized artifacts allowed by the policy (`README.<tag>.md`,
-//! `docs/<tag>/…`, where `<tag>` must be one of [`LOCALIZED_TAGS`]), and
-//! reports characters from Cyrillic, Hebrew, Arabic, Devanagari, Thai, Kana,
-//! CJK and Hangul ranges.
-//!
-//! A line carrying the marker `i18n-ignore` is skipped; use it only for data
-//! that must stay byte-faithful (upstream payload fixtures).
-//!
-//! Run it with `make lang`; CI runs the same command.
+//! AGENTS.md requires every authored string to be English. This check walks
+//! `git ls-files`, skips binaries, the licence and the localized artifacts
+//! named in [`LOCALIZED_TAGS`], and reports Cyrillic, Hebrew, Arabic,
+//! Devanagari, Thai, Kana, CJK and Hangul characters. A line carrying
+//! `i18n-ignore` is skipped; use it only for byte-faithful upstream fixtures.
+//! `make lang` runs it.
 
 use std::process::ExitCode;
 

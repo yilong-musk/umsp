@@ -1,13 +1,8 @@
 //! In-memory Prometheus metrics.
 //!
-//! Everything is aggregated from the same [`RequestRecord`] that the ledger
-//! writes, in [`crate::server::AppState::finish_request`]: one ledger row and
-//! one metrics observation per finished request, so `/metrics` counters and
-//! `umsp usage` can never drift apart.
-//!
-//! Labels are deliberately low-cardinality: `provider`, upstream `model`,
-//! `protocol`, HTTP `status`, `stream`, token `direction`, error `code` and
-//! circuit `provider`. No request id, client key or client name is exported.
+//! Aggregated from the same [`RequestRecord`] the ledger writes, so `/metrics`
+//! counters and `umsp usage` cannot drift apart. Labels are low-cardinality by
+//! design: no request id, client key or client name is ever exported.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

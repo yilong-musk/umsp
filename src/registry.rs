@@ -61,16 +61,11 @@ pub fn model_payload(m: &Model) -> Value {
 }
 
 /// Gateway metadata envelope for consumers that auto-fill model parameters
-/// from the list itself (cc-switch reads entry-level `meta` / `info.meta`,
-/// PR #9304). Derived only from the logical model card — never any provider
-/// or backend data. The flat top-level fields stay byte-identical for
-/// existing readers (Hermes reads `context_length` / `max_completion_tokens`
-/// directly); `meta` restates them under the names those consumers parse.
+/// from the list itself (cc-switch reads entry-level `meta` / `info.meta`).
+/// Derived only from the logical model card; see `docs/model-routing.md`.
 ///
-/// Honesty rules: numbers are emitted only when published (media cards carry
-/// no token context); `vision_source` is asserted only for `vision: true`,
-/// so a `false` without a confirmed source keeps consumers fail-open instead
-/// of closing the image path on an unconfirmed text-only guess.
+/// Numbers are emitted only when published, and `vision_source` only for
+/// `vision: true` so an unconfirmed text-only guess stays fail-open.
 fn model_meta(m: &Model, view: &Model) -> Value {
     let has = |cap: &str| m.capabilities.iter().any(|c| c == cap);
     let vision = has("vision");

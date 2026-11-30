@@ -1,13 +1,10 @@
 //! SSE side-scanning for streaming Chat Completions, Responses, and Messages.
 //!
-//! The gateway forwards upstream bytes verbatim (no buffering, no
-//! aggregation). This module only *observes* a copy of those bytes so the
-//! request ledger can record usage and so the gateway knows whether the
-//! upstream already sent the terminal marker.
-//!
-//! Framing delegates to [`crate::sse::LineFramer`] so multi-byte UTF-8
-//! characters and CRLF/CR/LF line endings split across chunk boundaries are
-//! handled consistently everywhere.
+//! Upstream bytes are forwarded verbatim; this module only *observes* a copy
+//! so the ledger can record usage and the gateway can tell whether the
+//! terminal marker already arrived. Framing delegates to
+//! [`crate::sse::LineFramer`], so split UTF-8 and CRLF/CR/LF boundaries behave
+//! the same everywhere.
 
 use serde_json::json;
 
@@ -153,15 +150,9 @@ fn handle_chat_line(
 /// OpenAI Responses stream patcher.
 ///
 /// OpenDesign only sends `data:` lines, while the Responses SSE spec pairs each
-/// event with an `event: <type>` line. This patcher forwards every upstream byte
-/// unchanged except for inserting the missing `event:` line in front of a
-/// `data:` line whose JSON carries a `type`. It also observes usage and the
-/// terminal `[DONE]` for the ledger.
-///
-/// Rules:
-/// - an `event:` line already present in the same event block is never duplicated;
-/// - `[DONE]`, comments, blank lines, other fields and their order are untouched;
-/// - wiring `emit_event_lines = false` makes this a pure pass-through.
+/// event with an `event: <type>` line. This patcher inserts the missing line in
+/// front of a `data:` payload that carries a `type`, and observes usage and the
+/// terminal `[DONE]` for the ledger. Everything else passes through untouched.
 #[derive(Debug)]
 pub struct ResponsesPatcher {
     emit_event_lines: bool,

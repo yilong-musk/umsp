@@ -474,15 +474,10 @@ pub(super) async fn proxy_stream(
 /// Forward upstream SSE bytes to the client while observing a copy for the
 /// ledger.
 ///
-/// Chat bytes are forwarded verbatim; Responses bytes gain `event:` lines where
-/// OpenDesign omitted them (toggled by `responses_emit_event_lines`).
-///
-/// - keep-alive comment every `keepalive` of upstream silence;
-/// - idle gaps longer than `idle` end the stream with a protocol-native error;
-/// - a client disconnect drops the receiver, which this task notices through
-///   `tx.closed()`/send failure, then dropping the upstream response cancels
-///   the upstream request;
-/// - `[DONE]` is passed through untouched and never synthesized twice.
+/// Bytes are forwarded verbatim except for the Responses `event:` lines
+/// OpenDesign omits. Keep-alive comments fill silence, idle gaps end the
+/// stream with a protocol-native error, and a client disconnect cancels the
+/// upstream request. See `docs/protocols.md` for the full streaming rules.
 pub(super) enum PumpObserver {
     Native(stream::Observer),
     Bridge(Box<crate::translate::StreamBridge>),

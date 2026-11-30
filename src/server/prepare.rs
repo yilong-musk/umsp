@@ -155,15 +155,8 @@ pub(super) async fn auth_middleware(
 }
 
 /// The output tokens a request may produce, which is what a token budget
-/// reserves.
-///
-/// - The cap is the protocol's field: `max_completion_tokens` / `max_tokens`
-///   (Chat, the larger one — upstreams honour either), `max_output_tokens`
-///   (Responses), `max_tokens` (Messages). A float is rounded up.
-/// - Without a usable cap the upstream applies its own default, so the
-///   model's `max_completion_tokens` is reserved instead; a client cap above
-///   it is clamped to it.
-/// - Chat `n` asks for that many choices, each up to the cap.
+/// reserves. Without a usable cap the model's own limit is used, and a
+/// client cap above it is clamped to it. Chat `n` multiplies the cap.
 fn requested_output_cap(protocol: Protocol, payload: &Value, model_max: u64) -> u64 {
     let field = |key: &str| payload.get(key).and_then(positive_token_count);
     let cap = match protocol {
