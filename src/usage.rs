@@ -1,4 +1,4 @@
-//! Usage extraction and the per-request JSONL ledger (spec 4.2).
+//! Usage extraction and the per-request JSONL ledger.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -65,7 +65,7 @@ impl Usage {
         })
     }
 
-    /// Extract from an OpenAI Responses payload (spec 2.0).
+    /// Extract from an OpenAI Responses payload.
     ///
     /// Accepts both shapes because the same fields appear in two places:
     /// - non-streaming: top-level `usage`;
@@ -111,7 +111,7 @@ impl Usage {
         })
     }
     /// Extract from an Anthropic Messages payload: the top-level `usage`
-    /// object of a non-streaming message (spec 2.3 / 2.0).
+    /// object of a non-streaming message.
     pub fn from_messages(json: &Value) -> Option<Self> {
         MessagesUsageFields::parse(json.get("usage")?).to_usage()
     }
@@ -146,7 +146,7 @@ impl MessagesUsageFields {
         }
         let num = |key: &str| usage.get(key).and_then(Value::as_u64);
         // Cache creation has two shapes: DS flattens it, OD nests it under
-        // `cache_creation` with a 5m/1h split (spec 2.0).
+        // `cache_creation` with a 5m/1h split.
         let cache_creation_tokens = num("cache_creation_input_tokens").or_else(|| {
             usage
                 .get("cache_creation")

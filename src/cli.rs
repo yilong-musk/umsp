@@ -1,5 +1,5 @@
 //! Command-line surface. Every leaf command exists in `-h`; `logs` and
-//! `completion` are functional but intentionally small in M0.
+//! `completion` are intentionally small.
 
 use std::path::PathBuf;
 
@@ -443,7 +443,7 @@ pub struct PruneArgs {
 pub struct ProbeArgs {
     #[arg(long)]
     pub provider: String,
-    /// chat (M0 only)
+    /// Protocol to probe: chat or responses (default: chat)
     #[arg(long, default_value = "chat")]
     pub protocol: String,
     /// Model id to probe with (default: first model of the provider)
@@ -455,12 +455,12 @@ pub struct ProbeArgs {
 pub struct CallArgs {
     #[arg(long)]
     pub model: String,
-    /// chat (M0 only)
+    /// Protocol for the direct call: chat only
     #[arg(long, default_value = "chat")]
     pub protocol: String,
     #[arg(long)]
     pub prompt: String,
-    /// Not implemented in M0
+    /// Request a stream (rejected: use the HTTP API for SSE)
     #[arg(long)]
     pub stream: bool,
 }

@@ -280,7 +280,7 @@ fn content_text(value: Option<&Value>) -> Option<String> {
 }
 
 /// Append the client's raw query string to an upstream URL (Claude Code sends
-/// `/v1/messages?beta=true`; spec 2.0 says keep query parameters as-is).
+/// `/v1/messages?beta=true`; query parameters are relayed as-is).
 pub fn append_query(url: String, query: Option<&str>) -> String {
     match query {
         Some(query) if !query.is_empty() => format!("{url}?{query}"),
@@ -288,8 +288,8 @@ pub fn append_query(url: String, query: Option<&str>) -> String {
     }
 }
 
-/// Rewrite `retry-after` HTTP-date values to integer seconds (spec 2.0:
-/// Anthropic clients require a number of seconds).
+/// Rewrite `retry-after` HTTP-date values to integer seconds: Anthropic
+/// clients require a number of seconds.
 pub fn normalize_retry_after(headers: &mut [(HeaderName, HeaderValue)]) {
     for (name, value) in headers.iter_mut() {
         if !name.as_str().eq_ignore_ascii_case("retry-after") {

@@ -203,7 +203,7 @@ impl Provider {
     ///
     /// OpenDesign answers 404 on it (the gateway turns that into a
     /// protocol-native 501); DeepSeek's Anthropic-compatible endpoint
-    /// implements it (spec 2.3). The capability rides the quirks tag because it
+    /// implements it. The capability rides the quirks tag because it
     /// is a provider behaviour, not a per-request setting.
     pub fn supports_count_tokens(&self) -> bool {
         self.quirks.as_deref() == Some("deepseek") && self.anthropic_base_url.is_some()
@@ -351,7 +351,7 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Environment overrides below CLI flags (spec 5.2): `UMSP_STATE_DIR`.
+    /// Environment overrides below CLI flags: `UMSP_STATE_DIR`.
     fn apply_env_overrides(&mut self) {
         if let Ok(dir) = std::env::var("UMSP_STATE_DIR") {
             let dir = dir.trim();

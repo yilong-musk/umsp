@@ -1,4 +1,4 @@
-//! In-memory Prometheus metrics (spec 6.2).
+//! In-memory Prometheus metrics.
 //!
 //! Everything is aggregated from the same [`RequestRecord`] that the ledger
 //! writes, in [`crate::server::AppState::finish_request`]: one ledger row and
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::usage::RequestRecord;
 
-/// Latency buckets in seconds (spec 6.2 example, `+Inf` implied).
+/// Latency buckets in seconds (`+Inf` is implied).
 pub const DURATION_BUCKETS: [f64; 11] =
     [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0];
 

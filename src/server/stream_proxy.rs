@@ -344,7 +344,7 @@ pub(super) async fn proxy_stream(
     let status = stream.status;
 
     // Upstream failed before the stream started: relay status, body and key
-    // headers verbatim, never as SSE (spec 2.0 / 8.3).
+    // headers verbatim, never as SSE.
     if !(200..300).contains(&status) {
         let upstream_request_id = stream.upstream_request_id;
         let body = match stream.response.bytes().await {
@@ -475,7 +475,7 @@ pub(super) async fn proxy_stream(
 /// ledger.
 ///
 /// Chat bytes are forwarded verbatim; Responses bytes gain `event:` lines where
-/// OpenDesign omitted them (spec 2.2, toggled by `responses_emit_event_lines`).
+/// OpenDesign omitted them (toggled by `responses_emit_event_lines`).
 ///
 /// - keep-alive comment every `keepalive` of upstream silence;
 /// - idle gaps longer than `idle` end the stream with a protocol-native error;
@@ -633,7 +633,7 @@ pub(super) async fn pump_stream(
 
     if !disconnected {
         // Chat/Responses streams terminate with `data: [DONE]`. Anthropic
-        // Messages never gets a synthesized `message_stop` (spec 2.3): an
+        // Messages never gets a synthesized `message_stop`: an
         // upstream that broke — or closed before `message_stop` — ends with a
         // protocol-native `error` event instead.
         let is_messages = matches!(protocol, StreamProtocol::Messages);

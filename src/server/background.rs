@@ -35,7 +35,7 @@ pub(super) async fn probe_provider_with_timeout(
         return cached;
     }
     // Balance-backed providers: check the balance first — an empty account is a
-    // definitive answer and must not burn a token (spec 6.1).
+    // definitive answer and must not burn a token.
     let mut balance_info: Option<Balance> = None;
     if adapter::for_provider(provider).health_poller() == HealthPoller::DeepSeekBalance {
         match deepseek_balance(state, provider).await {
@@ -143,7 +143,7 @@ pub(super) async fn probe_inference(
     }
 }
 
-// Background health (spec 3.4 / 6.1)
+// Background health
 /// How often an open DeepSeek circuit re-checks `/user/balance`.
 pub(super) const BALANCE_INTERVAL: Duration = Duration::from_secs(300);
 /// How often each provider's model list is re-read. A failed read keeps the
@@ -408,7 +408,7 @@ pub(super) async fn health_tick_provider(
     updated_grok_user_id
 }
 
-/// Background circuit recovery and provider health (spec 3.4). DeepSeek gets a
+/// Background circuit recovery and provider health. DeepSeek gets a
 /// balance check first; other open providers get a 1-token inference probe.
 ///
 /// Spawned by `serve` and aborted when serving stops; `JoinSet`s abort any

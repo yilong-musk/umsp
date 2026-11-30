@@ -556,7 +556,7 @@ pub(crate) async fn gateway_with(
     (build_router(state), upstream, rec)
 }
 
-/// Register the DeepSeek provider and its model next to OpenDesign (M4a).
+/// Register the DeepSeek provider and its model next to OpenDesign.
 pub(crate) fn add_deepseek(cfg: &mut Config, v1_url: &str) {
     let root = upstream_root(v1_url);
     cfg.providers.push(Provider {
@@ -725,7 +725,7 @@ pub(crate) async fn wait_records(dir: &Path, want: usize) -> Vec<RequestRecord> 
     store.read_since(chrono::Utc::now() - chrono::TimeDelta::minutes(5))
 }
 
-// M3: Anthropic Messages
+// Anthropic Messages
 /// A full Anthropic stream: `message_start` with usage, `ping`, thinking text +
 /// signature deltas, a `tool_use` block with `input_json_delta`, `message_delta`
 /// with the final output count and `message_stop`.
@@ -1008,7 +1008,7 @@ pub(crate) fn messages_post(body: Value, mode: &str) -> Request<Body> {
         .unwrap()
 }
 
-// M4b: fallback + circuit breaker
+// Fallback and circuit breaker
 /// Per-model scripted upstream: `plan[model]` is a queue of HTTP statuses
 /// (`200` = normal success) consumed in order; `hits` records every upstream
 /// model called, in order.

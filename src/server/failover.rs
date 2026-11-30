@@ -18,7 +18,7 @@ use super::handlers::DEFAULT_ANTHROPIC_VERSION;
 use super::log::{plog_fallback, plog_health, plog_route};
 use super::state::AppState;
 
-// Fallback planning and circuit accounting (spec 3.3 / 3.4)
+// Fallback planning and circuit accounting
 /// One candidate upstream for a request: a logical model served through one
 /// provider/upstream pair.
 #[derive(Debug, Clone)]
@@ -47,7 +47,7 @@ pub(super) enum AttemptResult {
 }
 
 impl AttemptResult {
-    /// Whether switching to a fallback may help (spec 3.3: connection error,
+    /// Whether switching to a fallback may help (connection error,
     /// timeout, 429, 5xx, 402). A circuit-open primary is also retryable *via a
     /// fallback* — the fallback itself is never attempted twice.
     pub(super) fn retryable(&self) -> bool {
@@ -236,7 +236,7 @@ pub(super) fn attempt_payload(
     (payload, applied)
 }
 
-/// Feed one upstream status into the provider's circuit (spec 3.4).
+/// Feed one upstream status into the provider's circuit.
 ///
 /// `probe_gen` is `Some(generation)` when this attempt held the single
 /// half-open probe slot. A non-retryable client error on a probe proves the
@@ -327,7 +327,7 @@ pub(super) fn note_circuit_result(
 }
 
 /// Connection error / timeout: a retryable failure that counts toward the
-/// circuit (spec 3.4).
+/// circuit.
 pub(super) fn note_circuit_error(state: &AppState, target: &AttemptTarget, err: &ProxyError) {
     if matches!(err, ProxyError::Auth(_)) {
         let cooldown = state.circuits().config().auth_cooldown;

@@ -87,7 +87,7 @@ pub fn gateway_error(status: StatusCode, code: &str, message: &str, request_id: 
     resp
 }
 
-/// Anthropic Messages error shape (spec 2.0): `{"type":"error","error":{"type","message"}}`.
+/// Anthropic Messages error shape: `{"type":"error","error":{"type","message"}}`.
 ///
 /// `error_type` is an Anthropic error type (`not_supported_error`,
 /// `authentication_error`, ...). `code` becomes `X-UMSP-Code` for scripts.
@@ -125,7 +125,7 @@ pub(super) fn messages_error_type(status: StatusCode) -> &'static str {
 }
 
 /// A gateway-originated error in the protocol's native shape: OpenAI for
-/// Chat/Responses, Anthropic for Messages (spec 2.0, errors).
+/// Chat/Responses, Anthropic for Messages.
 pub fn protocol_gateway_error(
     protocol: &str,
     status: StatusCode,
@@ -157,8 +157,7 @@ pub(super) fn no_backend_response(protocol: &str, model_id: &str, request_id: &s
     )
 }
 
-/// Protocol-native 503 for a circuit-open provider that has no usable fallback
-/// (spec 3.4).
+/// Protocol-native 503 for a circuit-open provider without a usable fallback.
 pub(super) fn circuit_open_response(protocol: &str, request_id: &str) -> Response {
     protocol_gateway_error(
         protocol,

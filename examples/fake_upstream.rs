@@ -1,4 +1,4 @@
-//! Fake upstream used by the load test (spec 8.4). Not part of the binary.
+//! Fake upstream used by the load test. Not part of the binary.
 //!
 //! ```text
 //! cargo run --release --example fake_upstream -- \

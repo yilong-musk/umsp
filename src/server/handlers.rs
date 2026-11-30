@@ -72,9 +72,9 @@ pub(super) fn visible_models(cfg: &Config, client: Option<&str>, payload: &Value
     json!({ "object": "list", "data": data })
 }
 
-/// Admin endpoints (`/healthz`, `/metrics`, `/catalog/refresh`) answer loopback peers only
-/// (spec 6.2 / 8.5). A request with no `ConnectInfo` never crossed a socket —
-/// the in-process router used by tests — so it is allowed.
+/// Admin endpoints (`/healthz`, `/metrics`, `/catalog/refresh`) answer loopback
+/// peers only. A request with no `ConnectInfo` never crossed a socket (the
+/// in-process router used by tests), so it is allowed.
 pub(super) async fn admin_loopback_guard(req: Request, next: Next) -> Response {
     match req.extensions().get::<ConnectInfo<SocketAddr>>() {
         Some(ConnectInfo(addr)) if !addr.ip().is_loopback() => loopback_only_response(),
@@ -186,7 +186,7 @@ pub(super) async fn healthz_handler(
         .expect("valid response")
 }
 
-/// `GET /metrics` — Prometheus text exposition (spec 6.2). Loopback only, no
+/// `GET /metrics` — Prometheus text exposition. Loopback only, no
 /// client key required, never triggers an upstream request.
 pub(super) async fn metrics_handler(State(state): State<AppState>) -> Response {
     let cfg = state.cfg();
@@ -252,8 +252,7 @@ pub(super) async fn chat_handler(State(state): State<AppState>, req: Request) ->
 }
 
 /// `POST /v1/responses` — OpenAI Responses (OD provider, non-streaming and
-/// streaming). Only `model` is rewritten; every other field is relayed as-is
-/// (spec 2.2).
+/// streaming). Only `model` is rewritten; every other field is relayed as-is.
 pub(super) async fn responses_handler(State(state): State<AppState>, req: Request) -> Response {
     let prepared = match prepare_request(&state, req, Protocol::Responses).await {
         Ok(prepared) => prepared,
@@ -284,7 +283,7 @@ pub(super) async fn responses_handler(State(state): State<AppState>, req: Reques
 }
 
 /// Default Anthropic API version injected when the client omits it; OD's
-/// `/v1/messages` rejects requests without one (spec 2.0 / 2.3).
+/// `/v1/messages` rejects requests without one.
 pub(super) const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub(super) fn with_default_anthropic_version(mut headers: HeaderMap) -> HeaderMap {
@@ -299,7 +298,7 @@ pub(super) fn with_default_anthropic_version(mut headers: HeaderMap) -> HeaderMa
 
 /// `POST /v1/messages` — Anthropic Messages (OD provider, non-streaming and
 /// streaming). Only `model` is rewritten; the query string, every header
-/// outside the deny list and every body field are relayed as-is (spec 2.3).
+/// outside the deny list and every body field are relayed as-is.
 pub(super) async fn messages_handler(State(state): State<AppState>, req: Request) -> Response {
     let mut prepared = match prepare_request(&state, req, Protocol::Messages).await {
         Ok(prepared) => prepared,
@@ -327,13 +326,13 @@ pub(super) async fn messages_handler(State(state): State<AppState>, req: Request
     .await
 }
 
-/// `POST /v1/messages/count_tokens` (spec 2.3).
+/// `POST /v1/messages/count_tokens`.
 ///
 /// DeepSeek's Anthropic-compatible endpoint implements it, so the request is
 /// proxied to `{anthropic_base_url}/v1/messages/count_tokens` and its answer
 /// (`{"input_tokens": N}`) relayed. OpenDesign 404s on it, so the gateway
 /// answers a protocol-native 501 instead of leaking that 404 — no upstream call
-/// and no ledger row in that case (the M2 `/v1/responses/*` 501 convention).
+/// and no ledger row in that case (the `/v1/responses/*` 501 convention).
 pub(super) async fn messages_count_tokens_handler(
     State(state): State<AppState>,
     req: Request,

@@ -24,7 +24,7 @@ config path globally.
 | `umsp client list\|add\|remove\|rotate\|update\|unbind` | Manage client keys (only SHA-256 stored); `list` shows the TOFU device binding and limits, `update` changes limits, `unbind` clears the binding |
 | `umsp key list\|add\|revoke\|unbind` | Compatibility alias for `client` |
 | `umsp usage summary\|by-client\|by-model\|by-protocol\|prune` | Aggregate the JSONL ledger |
-| `umsp probe --provider ID [--model ID]` | Send one minimal request (chat) to a provider |
+| `umsp probe --provider ID [--protocol chat\|responses] [--model ID]` | Send one minimal request (chat by default) to a provider |
 | `umsp call --model ID --prompt TEXT` | Call the upstream once directly (chat, non-streaming) |
 | `umsp logs tail [--lines N] [--follow]` | View the request ledger |
 | `umsp logs export --since 24h --out PATH` | Export the ledger |

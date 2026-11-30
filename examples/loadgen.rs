@@ -1,4 +1,4 @@
-//! Concurrency load generator for the load test (spec 8.4). Not part of the
+//! Concurrency load generator for the load test. Not part of the
 //! release binary; it speaks HTTP/1.1 over `std::net` so the test needs no
 //! extra crates.
 //!

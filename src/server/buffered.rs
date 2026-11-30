@@ -21,7 +21,7 @@ use super::state::AppState;
 /// Which non-streaming upstream call a handler is making.
 ///
 /// `MessagesCountTokens` rides the Messages protocol but has its own endpoint
-/// (`/v1/messages/count_tokens`) and its own usage shape (spec 2.3).
+/// (`/v1/messages/count_tokens`) and its own usage shape.
 #[derive(Debug, Clone)]
 pub(super) enum NonStreamCall {
     Chat,

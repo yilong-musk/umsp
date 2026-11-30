@@ -1,8 +1,8 @@
 //! Error type shared by CLI commands.
 //!
-//! Exit codes follow the spec (section 5.3):
+//! Exit codes:
 //!   0 success, 2 usage, 3 network/timeout, 4 upstream ban/limit/balance,
-//!   5 target missing, 6 circuit open, 10 other.
+//!   5 target missing, 6 circuit open, 10 other (see `docs/operations.md`).
 
 use std::fmt;
 

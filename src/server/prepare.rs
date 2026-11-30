@@ -354,7 +354,7 @@ pub(super) async fn prepare_request(
         .to_string();
 
     // A hard gateway rule, checked before routing so a bad status cannot leak
-    // through for an unknown model (spec 2.2): both upstreams are unreliable
+    // through for an unknown model: both upstreams are unreliable
     // for `previous_response_id` (OD 400s on a fake id, DS silently ignores it
     // and loses context), so the client must send the full input history.
     if protocol == Protocol::Responses

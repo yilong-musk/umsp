@@ -12,7 +12,7 @@ use umsp::server::{AppState, build_router};
 
 use crate::common::*;
 
-// M5: Prometheus /metrics
+// Prometheus /metrics
 fn metrics_request() -> Request<Body> {
     Request::builder()
         .uri("/metrics")
