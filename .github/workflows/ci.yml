@@ -25,7 +25,9 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: language check
-        run: cargo run --quiet --manifest-path tools/langcheck/Cargo.toml
+        run: |
+          cargo test --quiet --locked --manifest-path tools/langcheck/Cargo.toml
+          cargo run --quiet --locked --manifest-path tools/langcheck/Cargo.toml
       - name: cargo test
         run: cargo test --locked
 

@@ -21,8 +21,10 @@ test:
 	$(CARGO) test --locked
 
 # Authored text must stay English; see AGENTS.md §1.
+# The tool's own unit tests pin which paths are exempt from the check.
 lang:
-	$(CARGO) run --quiet --manifest-path tools/langcheck/Cargo.toml
+	$(CARGO) test --quiet --locked --manifest-path tools/langcheck/Cargo.toml
+	$(CARGO) run --quiet --locked --manifest-path tools/langcheck/Cargo.toml
 
 build:
 	./scripts/build-musl.sh
