@@ -93,8 +93,10 @@ these routes stay same-protocol passthrough.
 
 Limitations (intentionally not done):
 
-- **No budget / RPM / 429 budget rejection**, no multi-replica / Redis. Cross-protocol
-  translation runs only when the chosen provider does not speak the client's protocol.
+- **No RPM limit**, no multi-replica / Redis. A per-client token budget is available
+  ([configuration.md](configuration.md#client-limits)); a budgeted Chat stream always asks the
+  upstream for usage so the budget can be charged. Cross-protocol translation runs only when the
+  chosen provider does not speak the client's protocol.
 - For Chat / Responses streaming, the response-header timeout uses the global
   `stream_header_timeout_s` (default 300s); DS documentation recommends 600s (disconnect only if
   reasoning has not started for 10 minutes), so long-thinking tasks can raise it.

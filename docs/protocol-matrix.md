@@ -12,7 +12,7 @@ All three entry points share the same model registry and the same set of client 
 | reasoning | `reasoning` / `reasoning_content` | `reasoning` summary events | `thinking` / `redacted_thinking` blocks |
 | usage | `prompt/completion/total` | `input/output/total` | `input/output/cache_*` |
 | Error shape | OpenAI `error` | OpenAI `error` | `{"type":"error","error":{...}}` |
-| Upstream errors | passed through as-is | passed through as-is | passed through as-is |
+| Upstream errors | 4xx kept (redacted); auth, quota and 5xx mapped to gateway errors | same | same, in the Anthropic error shape |
 | Upstreams | OD + **DS** (non-streaming and streaming, byte-for-byte SSE) | OD + **DS** (OD gains `event:` lines, can be disabled; DS sends its own) | OD + **DS** (`count_tokens` DS 200 / OD 501) |
 
 ## Translation fidelity

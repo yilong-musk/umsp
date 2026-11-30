@@ -291,5 +291,5 @@ Now a single line is one `write_all` plus an in-process mutex. See
 - `cargo deny` has one documented exception: `RUSTSEC-2026-0543` (chrono marked unmaintained, no CVE,
   no security upgrade); replacing it with jiff/time touches timestamps in the ledger, CLI, and stream
   parsing, so it is a separate project.
-- Public ingress (Caddy/TLS), multi-replica/Redis, budget/RPM, and a UI are all out of scope for this
-  milestone.
+- Public ingress (Caddy/TLS), request-rate limiting (RPM), multi-replica/Redis, and a UI are not
+  implemented. Per-client token budgets are (see [configuration.md](configuration.md#client-limits)).
