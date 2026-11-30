@@ -7,10 +7,7 @@ use umsp::server::{AppState, build_router};
 
 use crate::common::*;
 
-// ---------------------------------------------------------------------------
 // Responses (M2)
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn responses_non_stream_relays_body_verbatim_and_records_usage() {
     let dir = temp_dir("resp-nonstream");

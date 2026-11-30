@@ -303,10 +303,7 @@ mod tests {
         assert_eq!(effective_max_tokens(&json!({})), None);
     }
 
-    // -----------------------------------------------------------------------
     // DeepSeek Chat (M4a)
-    // -----------------------------------------------------------------------
-
     fn ds_body() -> Value {
         json!({
             "model": "deepseek-flash",

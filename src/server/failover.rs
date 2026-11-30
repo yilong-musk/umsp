@@ -18,10 +18,7 @@ use super::handlers::DEFAULT_ANTHROPIC_VERSION;
 use super::log::{plog_fallback, plog_health, plog_route};
 use super::state::AppState;
 
-// ---------------------------------------------------------------------------
 // Fallback planning and circuit accounting (spec 3.3 / 3.4)
-// ---------------------------------------------------------------------------
-
 /// One candidate upstream for a request: a logical model served through one
 /// provider/upstream pair.
 #[derive(Debug, Clone)]

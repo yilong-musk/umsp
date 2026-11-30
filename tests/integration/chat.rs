@@ -9,10 +9,7 @@ use umsp::server::{AppState, build_router};
 
 use crate::common::*;
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn chat_proxy_applies_od_quirks_and_counts_usage() {
     let dir = temp_dir("chat");

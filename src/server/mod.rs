@@ -41,10 +41,7 @@ use prepare::auth_middleware;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// ---------------------------------------------------------------------------
 // Router
-// ---------------------------------------------------------------------------
-
 pub fn build_router(state: AppState) -> Router {
     // Model calls pass the per-client admission layer (concurrency) after auth.
     let model_calls = Router::new()

@@ -143,10 +143,7 @@ pub(super) async fn probe_inference(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Background health (spec 3.4 / 6.1)
-// ---------------------------------------------------------------------------
-
 /// How often an open DeepSeek circuit re-checks `/user/balance`.
 pub(super) const BALANCE_INTERVAL: Duration = Duration::from_secs(300);
 /// How often each provider's model list is re-read. A failed read keeps the

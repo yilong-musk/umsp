@@ -1,18 +1,11 @@
-//! Per-client admission for model calls: concurrency slots and the token
-//! budget reservation.
+//! Per-client admission for model calls: one concurrency slot and, for
+//! budgeted clients, one reservation. Runs after `auth_middleware` on the
+//! model-call routes only; `/v1/models` and `count_tokens` are exempt.
 //!
-//! Runs after `auth_middleware` on the model-call routes only (chat,
-//! responses, messages). `/v1/models` and `count_tokens` are cheap metadata
-//! calls that clients fire alongside a running stream, so they are exempt.
-//!
-//! The budget reservation needs the parsed body, so `prepare_request` makes
-//! it and parks it in the [`BudgetSlot`] this layer put on the request. The
-//! layer owns the slot and the concurrency permit and hands both to the
-//! response body: they are released when the body ends or is dropped. On a
-//! normal finish that is after the call's ledger row (and budget charge) has
-//! been written; when the client disconnects the body can go first, and the
-//! budget store's per-request record of the reservation is what the late
-//! ledger row is charged from.
+//! Both guards travel with the response body, so they are released when the
+//! body ends or is dropped. A disconnect can drop the body before the ledger
+//! row, which is why the budget store keeps the reservation by request id
+//! until the late row settles it.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};

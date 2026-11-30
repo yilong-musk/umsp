@@ -13,10 +13,7 @@ use crate::sessions::{SessionError, SessionStore};
 use crate::upstream::{self, forward_request_headers, relay_response_headers};
 use crate::usage::Usage;
 
-// ---------------------------------------------------------------------------
 // Proxy
-// ---------------------------------------------------------------------------
-
 /// Result of one upstream Chat Completions call.
 #[derive(Debug)]
 pub struct ChatOutcome {

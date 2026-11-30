@@ -1,25 +1,11 @@
 //! Provider selection and per-model stickiness.
 //!
-//! Selection reads in-memory capacity snapshots. It does not call upstreams.
-//! A missing or expired snapshot counts as "no data".
-//!
-//! Healthy providers are ordered in three classes:
-//!
-//! 1. Providers with a fresh usage window (`U`). Windows are compared by
-//!    remaining fraction only; a provider that does not report a window is
-//!    treated as having infinite remaining there. The comparison is
-//!    lexicographic over the sorted fractions, so the tightest window decides
-//!    first and the second-tightest breaks a tie.
-//! 2. Providers with neither a fresh usage window nor a usable balance (`X`).
-//! 3. Providers with a fresh, usable balance and no fresh usage window (`B`).
-//!
-//! Configuration order is the tie-break inside a class. A provider with a
-//! fresh usage window is never gated by a balance observation: usage wins.
-//!
-//! A model remembers at most one provider for five hours, measured from the
-//! moment the record was written. Later successes do not extend it. The record
-//! is replaced only when that provider can no longer take a request, or when
-//! the five hours have elapsed.
+//! Selection reads in-memory capacity snapshots and never calls upstreams;
+//! a missing or expired snapshot counts as "no data". Healthy providers are
+//! ordered U (fresh usage) > X (no data) > B (balance only), with U ranked by
+//! remaining fraction and configuration order as the final tie-break. The
+//! provider that serves a model sticks for [`PIN_TTL`]. The operator-facing
+//! rules are in `docs/model-routing.md` ("Capacity-aware selection").
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};

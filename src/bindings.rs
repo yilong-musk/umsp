@@ -1,22 +1,11 @@
 //! Client key device binding: trust-on-first-use (TOFU) on the source IP.
 //!
-//! A client key is created unbound. The first authenticated request binds it
-//! to that request's effective source IP; every later request must come from
-//! the same IP or it is rejected with `device_mismatch`. Bindings live in
-//! `{state_dir}/client-bindings.json` (not in config.toml: the data plane owns
-//! this state and must never rewrite the operator's config).
-//!
-//! Effective IP resolution: UMSP listens on loopback, so public requests
-//! arrive through the trusted reverse proxy with peer 127.0.0.1. The proxy
-//! sets `X-Forwarded-For` to the real client address; only the rightmost
-//! entry is trusted (anything left of it is client-supplied). XFF is ignored
-//! entirely for non-loopback peers. Requests with no socket peer at all (the
-//! in-process router used by tests) are treated as loopback.
-//!
-//! Recovery: `umsp client unbind <name>` clears a binding (next request
-//! re-binds), `umsp client rotate` clears it implicitly (new key, new
-//! identity). A binding that cannot be persisted fails the request closed:
-//! serving it would silently reset TOFU on the next restart.
+//! A key is bound by its first authenticated request and every later request
+//! must come from the same effective source IP. Bindings live in
+//! `{state_dir}/client-bindings.json` (the data plane owns this state and must
+//! never rewrite the operator's config). Effective IP resolution and the
+//! recovery commands are documented in `docs/configuration.md` ("Device
+//! binding"). A binding that cannot be persisted fails the request closed.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};

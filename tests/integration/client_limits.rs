@@ -10,10 +10,7 @@ use umsp::server::{AppState, build_router};
 
 use crate::common::*;
 
-// ---------------------------------------------------------------------------
 // Per-client limits: key expiry
-// ---------------------------------------------------------------------------
-
 /// Gateway whose only client is reshaped by `edit` before the router starts.
 async fn gateway_with_client(dir: &Path, edit: impl FnOnce(&mut Client)) -> (Router, Recorder) {
     let (upstream, rec) = start_upstream().await;
@@ -87,10 +84,7 @@ async fn malformed_expiry_fails_closed() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
-// ---------------------------------------------------------------------------
 // Per-client limits: concurrency
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn concurrency_limit_rejects_the_second_buffered_call() {
     let dir = temp_dir("limits-conc-buffered");
@@ -196,10 +190,7 @@ async fn unlimited_clients_are_not_throttled() {
     drop(streaming);
 }
 
-// ---------------------------------------------------------------------------
 // Per-client limits: token budget
-// ---------------------------------------------------------------------------
-
 fn capped_chat(max_tokens: u64) -> axum::http::Request<axum::body::Body> {
     post_body(
         json!({

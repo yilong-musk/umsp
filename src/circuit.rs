@@ -1,18 +1,11 @@
-//! Per-provider circuit breaker (spec 3.4).
+//! Per-provider circuit breaker.
 //!
-//! One in-memory state machine per provider, shared by every in-flight request:
-//!
-//! ```text
-//! closed --(5 retryable failures within 30s)--> open --(30s)--> half_open
-//!    ^             (402 DS: 10min, 401/402 OD: 5min)                |
-//!    +------------------ successful probe --------------------------+
-//! ```
-//!
-//! Only failures that are worth protecting the provider from count: `429`,
-//! `5xx`, connection errors and timeouts. `400`/`404`/`422` are client mistakes
-//! and never move the state machine. Auth (`401`) and balance (`402`) failures
-//! open the circuit immediately with a longer cooldown, because retrying them
-//! just burns time until the key/balance is fixed.
+//! One in-memory state machine per provider, shared by every in-flight
+//! request: `closed` --(5 retryable failures within 30s)--> `open` --(30s)-->
+//! `half_open`, and a successful probe returns to `closed`. Auth and balance
+//! failures open the circuit at once with a longer cooldown. `429`, `5xx`,
+//! connection errors and timeouts count; `400`/`404`/`422` never move the
+//! state. The operator-facing rules are in `docs/protocols.md`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

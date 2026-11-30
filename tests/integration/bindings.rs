@@ -9,10 +9,7 @@ use umsp::server::{AppState, build_router};
 
 use crate::common::*;
 
-// ---------------------------------------------------------------------------
 // Device binding (TOFU on source IP)
-// ---------------------------------------------------------------------------
-
 /// A chat request whose effective source IP is forced via XFF. The in-process
 /// router has no socket peer, so the auth layer treats it as loopback and
 /// trusts the proxy-supplied header — exactly the public reverse-proxy path.

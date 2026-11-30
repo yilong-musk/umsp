@@ -90,10 +90,7 @@ pub(crate) fn config(dir: &Path, upstream_url: String, max_body: usize) -> Confi
     }
 }
 
-// ---------------------------------------------------------------------------
 // Fake upstream
-// ---------------------------------------------------------------------------
-
 /// What the fake upstream saw on the wire (last request body + headers).
 #[derive(Clone, Default)]
 pub(crate) struct Recorder {
@@ -728,10 +725,7 @@ pub(crate) async fn wait_records(dir: &Path, want: usize) -> Vec<RequestRecord> 
     store.read_since(chrono::Utc::now() - chrono::TimeDelta::minutes(5))
 }
 
-// ---------------------------------------------------------------------------
 // M3: Anthropic Messages
-// ---------------------------------------------------------------------------
-
 /// A full Anthropic stream: `message_start` with usage, `ping`, thinking text +
 /// signature deltas, a `tool_use` block with `input_json_delta`, `message_delta`
 /// with the final output count and `message_stop`.
@@ -1014,10 +1008,7 @@ pub(crate) fn messages_post(body: Value, mode: &str) -> Request<Body> {
         .unwrap()
 }
 
-// ---------------------------------------------------------------------------
 // M4b: fallback + circuit breaker
-// ---------------------------------------------------------------------------
-
 /// Per-model scripted upstream: `plan[model]` is a queue of HTTP statuses
 /// (`200` = normal success) consumed in order; `hits` records every upstream
 /// model called, in order.

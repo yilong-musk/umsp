@@ -169,10 +169,7 @@ pub(super) fn circuit_open_response(protocol: &str, request_id: &str) -> Respons
     )
 }
 
-// ---------------------------------------------------------------------------
 // Client-facing surface: provider identity never leaves the gateway
-// ---------------------------------------------------------------------------
-
 /// Upstream headers a client may see.
 ///
 /// Only representation metadata and the neutral `retry-after` survive; vendor

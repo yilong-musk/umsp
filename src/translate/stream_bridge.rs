@@ -156,10 +156,7 @@ impl StreamBridge {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Upstream decoder -> StreamEvent IR
-// ---------------------------------------------------------------------------
-
 #[derive(Default)]
 struct PendingTool {
     id: String,
@@ -598,10 +595,7 @@ fn merge_usage(old: Usage, new: Usage) -> Usage {
     merged
 }
 
-// ---------------------------------------------------------------------------
 // Per-target StreamEncoder
-// ---------------------------------------------------------------------------
-
 struct EncoderCommon {
     model_id: String,
     response_id: String,
@@ -757,10 +751,7 @@ impl StreamEncoder {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Chat target encoder
-// ---------------------------------------------------------------------------
-
 #[derive(Default)]
 struct ChatEncoder {
     tool_open: bool,
@@ -933,10 +924,7 @@ fn write_chat_value_chunk(
     write_data_json(&payload, out);
 }
 
-// ---------------------------------------------------------------------------
 // Messages target encoder
-// ---------------------------------------------------------------------------
-
 #[derive(Default)]
 struct MessagesEncoder {
     started: bool,
@@ -1115,10 +1103,7 @@ impl MessagesEncoder {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Responses target encoder
-// ---------------------------------------------------------------------------
-
 struct ResponsesEncoder {
     emit_event_lines: bool,
     started: bool,
