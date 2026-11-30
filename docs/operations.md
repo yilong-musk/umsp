@@ -11,8 +11,8 @@ Day-two operations: HTTP surface, metrics, ledger, systemd, and diagnostics. For
 | HEAD | `/api/hello` | No | 204, Claude Code connection warm-up |
 | GET | `/v1/models` | Yes | Local registry, with flattened `context_length` / `max_completion_tokens` / `capabilities` / `display_name` plus a `meta` envelope for gateway-metadata consumers |
 | POST | `/v1/chat/completions` | Yes | Non-streaming forwarding + streaming SSE pass-through (`stream: true`, OD / DS) |
-| POST | `/v1/responses` | Yes | OpenAI Responses non-streaming + streaming (M2 OD, M4a DS) |
-| POST | `/v1/messages` | Yes | Anthropic Messages non-streaming + streaming (M3 OD, M4a DS; preserves `?beta=true`) |
+| POST | `/v1/responses` | Yes | OpenAI Responses non-streaming + streaming (OpenDesign and DeepSeek) |
+| POST | `/v1/messages` | Yes | Anthropic Messages non-streaming + streaming (OpenDesign and DeepSeek; preserves `?beta=true`) |
 | POST | `/v1/messages/count_tokens` | Yes | DS proxies to `{ds_anthropic}/v1/messages/count_tokens` (200); OD returns 501 `not_supported_error` (not forwarded) |
 | any | `/v1/responses/*` | Yes | `501 unsupported_endpoint`: `input_tokens`, `GET /{id}`, cancel, and input_items are not proxied |
 
@@ -20,7 +20,7 @@ Authentication accepts the Bearer scheme in the `Authorization` header, or the `
 (both values are the same client key); client keys are stored only as `sha256:<hex>` + prefix,
 comparison is constant-time, and plaintext never appears in logs.
 
-### Prometheus `/metrics` (M5)
+### Prometheus `/metrics`
 
 ```bash
 curl -s http://127.0.0.1:3460/metrics
@@ -81,7 +81,7 @@ upstream_request_id, client_disconnected, fallbacks, quirks
 - `client_ip` is the effective source IP resolved at auth time (proxy-aware);
   absent on pre-routing error rows and on rows written before device binding.
 - Each line is a single `write_all` (single-line atomic); under 50-way concurrent load no lines are
-  lost or interleaved (M5 regression test `concurrent_appends_never_merge_or_drop_lines`).
+  lost or interleaved (regression test `concurrent_appends_never_merge_or_drop_lines`).
 
 Accounting semantics of `fallbacks` and the provider fields:
 
@@ -125,7 +125,7 @@ umsp usage prune --before 30d        # equivalent form (mutually exclusive with 
 | 3 | Network/timeout |
 | 4 | Upstream banned/rate-limited/insufficient balance |
 | 5 | Target does not exist (model/provider/client) |
-| 6 | Circuit open (may be returned since M4) |
+| 6 | Circuit open |
 | 10 | Other (including `umsp check`/`doctor` validation failures) |
 
 In `--json` mode, failures also print one line to stdout:
@@ -241,7 +241,7 @@ number of tokens).
 
 ---
 
-## Measurements (M0, 2026-11-19, 2 vCPU / 2 GB cloud host)
+## Measurements (2026-11-19, 2 vCPU / 2 GB cloud host)
 
 | Metric | Measured |
 |---|---|
@@ -256,11 +256,11 @@ number of tokens).
 See `docs/internal/m0-verification.md` for build/test commands and full evidence.
 
 Known trade-off: the request body is read entirely into memory (limit 50 MiB), so handling a request
-near the limit peaks at about 57 MiB RSS; M1's streaming forwarding processes chunk by chunk.
+near the limit peaks at about 57 MiB RSS; streaming forwarding processes chunk by chunk.
 
 ---
 
-## Load and resources (M5, 2026-11-19)
+## Load and resources (2026-11-19)
 
 `bash scripts/load-test.sh` (self-hosted fake upstream + isolated config/state directories,
 automatically cleaned up afterwards) measured on a 2 vCPU / 2 GB cloud host:

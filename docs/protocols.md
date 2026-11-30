@@ -5,7 +5,7 @@ translates. This document collects the per-upstream behavior. See
 [protocol-matrix.md](protocol-matrix.md) for the field-by-field translation table and
 [quirks.md](quirks.md) for the quirk catalog.
 
-## OpenDesign quirks (implemented in M0)
+## OpenDesign quirks
 
 | Symptom | Handling |
 |---|---|
@@ -16,7 +16,7 @@ translates. This document collects the per-upstream behavior. See
 | `message.reasoning_details` | Keep as-is |
 | Unknown fields | Neither request nor response is rewritten (only `model` and the quirk fields above) |
 
-## DeepSeek official provider (M4a)
+## DeepSeek official provider
 
 `provider = "deepseek"`, `quirks = "deepseek"`: all three entry points share the same model ID
 (`deepseek-v4.1-flash`, alias `deepseek-flash`). DeepSeek lists all three protocols, so
@@ -131,7 +131,7 @@ inside the gateway.
   authenticated by client key) and can reveal provider names; after a streaming response has
   returned 200, error text embedded in upstream event bodies passes through as-is per protocol.
 
-## Streaming (SSE, M1)
+## Streaming (SSE)
 
 When `"stream": true`, the gateway no longer buffers or re-serializes:
 
@@ -161,7 +161,7 @@ When `"stream": true`, the gateway no longer buffers or re-serializes:
   `client_disconnected=true` (if it disconnects before even receiving upstream response headers,
   record a `status=499` `client_disconnected` line so the request is not lost).
 
-Limitations (M1 / Chat):
+Limitations (Chat):
 
 - Non-boolean `stream` (`"yes"`, `1`, `null`) is treated as `false` and normalized to `false` before
   forwarding (ledger `quirks` records `stream_non_boolean`): strict upstreams reject non-boolean
@@ -169,9 +169,9 @@ Limitations (M1 / Chat):
 - Request body compression is not supported (`Content-Encoding: gzip` is not handled);
 - Streaming responses are not gzip-compressed.
 
-## OpenAI Responses (M2)
+## OpenAI Responses
 
-`POST /v1/responses` serves OpenDesign and DeepSeek (M2 / M4a). The entire response body passes
+`POST /v1/responses` serves OpenDesign and DeepSeek. The entire response body passes
 through byte-for-byte by default.
 
 - **Request**: only `model` is rewritten (→ `model.upstream`). `input` (string / message array /
@@ -219,9 +219,9 @@ supports_websockets = false
 `base_url` must include `/v1` (Codex appends `/responses` itself); `supports_websockets = false`
 avoids Codex retrying WebSocket 5 times before falling back to HTTPS.
 
-## Anthropic Messages (M3)
+## Anthropic Messages
 
-`POST /v1/messages` serves OpenDesign and DeepSeek (M3 / M4a). Intended for Anthropic clients such
+`POST /v1/messages` serves OpenDesign and DeepSeek. Intended for Anthropic clients such
 as Claude Code. When the provider speaks Messages, the body is forwarded as-is; otherwise the
 gateway translates that attempt from a protocol the provider does speak.
 
