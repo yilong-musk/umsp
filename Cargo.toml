@@ -9,6 +9,11 @@ description = "UMSP — universal model service provider: one local binary, thre
 license = "MIT"
 repository = "https://github.com/yilong-musk/umsp"
 
+# The language gate is a workspace member so `cargo fmt --all` and
+# `cargo clippy --all-targets` cover it like the rest of the tree.
+[workspace]
+members = ["tools/langcheck"]
+
 [dependencies]
 axum = "0.8.9"
 base64 = "0.23.1"

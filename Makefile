@@ -15,16 +15,14 @@ fmt:
 	$(CARGO) fmt --all -- --check
 
 clippy:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
 test:
-	$(CARGO) test --locked
+	$(CARGO) test --workspace --locked
 
 # Authored text must stay English; see AGENTS.md §1.
-# The tool's own unit tests pin which paths are exempt from the check.
 lang:
-	$(CARGO) test --quiet --locked --manifest-path tools/langcheck/Cargo.toml
-	$(CARGO) run --quiet --locked --manifest-path tools/langcheck/Cargo.toml
+	$(CARGO) run --quiet --locked -p langcheck
 
 build:
 	./scripts/build-musl.sh

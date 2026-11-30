@@ -9,4 +9,3 @@
 /*.key
 *.tar.gz
 /logs/
-/tools/langcheck/target/

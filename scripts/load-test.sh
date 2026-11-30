@@ -20,7 +20,7 @@ WORK="${UMSP_LOAD_DIR:-$(mktemp -d -t umsp-load-XXXXXX)}"
 mkdir -p "$WORK"
 echo "{\"workdir\":\"$WORK\",\"gateway\":\"$GW_ADDR\",\"upstream\":\"$UP_ADDR\"}"
 
-cargo build --release --bins --examples >/dev/null
+cargo build --release --locked -p umsp --bins --examples >/dev/null
 
 cleanup() {
   [ -n "${GW_PID:-}" ] && kill "$GW_PID" 2>/dev/null || true
