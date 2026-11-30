@@ -398,19 +398,31 @@ async fn streaming_disconnect_before_headers_still_logs() {
     assert!(record.stream);
 }
 
+/// Wait until the fake upstream has recorded one request body.
+async fn wait_for_upstream(rec: &Recorder) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rec.seen.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the upstream never received the request"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn cancelled_buffered_request_still_writes_a_499_row() {
     let dir = temp_dir("buffered-cancel");
     let (app, _, rec) = gateway(&dir, 50 * 1024 * 1024).await;
 
-    // The client gives up while the upstream call is in flight: dropping the
-    // handler future is what a disconnect does to the request task.
-    let gave_up = tokio::time::timeout(
-        Duration::from_millis(100),
-        app.clone().oneshot(chat_request("slow")),
-    )
-    .await;
-    assert!(gave_up.is_err(), "the request must still be in flight");
+    // The client gives up while the upstream call is in flight: aborting the
+    // task drops the handler future, which is what a disconnect does to the
+    // request task. Wait for the upstream to receive the call first, so the
+    // cancellation cannot race the connect instead of happening mid-flight.
+    let request = tokio::spawn(app.clone().oneshot(chat_request("slow")));
+    wait_for_upstream(&rec).await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
 
     let record = wait_until(&dir, |r| r.client_disconnected, Duration::from_secs(5))
         .await
