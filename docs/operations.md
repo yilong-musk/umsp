@@ -291,5 +291,7 @@ Now a single line is one `write_all` plus an in-process mutex. See
 - `cargo deny` has one documented exception: `RUSTSEC-2026-0543` (chrono marked unmaintained, no CVE,
   no security upgrade); replacing it with jiff/time touches timestamps in the ledger, CLI, and stream
   parsing, so it is a separate project.
-- Public ingress (Caddy/TLS), request-rate limiting (RPM), multi-replica/Redis, and a UI are not
-  implemented. Per-client token budgets are (see [configuration.md](configuration.md#client-limits)).
+- The gateway does not terminate TLS or enforce request-rate limits (RPM); put it behind a reverse
+  proxy (see [device binding](configuration.md#device-binding-tofu) for the `X-Forwarded-For`
+  requirements). Multi-replica/Redis aggregation and a UI are not implemented. Per-client token
+  budgets are enforced (see [configuration.md](configuration.md#client-limits)).
