@@ -150,11 +150,11 @@ pub async fn probe_async(
 }
 
 pub fn run_probe(path: &Path, args: ProbeArgs, json: bool) -> Result<i32> {
-    // M0 only speaks Chat upstream, so refuse other protocols at the CLI boundary
-    // instead of sending a chat request labelled as something else.
-    if args.protocol != "chat" {
+    // Reject an unsupported protocol before reading config, so the error is a
+    // usage error rather than a misleading config failure.
+    if !matches!(args.protocol.as_str(), "chat" | "responses") {
         return Err(UmspError::usage(format!(
-            "protocol '{}' is not implemented in M0 (chat only)",
+            "protocol '{}' probes are not implemented (chat or responses)",
             args.protocol
         )));
     }
@@ -163,13 +163,13 @@ pub fn run_probe(path: &Path, args: ProbeArgs, json: bool) -> Result<i32> {
         &cfg,
         &crate::config::sessions_dir(path),
         &args.provider,
-        "chat",
+        &args.protocol,
         args.model.as_deref(),
     )?;
     let value = json!({
         "provider": report.provider,
         "model": report.model,
-        "protocol": "chat",
+        "protocol": args.protocol,
         "status": report.status,
         "latency_ms": report.latency_ms,
         "error": report.error,
@@ -202,12 +202,12 @@ pub fn run_probe(path: &Path, args: ProbeArgs, json: bool) -> Result<i32> {
 pub fn run_call(path: &Path, args: CallArgs, json: bool) -> Result<i32> {
     if args.stream {
         return Err(UmspError::usage(
-            "--stream is not implemented in M0 (SSE lands in M1); omit the flag",
+            "--stream is not supported by `umsp call`; omit the flag and use the HTTP API for SSE",
         ));
     }
     if args.protocol != "chat" {
         return Err(UmspError::usage(format!(
-            "protocol '{}' is not implemented in M0 (chat only)",
+            "protocol '{}' is not supported by `umsp call` (chat only)",
             args.protocol
         )));
     }
@@ -298,19 +298,34 @@ mod tests {
         }
     }
 
-    /// Non-chat probes must fail as a usage error *before* the config is read or
-    /// any upstream request is built: no network, no misleading `protocol` label.
+    /// An unsupported probe protocol must fail as a usage error *before* the
+    /// config is read: no network, no misleading `protocol` label.
     #[test]
-    fn probe_rejects_non_chat_protocol_before_touching_config() {
+    fn probe_rejects_unsupported_protocol_before_touching_config() {
+        let err = run_probe(
+            Path::new("/nonexistent/umsp/config.toml"),
+            probe_args("messages"),
+            true,
+        )
+        .expect_err("messages probe should be rejected");
+        assert_eq!(err.code, "USAGE");
+        assert_eq!(err.exit, crate::error::EXIT_USAGE);
+        assert!(err.message.contains("chat or responses"), "{}", err.message);
+    }
+
+    /// `responses` is a supported probe protocol: the usage gate lets it
+    /// through, so the failure is the provider lookup instead (the default
+    /// config has no `od`), not a protocol rejection.
+    #[test]
+    fn probe_allows_responses_past_the_usage_gate() {
         let err = run_probe(
             Path::new("/nonexistent/umsp/config.toml"),
             probe_args("responses"),
             true,
         )
-        .expect_err("non-chat probe should be rejected");
-        assert_eq!(err.code, "USAGE");
-        assert_eq!(err.exit, crate::error::EXIT_USAGE);
-        assert!(err.message.contains("chat only"), "{}", err.message);
+        .expect_err("the unknown provider must fail");
+        assert_eq!(err.code, "NOT_FOUND", "{}", err.message);
+        assert!(err.message.contains("provider 'od'"), "{}", err.message);
     }
 
     #[test]
@@ -328,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn call_rejects_stream_in_m0() {
+    fn call_rejects_stream() {
         let args = CallArgs {
             model: "od/deepseek-v4.1-flash".into(),
             protocol: "chat".into(),
@@ -336,7 +351,7 @@ mod tests {
             stream: true,
         };
         let err = run_call(Path::new("/nonexistent/umsp/config.toml"), args, true)
-            .expect_err("--stream should be rejected in M0");
+            .expect_err("--stream should be rejected");
         assert_eq!(err.code, "USAGE");
         assert!(err.message.contains("--stream"), "{}", err.message);
     }

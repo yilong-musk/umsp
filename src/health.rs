@@ -1,4 +1,4 @@
-//! Free provider health checks (spec 6.1): DeepSeek's balance endpoint.
+//! Free provider health checks: DeepSeek's balance endpoint.
 //!
 //! `GET https://api.deepseek.com/user/balance` costs no tokens and tells us
 //! whether a `402` is worth probing with real inference. The root URL has no

@@ -10,10 +10,10 @@ TARGET=x86_64-unknown-linux-musl
 
 if [[ "${SKIP_CHECKS:-0}" != "1" ]]; then
   cargo fmt --all -- --check
-  cargo clippy --all-targets -- -D warnings
-  cargo test --locked
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace --locked
 fi
-cargo build --release --locked --target "$TARGET"
+cargo build --release --locked -p umsp --target "$TARGET"
 
 size="$(wc -c < "target/${TARGET}/release/umsp" | tr -d ' ')"
 echo "binary:  ${size} bytes"

@@ -1,10 +1,27 @@
 //! Command-line surface. Every leaf command exists in `-h`; `logs` and
-//! `completion` are functional but intentionally small in M0.
+//! `completion` are intentionally small.
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use clap_complete::Shell;
+
+use crate::limits::MAX_CONCURRENCY_RANGE;
+
+fn concurrency_parser(value: &str) -> Result<u32, String> {
+    let limit: u32 = value
+        .parse()
+        .map_err(|_| format!("'{value}' is not a number"))?;
+    if MAX_CONCURRENCY_RANGE.contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(format!(
+            "must be between {} and {}",
+            MAX_CONCURRENCY_RANGE.start(),
+            MAX_CONCURRENCY_RANGE.end()
+        ))
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -324,7 +341,7 @@ pub struct ClientAddArgs {
     #[arg(long, value_name = "DURATION")]
     pub expires_in: Option<String>,
     /// Model calls allowed in flight at once, 1-9 (default: unlimited)
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=9))]
+    #[arg(long, value_name = "N", value_parser = concurrency_parser)]
     pub max_concurrency: Option<u32>,
     /// Total tokens the key may consume, never reset (default: no budget)
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..))]
@@ -344,7 +361,7 @@ pub struct ClientUpdateArgs {
     #[arg(
         long,
         value_name = "N",
-        value_parser = clap::value_parser!(u32).range(1..=9),
+        value_parser = concurrency_parser,
         conflicts_with = "no_concurrency_limit"
     )]
     pub max_concurrency: Option<u32>,
@@ -426,7 +443,7 @@ pub struct PruneArgs {
 pub struct ProbeArgs {
     #[arg(long)]
     pub provider: String,
-    /// chat (M0 only)
+    /// Protocol to probe: chat or responses (default: chat)
     #[arg(long, default_value = "chat")]
     pub protocol: String,
     /// Model id to probe with (default: first model of the provider)
@@ -438,12 +455,12 @@ pub struct ProbeArgs {
 pub struct CallArgs {
     #[arg(long)]
     pub model: String,
-    /// chat (M0 only)
+    /// Protocol for the direct call: chat only
     #[arg(long, default_value = "chat")]
     pub protocol: String,
     #[arg(long)]
     pub prompt: String,
-    /// Not implemented in M0
+    /// Request a stream (rejected: use the HTTP API for SSE)
     #[arg(long)]
     pub stream: bool,
 }

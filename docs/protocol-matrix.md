@@ -12,10 +12,8 @@ All three entry points share the same model registry and the same set of client 
 | reasoning | `reasoning` / `reasoning_content` | `reasoning` summary events | `thinking` / `redacted_thinking` blocks |
 | usage | `prompt/completion/total` | `input/output/total` | `input/output/cache_*` |
 | Error shape | OpenAI `error` | OpenAI `error` | `{"type":"error","error":{...}}` |
-| Upstream errors | passed through as-is | passed through as-is | passed through as-is |
-| M2 status | non-streaming ✅ / streaming ✅ (byte-for-byte SSE passthrough) | non-streaming ✅ / streaming ✅ (event lines added, can be disabled) | — |
-| M3 status | same as above (unchanged) | same as above (unchanged) | non-streaming ✅ / streaming ✅ (OD) |
-| M4a status | OD + **DS ✅** (DS request quirks: `reasoning_content` filled in, `reasoning_details` dropped, `user_id` injected) | OD + **DS ✅** (DS provides its own `event:` lines, no duplicates inserted; usage taken from `response.completed.response.usage`) | OD + **DS ✅** (`{ds_anthropic}/v1/messages`; `count_tokens` DS 200 / OD 501) |
+| Upstream errors | 4xx kept (redacted); auth, quota and 5xx mapped to gateway errors | same | same, in the Anthropic error shape |
+| Upstreams | OD + **DS** (non-streaming and streaming, byte-for-byte SSE) | OD + **DS** (OD gains `event:` lines, can be disabled; DS sends its own) | OD + **DS** (`count_tokens` DS 200 / OD 501) |
 
 ## Translation fidelity
 
@@ -43,7 +41,7 @@ lossy decision in the request's ledger `quirks` list.
   `dropped_parallel_tool_calls`.
 
 
-## DeepSeek (M4a) highlights
+## DeepSeek highlights
 
 - Paths: Chat `{ds}/chat/completions`, Responses `{ds}/responses`,
   Messages `{ds_anthropic}/v1/messages`, count_tokens
@@ -66,7 +64,7 @@ lossy decision in the request's ledger `quirks` list.
   circuit breaking: switch in backend list order (each backend at most once), and return
   503 `temporarily_unavailable` when the circuit is open.
 
-## Messages (M3) highlights
+## Messages highlights
 
 - Only `model` is rewritten; `system` arrays/strings, `cache_control`, `tools`/`tool_choice`,
   `thinking`, `output_config`, `context_management`, and unknown beta fields all pass through
@@ -79,7 +77,7 @@ lossy decision in the request's ledger `quirks` list.
   break/early close → `event: error` + `data`; 15s of silence → `event: ping` + `data`.
 - `POST /v1/messages/count_tokens` → `501 not_supported_error` (OD upstream returns 404, not forwarded).
 
-## Responses (M2) highlights
+## Responses highlights
 
 - Only `model` is rewritten; `input` / `instructions` / `tools` / `reasoning` / `store` etc.
   all pass through as-is, with no default values added.
@@ -127,6 +125,6 @@ struct Usage {
 - Chat: `usage.prompt_tokens` / `completion_tokens` / `prompt_tokens_details.cached_tokens` /
   `completion_tokens_details.reasoning_tokens`.
 - Responses: `usage.input_tokens` / `output_tokens` / `input_tokens_details.cached_tokens` /
-  `output_tokens_details.reasoning_tokens` (M2).
+  `output_tokens_details.reasoning_tokens`.
 - Messages: `usage.input_tokens` / `output_tokens` / `cache_read_input_tokens`;
-  cache creation supports both nested (OD `cache_creation.ephemeral_*`) and flat (DS `cache_creation_input_tokens`) forms (M3).
+  cache creation supports both nested (OD `cache_creation.ephemeral_*`) and flat (DS `cache_creation_input_tokens`) forms.

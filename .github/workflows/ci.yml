@@ -23,11 +23,11 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: language check
-        run: cargo run --quiet --manifest-path tools/langcheck/Cargo.toml
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
+      - name: language check
+        run: cargo run --quiet --locked -p langcheck
 
   deny:
     name: cargo deny (licenses, bans, sources, advisories)

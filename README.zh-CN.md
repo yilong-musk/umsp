@@ -72,12 +72,12 @@ curl -s http://127.0.0.1:3460/v1/chat/completions \
 客户端 key 采用首次使用信任（TOFU）设备绑定：新建的 key 未绑定，**第一个鉴权成功的请求**把它绑定到该请求的来源 IP。此后这把 key 的请求必须来自同一 IP，否则拒绝 `403 device_mismatch`（错误体不泄露已绑 IP）。绑定持久化在 `state_dir/client-bindings.json`，重启不丢。
 
 - 经反向代理时，真实客户端 IP 取可信回环代理写入的 `X-Forwarded-For` 最右一条，客户端伪造的条目被忽略；本机（回环）调用方绑定到 `127.0.0.1`。
-- `umsp client list` 显示每把 key 的绑定 IP；`umsp client unbind <名字>` 清除绑定（下次请求重新绑定——设备 IP 变化时用）；`rotate` 与 `remove` 自动清除。
+- `umsp client list` 显示每把 key 的绑定 IP；`umsp client unbind <name>` 清除绑定（下次请求重新绑定——设备 IP 变化时用）；`rotate` 与 `remove` 自动清除。
 - 同一 NAT 后的设备共享一个公网 IP，无法互相区分；按设备各发一把 key 用于审计与单独吊销。
 
 ### 客户端限额
 
-每把 key 可带可选限额，不设即不限。在 `umsp client add` 时设置，之后用 `umsp client update <名字>` 修改：
+每把 key 可带可选限额，不设即不限。在 `umsp client add` 时设置，之后用 `umsp client update <name>` 修改：
 
 - `--expires-in 30d`：到期后请求被拒绝，返回 `401 key_expired`（`update` 用 `--no-expiry` 取消过期）。
 - `--max-concurrency 1`：同时进行的模型调用最多 N 个（1-9），超出返回 `429 concurrency_limit`（`--no-concurrency-limit` 取消限制）。
@@ -124,7 +124,12 @@ allowed_protocols = ["chat", "responses", "messages"]
 - 上游密钥只放 `env`，`config.toml` 只写 `api_key_env` 变量名
 - 优先级：`--config` > `$UMSP_CONFIG` > `~/.config/umsp/config.toml`；
   `$UMSP_LISTEN`、`$UMSP_STATE_DIR`、`$UMSP_ENV_FILE` 可覆盖单项
-- `/v1/models` 一个逻辑模型一条，不暴露 provider。网关每 12 小时读取各 provider 的模型列表并按 id 去重。列表里带的上下文、输出上限、显示名和能力直接采用。上游给了多档上下文时，`context_lengths` 保留每一档，`context_length` 取最大的那档。上游没给的字段先用文档里的缺省值补，缺省值不会盖掉上游已经给的值；手写 `[[models]]` 只补这之后仍空着的字段。`umsp catalog refresh` 立刻重读。`allowed_models = ["*"]`（或留空）才会把这份完整列表给调用方。每个条目另带 `meta` 信封（cc-switch 等按列表自动补全参数的消费方读取）：同一份模型卡数据换成那些解析器认的字段名（`context_length`/`max_output_tokens`/模态/推理/工具），不含任何 provider 信息；平铺字段保持不变。
+- `/v1/models` 一个逻辑模型一条，不暴露 provider。网关每 12 小时读取各 provider
+  的模型列表并按 id 去重，列表里带的上下文、输出上限、显示名和能力直接采用，包括
+  上游给出的每一档上下文；只有一档时 `context_length` 就是它，有多档时取最大的那档。
+  上游没给的字段先用文档里的缺省值补，缺省值不会盖掉上游已经给的值。手写
+  `[[models]]` 只补这之后仍空着的字段。`umsp catalog refresh` 立刻重读。
+  `allowed_models = ["*"]`（或留空）才会把这份完整列表给调用方。
 - `provider add --vendor ID` 只收厂商 id 与 key；每次添加分配独立 id
 
 完整 schema、provider/model/client 管理与全部 CLI 示例见
@@ -163,9 +168,11 @@ umsp doctor [--online]                  # 诊断；--online 会花少量 token
 
 ## Grok 订阅
 
-`umsp provider add --vendor grok` 创建一个由设备码 OAuth 会话支撑的 provider，session 存在
-`~/.config/umsp/sessions/<id>.json`（0600），每个 provider id 一份；`umsp login <id>` 登录。
-`umsp provider add --vendor chatgpt` 走 Sign in with ChatGPT：浏览器回到 `127.0.0.1` 的 `/auth/callback`，用量打在 `https://api.openai.com/v1/responses`，每次请求 `store: false` 且必须流式。这台机器没有浏览器时，把回调端口用 SSH 转出去再打开登录链接。
+`umsp provider add --vendor grok` 创建一个由设备码 OAuth 会话支撑的 provider，会话文件在
+`{config_dir}/sessions/<id>.json`。`umsp provider add --vendor chatgpt` 走 Sign in with
+ChatGPT（`127.0.0.1` 上做 PKCE，用量打在 `https://api.openai.com/v1/responses`，
+`store: false` 且必须流式）。两种授权都不是 API key，两份会话也绝不共用 refresh token。
+`umsp login <id>` 让一个 provider 登录；`umsp logout <id>` 只删除那一个文件。
 
 > **实验性 / 账号风险。** Grok 走公开 CLI OAuth client 与 `cli-chat-proxy` 订阅端点，不是 xAI
 > 官方 API 集成：接口可能随时变化，也可能违反 xAI 服务条款（包括封号）。只在你愿意承担风险的
@@ -191,7 +198,7 @@ Messages 走 `https://token-plan.maas.qianwenaiapi.com/apps/anthropic`。
 `umsp provider add --vendor opencode-go` 走 OpenCode Go 订阅地址
 `https://opencode.ai/inference/go`，不是按量地址，也没有免费模型（免费模型在 OpenCode 外面会 403）。
 密钥是控制台的 API key，变量名 `OPENCODE_GO_API_KEY`。Chat 和 Responses 用 OpenAI 那条，
-Messages 用 `https://opencode.ai/inference/go/anthropic`。每个请求带 `User-Agent: umsp/<版本>`
+Messages 用 `https://opencode.ai/inference/go/anthropic`。每个请求带 `User-Agent: umsp/<version>`
 和 `x-opencode-session`。客户端自己带了这个头就沿用，否则用模型和第一条消息算出一个稳定会话号。
 Go 没有余额或剩余额度接口，所以这家按「没有用量快照」排序。
 

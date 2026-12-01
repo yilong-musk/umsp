@@ -90,10 +90,7 @@ pub(crate) fn config(dir: &Path, upstream_url: String, max_body: usize) -> Confi
     }
 }
 
-// ---------------------------------------------------------------------------
 // Fake upstream
-// ---------------------------------------------------------------------------
-
 /// What the fake upstream saw on the wire (last request body + headers).
 #[derive(Clone, Default)]
 pub(crate) struct Recorder {
@@ -514,7 +511,7 @@ pub(crate) async fn fake_responses(
 
 /// The fake upstream serves both provider URL layouts:
 /// OpenDesign under `/v1/...` and DeepSeek under `/chat/completions`,
-/// `/responses`, `/anthropic/v1/messages` (spec 2.0).
+/// `/responses`, `/anthropic/v1/messages`.
 pub(crate) async fn start_upstream() -> (String, Recorder) {
     let rec = Recorder::default();
     let app = Router::new()
@@ -559,7 +556,7 @@ pub(crate) async fn gateway_with(
     (build_router(state), upstream, rec)
 }
 
-/// Register the DeepSeek provider and its model next to OpenDesign (M4a).
+/// Register the DeepSeek provider and its model next to OpenDesign.
 pub(crate) fn add_deepseek(cfg: &mut Config, v1_url: &str) {
     let root = upstream_root(v1_url);
     cfg.providers.push(Provider {
@@ -728,10 +725,7 @@ pub(crate) async fn wait_records(dir: &Path, want: usize) -> Vec<RequestRecord> 
     store.read_since(chrono::Utc::now() - chrono::TimeDelta::minutes(5))
 }
 
-// ---------------------------------------------------------------------------
-// M3: Anthropic Messages
-// ---------------------------------------------------------------------------
-
+// Anthropic Messages
 /// A full Anthropic stream: `message_start` with usage, `ping`, thinking text +
 /// signature deltas, a `tool_use` block with `input_json_delta`, `message_delta`
 /// with the final output count and `message_stop`.
@@ -783,7 +777,7 @@ pub(crate) const MESSAGES_SSE_UPSTREAM_ERROR: &str = concat!(
 );
 
 /// DeepSeek's Anthropic-compatible stream: `cache_creation_input_tokens` is
-/// flat (spec 2.0 / 2.3) instead of OpenDesign's nested `cache_creation`.
+/// flat instead of OpenDesign's nested `cache_creation`.
 pub(crate) const DS_MESSAGES_SSE: &str = concat!(
     "event: message_start\n",
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ds\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"deepseek-flash\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":21,\"output_tokens\":1,\"cache_read_input_tokens\":4,\"cache_creation_input_tokens\":7}}}\n\n",
@@ -1014,10 +1008,7 @@ pub(crate) fn messages_post(body: Value, mode: &str) -> Request<Body> {
         .unwrap()
 }
 
-// ---------------------------------------------------------------------------
-// M4b: fallback + circuit breaker
-// ---------------------------------------------------------------------------
-
+// Fallback and circuit breaker
 /// Per-model scripted upstream: `plan[model]` is a queue of HTTP statuses
 /// (`200` = normal success) consumed in order; `hits` records every upstream
 /// model called, in order.

@@ -1,9 +1,8 @@
 //! umsp — lightweight local AI gateway: one binary, three protocols.
 //!
-//! M2 scope: config/auth bootstrap, `/v1/models`, `/healthz`, OpenAI Chat
-//! Completions (non-streaming + SSE) and OpenAI Responses (non-streaming + SSE
-//! with `event:` line patching) against OpenDesign. The library target exists so
-//! integration tests can drive the real router.
+//! Chat Completions, Responses and Messages share one registry, one key set
+//! and one router. The library target exists so integration tests can drive
+//! the real router; the binary lives in `main.rs`.
 
 pub mod adapter;
 pub mod bindings;

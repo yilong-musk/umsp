@@ -26,7 +26,8 @@ make build     # static musl binary and release archive under dist/
 Add tests for new behaviour:
 
 - unit tests next to the code (`#[cfg(test)]` in the same module);
-- integration tests that drive the real router in `tests/integration.rs`;
+- integration tests that drive the real router in `tests/integration/` (one module per
+  area, wired in `tests/integration/main.rs`);
 - CLI end-to-end tests in `tests/cli.rs` (they run the built binary in a
   sandbox with `UMSP_CONFIG` / `UMSP_ENV_FILE`).
 

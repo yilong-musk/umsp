@@ -1,30 +1,27 @@
 //! SSE side-scanning for streaming Chat Completions, Responses, and Messages.
 //!
-//! The gateway forwards upstream bytes verbatim (spec 2.0: no buffering, no
-//! aggregation). This module only *observes* a copy of those bytes so the
-//! request ledger can record usage and so the gateway knows whether the
-//! upstream already sent the terminal marker.
-//!
-//! Framing delegates to [`crate::sse::LineFramer`] so multi-byte UTF-8
-//! characters and CRLF/CR/LF line endings split across chunk boundaries are
-//! handled consistently everywhere.
+//! Upstream bytes are forwarded verbatim; this module only *observes* a copy
+//! so the ledger can record usage and the gateway can tell whether the
+//! terminal marker already arrived. Framing delegates to
+//! [`crate::sse::LineFramer`], so split UTF-8 and CRLF/CR/LF boundaries behave
+//! the same everywhere.
 
 use serde_json::json;
 
 use crate::sse::{self, LineFramer, LinePiece, MAX_EVENT_BYTES, MAX_OBSERVER_LINE_BYTES};
 use crate::usage::Usage;
 
-/// SSE comment sent while the upstream is quiet (spec 2.0, idle keep-alive).
+/// SSE comment sent while the upstream is quiet.
 pub const KEEPALIVE_EVENT: &[u8] = b": keep-alive\n\n";
 
-/// Anthropic keepalive: a real `ping` event, not a comment (spec 2.0 / 2.3).
+/// Anthropic keepalive: a real `ping` event, not a comment.
 pub const MESSAGES_PING_EVENT: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
 
 /// Terminal event of an OpenAI Chat Completions stream.
 pub const DONE_EVENT: &[u8] = b"data: [DONE]\n\n";
 
 /// Build a protocol-native Chat error event for a stream that broke after the
-/// 200 was already sent (spec 2.1 / 8.3).
+/// 200 was already sent.
 pub fn error_event(message: &str) -> Vec<u8> {
     let payload = json!({
         "error": {
@@ -51,7 +48,7 @@ pub fn responses_error_payload(message: &str) -> serde_json::Value {
 }
 
 /// Build a protocol-native Responses error event for a stream that broke after
-/// the 200 was already sent (spec 2.2 / 8.3): `event: error` + the flat
+/// the 200 was already sent: `event: error` + the flat
 /// payload, numbered after the last upstream event when it carried one.
 pub fn responses_error_event(message: &str, sequence_number: Option<u64>) -> Vec<u8> {
     let mut payload = responses_error_payload(message);
@@ -63,7 +60,7 @@ pub fn responses_error_event(message: &str, sequence_number: Option<u64>) -> Vec
 }
 
 /// Build a protocol-native Anthropic error event for a stream that broke after
-/// the 200 was already sent (spec 2.3 / 8.3). `message_stop` is never faked.
+/// the 200 was already sent. `message_stop` is never faked.
 pub fn messages_error_event(message: &str) -> Vec<u8> {
     let payload = json!({
         "type": "error",
@@ -150,18 +147,12 @@ fn handle_chat_line(
     true
 }
 
-/// OpenAI Responses stream patcher (spec 2.2).
+/// OpenAI Responses stream patcher.
 ///
 /// OpenDesign only sends `data:` lines, while the Responses SSE spec pairs each
-/// event with an `event: <type>` line. This patcher forwards every upstream byte
-/// unchanged except for inserting the missing `event:` line in front of a
-/// `data:` line whose JSON carries a `type`. It also observes usage and the
-/// terminal `[DONE]` for the ledger.
-///
-/// Rules:
-/// - an `event:` line already present in the same event block is never duplicated;
-/// - `[DONE]`, comments, blank lines, other fields and their order are untouched;
-/// - wiring `emit_event_lines = false` makes this a pure pass-through.
+/// event with an `event: <type>` line. This patcher inserts the missing line in
+/// front of a `data:` payload that carries a `type`, and observes usage and the
+/// terminal `[DONE]` for the ledger. Everything else passes through untouched.
 #[derive(Debug)]
 pub struct ResponsesPatcher {
     emit_event_lines: bool,
@@ -336,7 +327,7 @@ fn handle_responses_line(
     true
 }
 
-/// Anthropic Messages stream observer (spec 2.3).
+/// Anthropic Messages stream observer.
 ///
 /// Bytes are forwarded verbatim — Anthropic SSE already carries `event:` lines,
 /// and the gateway never rewrites, reorders or synthesizes protocol events. The

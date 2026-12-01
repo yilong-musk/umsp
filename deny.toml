@@ -21,7 +21,7 @@ ignore = [
 
 [licenses]
 version = 2
-# `umsp` itself is not published, so it carries no license field yet.
+# The crate is not published to crates.io; `license = "MIT"` in Cargo.toml covers it.
 private = { ignore = true }
 # Copyleft licenses (GPL/AGPL/SSPL/LGPL-only) need an explicit decision before
 # they are added here; this is the permissive set the tree currently uses.

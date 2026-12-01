@@ -1,15 +1,11 @@
 //! Fails when authored text contains non-Latin scripts.
 //!
-//! AGENTS.md requires every authored string in this repository to be English.
-//! This check walks `git ls-files`, skips binaries, the licence text and the
-//! localized artifacts allowed by the policy (`README.<tag>.md`,
-//! `docs/<tag>/…`), and reports characters from Cyrillic, Hebrew, Arabic,
-//! Devanagari, Thai, Kana, CJK and Hangul ranges.
-//!
-//! A line carrying the marker `i18n-ignore` is skipped; use it only for data
-//! that must stay byte-faithful (upstream payload fixtures).
-//!
-//! Run it with `make lang`; CI runs the same command.
+//! AGENTS.md requires every authored string to be English. This check walks
+//! `git ls-files`, skips binaries, the licence and the localized artifacts
+//! named in [`LOCALIZED_TAGS`], and reports Cyrillic, Hebrew, Arabic,
+//! Devanagari, Thai, Kana, CJK and Hangul characters. A line carrying
+//! `i18n-ignore` is skipped; use it only for byte-faithful upstream fixtures.
+//! `make lang` runs it.
 
 use std::process::ExitCode;
 
@@ -74,6 +70,13 @@ const RANGES: &[ScriptRange] = &[
 
 const SKIP_FILES: &[&str] = &["LICENSE"];
 const SKIP_SUFFIXES: &[&str] = &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf"];
+
+/// The only language tags that may name a localized artifact.
+///
+/// A path is not exempt just because its tag looks like a language tag: a new
+/// `README.notes.md` or `docs/api/…` would otherwise be an unchecked place to
+/// write non-English prose.
+const LOCALIZED_TAGS: &[&str] = &["de", "es", "fr", "ja", "ko", "pt", "ru", "zh-CN", "zh-TW"];
 
 fn main() -> ExitCode {
     let output = match std::process::Command::new("git")
@@ -147,31 +150,51 @@ fn skip(path: &str) -> bool {
         return true;
     }
     // Allowed localized artifacts: README.<tag>.md and docs/<tag>/…
-    if path
-        .rsplit('/')
-        .next()
-        .is_some_and(|name| name.starts_with("README.") && name.ends_with(".md"))
+    // The README branch is root-only: the policy names nine top-level files,
+    // so a nested `README.<tag>.md` must not become an unchecked folder.
+    if !path.contains('/')
+        && let Some(tag) = path
+            .strip_prefix("README.")
+            .and_then(|stem| stem.strip_suffix(".md"))
     {
-        return true;
+        return LOCALIZED_TAGS.contains(&tag);
     }
-    if let Some(rest) = path.strip_prefix("docs/") {
-        let segment = rest.split('/').next().unwrap_or("");
-        if segment != rest && is_language_tag(segment) {
-            return true;
-        }
+    if let Some((dir, tail)) = path
+        .strip_prefix("docs/")
+        .and_then(|rest| rest.split_once('/'))
+    {
+        return LOCALIZED_TAGS.contains(&dir) && !tail.is_empty();
     }
     false
 }
 
-fn is_language_tag(segment: &str) -> bool {
-    let mut parts = segment.split('-');
-    let Some(language) = parts.next() else {
-        return false;
-    };
-    if !(2..=3).contains(&language.len()) || !language.chars().all(|c| c.is_ascii_lowercase()) {
-        return false;
+#[cfg(test)]
+mod tests {
+    use super::skip;
+
+    #[test]
+    fn the_declared_localized_artifacts_are_exempt() {
+        for path in [
+            "README.de.md",
+            "README.zh-CN.md",
+            "docs/de/API.md",
+            "docs/zh-TW/configuration.md",
+        ] {
+            assert!(skip(path), "{path} must be exempt");
+        }
     }
-    parts.all(|part| {
-        (2..=8).contains(&part.len()) && part.chars().all(|c| c.is_ascii_alphanumeric())
-    })
+
+    #[test]
+    fn plausible_names_do_not_create_unchecked_folders() {
+        for path in [
+            "README.notes.md",
+            "README.md",
+            "docs/api/guide.md",
+            "docs/internal/m0-verification.md",
+            "docs/sub/README.de.md",
+            "src/main.rs",
+        ] {
+            assert!(!skip(path), "{path} must be checked");
+        }
+    }
 }

@@ -4,10 +4,7 @@ use tower::ServiceExt;
 
 use crate::common::*;
 
-// ---------------------------------------------------------------------------
-// M4a: DeepSeek provider
-// ---------------------------------------------------------------------------
-
+// DeepSeek provider
 /// A DS Chat request that replays an OpenDesign-style history: the assistant
 /// turn carries `reasoning` + `reasoning_details` but no `reasoning_content`.
 fn ds_chat_body() -> Value {

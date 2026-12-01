@@ -779,11 +779,8 @@ fn oversized_stream_events_end_the_stream_with_an_error() {
     assert!(bridge.done());
 }
 
-// ---------------------------------------------------------------------------
 // Extended streaming coverage: Messages <-> Responses, tool_use, text->tool->text,
 // split UTF-8, and chunk-boundary invariance.
-// ---------------------------------------------------------------------------
-
 const MESSAGES_TOOL_STREAM: &str = concat!(
     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_42\",\"usage\":{\"input_tokens\":14,\"output_tokens\":1}}}\n\n",
     "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",

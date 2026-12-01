@@ -1,13 +1,8 @@
 //! Upstream model catalogs, deduplicated into the logical models callers see.
 //!
-//! Each provider that answers `GET {base_url}/models` contributes its ids and
-//! whatever metadata that list actually carries. The same id on several
-//! providers is one logical model, with one backend per provider in
-//! configuration order. A later listing fills only fields the earlier one left
-//! empty. A configured `[[models]]` entry does the same for gaps, and keeps any
-//! backend whose upstream name differs from the advertised id. A configured
-//! model whose id no provider has listed is kept, so a provider without a
-//! model list (or whose last fetch failed) does not disappear.
+//! The same id on several providers is one logical model with one backend per
+//! provider. A later listing or a configured `[[models]]` entry fills only
+//! fields that are still empty; the merge rules are in `docs/model-routing.md`.
 
 use std::collections::HashMap;
 

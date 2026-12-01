@@ -397,7 +397,7 @@ pub fn run_doctor(path: &Path, args: DoctorArgs, json: bool) -> Result<i32> {
             Err(message) => rows.push(CheckRow::fail("logs", message)),
         }
         // `/metrics` only exists while `serve` runs; not running is not a
-        // failure (spec 6.2 — the data plane is optional at doctor time).
+        // failure: the data plane is optional at doctor time.
         // `UMSP_LISTEN` wins over the file, same as `umsp serve`.
         let probed_listen = std::env::var("UMSP_LISTEN")
             .ok()

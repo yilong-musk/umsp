@@ -12,10 +12,7 @@ use umsp::server::{AppState, build_router};
 
 use crate::common::*;
 
-// ---------------------------------------------------------------------------
-// M5: Prometheus /metrics
-// ---------------------------------------------------------------------------
-
+// Prometheus /metrics
 fn metrics_request() -> Request<Body> {
     Request::builder()
         .uri("/metrics")
@@ -400,10 +397,7 @@ fn responses_named(model: &str) -> Request<Body> {
         .unwrap()
 }
 
-// ---------------------------------------------------------------------------
 // Grok weekly billing producer
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug)]
 struct BillingCall {
     path: String,

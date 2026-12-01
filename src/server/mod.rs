@@ -41,10 +41,7 @@ use prepare::auth_middleware;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// ---------------------------------------------------------------------------
 // Router
-// ---------------------------------------------------------------------------
-
 pub fn build_router(state: AppState) -> Router {
     // Model calls pass the per-client admission layer (concurrency) after auth.
     let model_calls = Router::new()
@@ -64,7 +61,7 @@ pub fn build_router(state: AppState) -> Router {
             post(messages_count_tokens_handler),
         )
         // Retrieval, cancel, input_items and input_tokens are not proxied; a
-        // protocol-native 501 beats a bare 404 (spec 2.2, unsupported path).
+        // protocol-native 501 beats a bare 404 on an unsupported path.
         .route("/v1/responses/{*rest}", any(responses_unsupported_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -175,7 +172,7 @@ pub async fn serve(config_path: &std::path::Path, listen_override: Option<String
         }
     });
 
-    // Background circuit recovery (spec 3.4): spawned after the listener is up
+    // Background circuit recovery: spawned after the listener is up
     // and aborted as soon as serving stops, so it never delays shutdown.
     let health_task = tokio::spawn(health_loop(state.clone()));
 

@@ -21,10 +21,7 @@ use super::client::Upstream;
 use super::failover::AttemptTarget;
 use super::log::{plog, plog_route};
 
-// ---------------------------------------------------------------------------
 // Shared state
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default)]
 pub struct ProviderHealth {
     pub last_success: Option<String>,

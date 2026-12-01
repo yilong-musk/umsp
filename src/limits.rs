@@ -1,31 +1,11 @@
-//! Per-client runtime limits.
+//! Per-client runtime limits: concurrency slots and token budgets.
 //!
-//! Concurrency: a client with `max_concurrency = N` may have at most N model
-//! calls in flight. A slot is held from admission until the response body is
-//! fully sent or dropped, so a long SSE stream occupies its slot for its whole
-//! life. The limit is read from the live config on every admission, so a
-//! `SIGHUP` reload takes effect for the next request; in-flight counts live in
-//! the process (they are meaningless across restarts) and survive reloads.
-//!
-//! Token budgets: a client with `budget_tokens = N` may consume N tokens in
-//! total (no periodic reset). Before a model call the requested output cap
-//! (`max_tokens` and friends) is reserved, and a call whose cap does not fit
-//! in `budget - used - reserved` is refused, so output never overruns the
-//! budget. Input tokens are not reserved (the gateway has no tokenizer): the
-//! last admitted call may overshoot by its own input. When the call finishes
-//! its real usage is charged and the reservation released. A call that
-//! reached the upstream but reported no usage (the client disconnected, or
-//! the upstream omitted it) is charged its reservation instead, so walking
-//! away before the final usage frame is not free.
-//!
-//! Consumption persists in `{state_dir}/client-usage.json`. Every charge
-//! re-reads the file and adds to the value on disk, so a CLI reset written
-//! while the server runs is never overwritten by a stale in-memory total.
-//! Each read-modify-write holds an exclusive `flock` on
-//! `client-usage.json.lock`, which the CLI takes too, so a charge and a reset
-//! from another process cannot interleave. File I/O runs under its own lock,
-//! never under the one admission checks take, so a slow disk does not stall
-//! reservations.
+//! Both are read from the live config on every admission, so a `SIGHUP`
+//! reload applies to the next request. Consumption persists in
+//! `{state_dir}/client-usage.json`; that file's read-modify-write runs under
+//! its own lock, never under the one admission checks take, so a slow disk
+//! cannot stall reservations. The operator-facing rules are in
+//! `docs/configuration.md` ("Client limits").
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};

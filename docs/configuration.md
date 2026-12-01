@@ -24,7 +24,7 @@ config path globally.
 | `umsp client list\|add\|remove\|rotate\|update\|unbind` | Manage client keys (only SHA-256 stored); `list` shows the TOFU device binding and limits, `update` changes limits, `unbind` clears the binding |
 | `umsp key list\|add\|revoke\|unbind` | Compatibility alias for `client` |
 | `umsp usage summary\|by-client\|by-model\|by-protocol\|prune` | Aggregate the JSONL ledger |
-| `umsp probe --provider ID [--model ID]` | Send one minimal request (chat) to a provider |
+| `umsp probe --provider ID [--protocol chat\|responses] [--model ID]` | Send one minimal request (chat by default) to a provider |
 | `umsp call --model ID --prompt TEXT` | Call the upstream once directly (chat, non-streaming) |
 | `umsp logs tail [--lines N] [--follow]` | View the request ledger |
 | `umsp logs export --since 24h --out PATH` | Export the ledger |
@@ -117,7 +117,7 @@ log_retention_days = 30            # default retention for umsp usage prune
 id = "open-design"
 vendor = "open-design"             # built-in vendor: endpoints and quirks come from the catalog
 base_url = "https://amr-link.open-design.ai/v1"
-anthropic_base_url = ""            # optional; Messages / count_tokens use it (M3 / M4a)
+anthropic_base_url = ""            # optional; Messages / count_tokens use it
 api_key_env = "OPEN_DESIGN_API_KEY" # variable name only; the value lives in the env file
 protocols = ["chat", "responses", "messages"]
 quirks = "opendesign"              # opendesign | deepseek | none

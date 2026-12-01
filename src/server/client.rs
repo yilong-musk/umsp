@@ -13,10 +13,7 @@ use crate::sessions::{SessionError, SessionStore};
 use crate::upstream::{self, forward_request_headers, relay_response_headers};
 use crate::usage::Usage;
 
-// ---------------------------------------------------------------------------
 // Proxy
-// ---------------------------------------------------------------------------
-
 /// Result of one upstream Chat Completions call.
 #[derive(Debug)]
 pub struct ChatOutcome {
@@ -263,7 +260,7 @@ impl Upstream {
             .await
     }
 
-    /// Forward a non-streaming Anthropic Messages request (spec 2.3). The body
+    /// Forward a non-streaming Anthropic Messages request. The body
     /// must already have `model` set to the upstream model id; the client's
     /// raw query string (`?beta=true`) is relayed unchanged.
     pub async fn messages(
@@ -277,7 +274,7 @@ impl Upstream {
             .await
     }
 
-    /// Forward Anthropic `POST /v1/messages/count_tokens` (spec 2.3). Only
+    /// Forward Anthropic `POST /v1/messages/count_tokens`. Only
     /// providers that implement it get here — DeepSeek's Anthropic-compatible
     /// endpoint; OpenDesign 404s, so the gateway answers 501 before calling.
     pub async fn count_tokens(
@@ -301,8 +298,8 @@ impl Upstream {
     /// Messages `count_tokens` (`endpoint` = the trailing path segment).
     ///
     /// Chat responses are re-serialized after the OpenDesign quirks are applied
-    /// (M0 behaviour); Responses/Messages bodies are relayed byte-for-byte and
-    /// only *read* for usage (spec 2.2 / 2.3).
+    /// (the Chat path); Responses/Messages bodies are relayed byte-for-byte and
+    /// only *read* for usage.
     async fn forward(
         &self,
         provider: &Provider,
@@ -378,7 +375,7 @@ impl Upstream {
                         serde_json::to_vec(&value).unwrap_or(bytes)
                     } else {
                         // Only `model` may change on the way up; unpatched
-                        // responses pass through byte-for-byte (spec 2.0 / 2.2).
+                        // responses pass through byte-for-byte.
                         bytes
                     }
                 }
@@ -433,7 +430,7 @@ impl Upstream {
         .await
     }
 
-    /// Open a streaming Anthropic Messages request (spec 2.3).
+    /// Open a streaming Anthropic Messages request.
     pub async fn messages_stream(
         &self,
         provider: &Provider,

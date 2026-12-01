@@ -1,5 +1,5 @@
-//! Provider quirks. M0 implements the OpenDesign Chat Completions fixes that
-//! were verified against the live upstream (spec 2.1).
+//! Provider quirks: the OpenDesign and DeepSeek Chat fixes that were verified
+//! against the live upstreams (see `docs/quirks.md`).
 //!
 //! Everything here is *additive*: we never rewrite fields we do not own,
 //! `reasoning_details` and unknown fields pass through untouched.
@@ -35,7 +35,7 @@ pub fn effective_max_tokens(body: &Value) -> Option<u64> {
         .or_else(|| body.get("max_completion_tokens").and_then(Value::as_u64))
 }
 
-/// DeepSeek Chat request quirks (spec 2.1, DeepSeek upstream).
+/// DeepSeek Chat request quirks.
 ///
 /// - With `tools` in play, every historical assistant message must carry a
 ///   non-empty `reasoning_content` or DeepSeek rejects the request with 400.
@@ -303,10 +303,7 @@ mod tests {
         assert_eq!(effective_max_tokens(&json!({})), None);
     }
 
-    // -----------------------------------------------------------------------
-    // DeepSeek Chat (M4a)
-    // -----------------------------------------------------------------------
-
+    // DeepSeek Chat
     fn ds_body() -> Value {
         json!({
             "model": "deepseek-flash",
