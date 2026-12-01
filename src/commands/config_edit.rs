@@ -176,6 +176,7 @@ mod tests {
         let mut doc = ConfigDoc::load(&path).unwrap();
         let mut table = Table::new();
         table.insert("id", str_item("openrouter"));
+        table.insert("vendor", str_item("openrouter"));
         table.insert("base_url", str_item("https://openrouter.ai/api/v1"));
         table.insert("api_key_env", str_item("OPENROUTER_API_KEY"));
         table.insert(

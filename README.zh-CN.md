@@ -130,7 +130,11 @@ allowed_protocols = ["chat", "responses", "messages"]
   上游没给的字段先用文档里的缺省值补，缺省值不会盖掉上游已经给的值。手写
   `[[models]]` 只补这之后仍空着的字段。`umsp catalog refresh` 立刻重读。
   `allowed_models = ["*"]`（或留空）才会把这份完整列表给调用方。
-- `provider add --vendor ID` 只收厂商 id 与 key；每次添加分配独立 id
+- `provider add --vendor ID` 走内置目录，每次添加分配独立 id。目录之外的端点用
+  `provider add --base-url URL --protocols chat,responses` 添加（可选
+  `--anthropic-base-url`、`--quirks`）：id 默认取主机名第一段（`api.example.com` →
+  `example`），密钥变量为 `EXAMPLE_API_KEY`，条目里写 `vendor = "custom"`。
+  没有 vendor 的 provider 会被拒绝（`provider_vendor_missing`）。
 
 完整 schema、provider/model/client 管理与全部 CLI 示例见
 [docs/configuration.md](docs/configuration.md)（英文）。

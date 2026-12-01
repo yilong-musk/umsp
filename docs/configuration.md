@@ -15,7 +15,7 @@ config path globally.
 | `umsp check [--json]` | Validate config + keys + state directory; exit code 10 on failure |
 | `umsp doctor [--online] [--json]` | More detailed diagnostics; `--online` actually probes upstreams |
 | `umsp vendor list` | List built-in vendors (id, endpoint, protocols, quirks, auth, number of configured instances) |
-| `umsp provider list\|add\|remove\|test` | Manage upstream providers; `add --vendor ID` needs only the vendor id + key (or, for `grok`, no key), with endpoint/protocol from the built-in catalog, and assigns a unique id each time; `list` merges circuit-breaker/recent status from `/healthz` |
+| `umsp provider list\|add\|remove\|test` | Manage upstream providers; `add --vendor ID` takes the vendor id + key (endpoint/protocol come from the built-in catalog), `add --base-url URL --protocols …` adds an endpoint outside the catalog (`vendor = "custom"`), and every add gets a unique id; `list` merges circuit-breaker/recent status from `/healthz` |
 | `umsp login <provider>` | Device-code sign-in for one Grok subscription provider. Each id has its own session file |
 | `umsp logout <provider>` | Delete that provider's session file |
 | `umsp env list\|set\|unset` | Manage upstream keys in the env file (masked display only; `set` hides input on a TTY) |
@@ -34,7 +34,7 @@ config path globally.
 Examples:
 
 ```bash
-# Built-in vendor catalog: endpoints, protocols, and quirks are built in; you can only choose from the catalog
+# Built-in vendor catalog: endpoints, protocols, and quirks come from it
 umsp vendor list
 
 # Add a provider: supply only the vendor id and key (the key is read from stdin, not argv / history)
@@ -44,6 +44,16 @@ printf '%s\n' "$K" | umsp provider add --vendor deepseek
 # The same vendor can be added repeatedly: each add gets its own id (deepseek, deepseek-2…),
 # endpoints come from the catalog, and instances neither overwrite nor merge with each other
 umsp provider add --vendor deepseek --no-key
+
+# Endpoints outside the catalog are first-class: give the base URL and the protocols it
+# serves. `vendor = "custom"` is written, the id defaults to the host's first label, and
+# the key variable to <ID>_API_KEY. `--anthropic-base-url` and `--quirks` are optional;
+# custom providers use auth = "api_key" (OAuth stays vendor-bound).
+umsp provider add --base-url https://api.example.com/v1 \
+  --protocols chat,responses --anthropic-base-url https://api.example.com --no-key
+
+# A provider entry without a vendor (neither a catalog id nor "custom") is rejected by
+# `umsp check` (provider_vendor_missing): define the endpoint through `provider add`.
 
 # Grok subscription accounts are the same shape: one provider id, one session.
 # `grok` and `grok-2` do not share a refresh token. Sign in each id on its own.
@@ -132,6 +142,8 @@ protocols = ["chat", "responses", "messages"]
 quirks = "deepseek"                # also determines the count_tokens proxy
 
 # The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter.
+# Instances added with `--base-url` carry vendor = "custom" and keep their own endpoint,
+# protocols, and quirks; a provider with neither a catalog vendor nor "custom" is rejected.
 # `command-code` is the Command Code Provider API (`https://api.commandcode.ai/provider/v1`).
 # The $1 Go plan has no API access. GOAT, Pro, Max, Team, and Provider do. The key is
 # the Studio API key (`COMMAND_CODE_API_KEY`). A model's `supported_endpoints` narrows

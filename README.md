@@ -151,7 +151,12 @@ allowed_protocols = ["chat", "responses", "messages"]
   list left empty and never overwrites an upstream value. A handwritten
   `[[models]]` entry then fills whatever is still empty. `umsp catalog refresh` reads
   immediately. `allowed_models = ["*"]` (or an empty list) shows that full catalog.
-- `provider add --vendor ID` takes only the vendor id and key; every add gets its own id.
+- `provider add --vendor ID` uses the built-in catalog; every add gets its own id.
+  Endpoints outside the catalog are added with `provider add --base-url URL
+  --protocols chat,responses` (optional `--anthropic-base-url`, `--quirks`): the
+  id defaults to the host's first label (`api.example.com` → `example`), the key
+  variable to `EXAMPLE_API_KEY`, and the entry carries `vendor = "custom"`.
+  A provider without a vendor is rejected (`provider_vendor_missing`).
 
 Full schema, provider/model/client management, and all CLI examples:
 [docs/configuration.md](docs/configuration.md).

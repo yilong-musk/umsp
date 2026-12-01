@@ -63,6 +63,8 @@ backends = [
 umsp vendor list                                   # built-in vendors: id, endpoint, protocols, quirks
 umsp provider add --vendor deepseek                # only the vendor id and key (key read from stdin)
 umsp provider add --vendor deepseek --id work      # optional id hint, still uniquified
+umsp provider add --base-url https://api.example.com/v1 \
+  --protocols chat,responses --no-key               # custom endpoint: vendor = "custom"
 
 umsp model backend add deepseek-v4.1-flash --backend deepseek-personal:deepseek-flash --first
 umsp model backend remove deepseek-v4.1-flash --provider open-design
@@ -94,7 +96,7 @@ umsp provider add --vendor chatgpt
 umsp login chatgpt
 ```
 
-- **Vendors are built in**: only ids listed by `umsp vendor list` can be added; endpoint, protocols, and quirks are determined by `src/vendors.rs`, and `provider add` does not accept a custom base_url; an unknown vendor fails outright (exit code 2). Adding a vendor = adding one record in `src/vendors.rs` (and keeping the references valid in the `config.rs` validation).
+- **Vendors are built in, custom endpoints are explicit**: `provider add --vendor ID` takes only an id from `umsp vendor list`; endpoint, protocols, and quirks come from `src/vendors.rs`, and an unknown vendor fails outright (exit code 2). Endpoints outside the catalogue are added with `provider add --base-url URL --protocols …`, which writes `vendor = "custom"` and keeps the instance's own endpoint, protocols, and optional quirks (`opendesign`, `deepseek`); custom providers are `auth = "api_key"` only, because the transport adapters stay vendor-bound. An entry with neither a catalogue vendor nor `custom` is a validation error (`provider_vendor_missing`), so a hand-written half-provider cannot slip through. Adding a catalogue vendor = one record in `src/vendors.rs`.
 - **A provider is an independent instance**: every `provider add --vendor X` allocates a unique id (`X`, `X-2`, `X-3`…). The same vendor / same key can be added multiple times; each entry has its own id, circuit state, and metric labels, and none overwrites another. Without `--api-key-env` it defaults to `<ID>_API_KEY`; `--id` is only a readability hint.
 - `provider list` also probes the local `/healthz` once and shows each provider's `circuit` / `failures` / `last_status`; when the gateway is not running it notes `gateway: not running`, the circuit column shows `-`, and the command itself does not fail.
 - `model backend add` appends to the end of the tie-break order by default; `--first` inserts at the front.
