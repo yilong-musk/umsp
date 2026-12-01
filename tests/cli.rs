@@ -122,6 +122,98 @@ fn id_hint_is_slugified() {
 }
 
 #[test]
+fn custom_provider_uses_the_given_endpoint() {
+    let sb = Sandbox::new("custom");
+    let out = sb.ok(
+        &[
+            "provider",
+            "add",
+            "--base-url",
+            "https://api.example.com/v1",
+            "--protocols",
+            "chat,responses",
+            "--no-key",
+            "--json",
+        ],
+        None,
+    );
+    assert!(out.contains("\"id\":\"example\""), "{out}");
+    assert!(out.contains("\"vendor\":\"custom\""), "{out}");
+    assert!(out.contains("\"api_key_env\":\"EXAMPLE_API_KEY\""), "{out}");
+    assert!(
+        out.contains("\"protocols\":[\"chat\",\"responses\"]"),
+        "{out}"
+    );
+    let cfg = sb.read_config();
+    assert!(cfg.contains("vendor = \"custom\""), "{cfg}");
+    assert!(
+        cfg.contains("base_url = \"https://api.example.com/v1\""),
+        "{cfg}"
+    );
+}
+
+#[test]
+fn provider_add_needs_a_vendor_or_an_endpoint() {
+    let sb = Sandbox::new("custom-none");
+    let out = sb.run(&["provider", "add", "--no-key"], None);
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("--base-url <url>"), "{text}");
+}
+
+#[test]
+fn custom_provider_rejects_unknown_protocols() {
+    let sb = Sandbox::new("custom-protocol");
+    let out = sb.run(
+        &[
+            "provider",
+            "add",
+            "--base-url",
+            "https://api.example.com/v1",
+            "--protocols",
+            "chat,grpc",
+            "--no-key",
+        ],
+        None,
+    );
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("unknown protocol 'grpc'"), "{text}");
+}
+
+#[test]
+fn vendor_and_base_url_are_mutually_exclusive() {
+    let sb = Sandbox::new("custom-conflict");
+    let out = sb.run(
+        &[
+            "provider",
+            "add",
+            "--vendor",
+            "deepseek",
+            "--base-url",
+            "https://api.example.com/v1",
+            "--no-key",
+        ],
+        None,
+    );
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("cannot be used with"), "{text}");
+}
+
+#[test]
 fn identical_providers_get_distinct_ids() {
     let sb = Sandbox::new("independent");
     for _ in 0..2 {

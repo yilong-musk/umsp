@@ -460,7 +460,8 @@ impl Config {
                     format!("duplicate provider id '{}'", p.id),
                 ));
             }
-            match &p.vendor {
+            match p.vendor.as_deref() {
+                Some(crate::vendors::CUSTOM) => {}
                 Some(vendor) => {
                     if crate::vendors::find(vendor).is_none() {
                         issues.push(err(
@@ -472,10 +473,10 @@ impl Config {
                         ));
                     }
                 }
-                None => issues.push(warn(
+                None => issues.push(err(
                     "provider_vendor_missing",
                     format!(
-                        "provider '{}' has no vendor; set `vendor = \"...\"` (see `umsp vendor list`)",
+                        "provider '{}' has no vendor; add it with `umsp provider add --vendor <id>` or `--base-url <url>`",
                         p.id
                     ),
                 )),
@@ -1230,6 +1231,26 @@ mod tests {
             cfg.validate()
                 .iter()
                 .any(|issue| issue.code == "provider_auth")
+        );
+    }
+
+    #[test]
+    fn a_provider_needs_a_vendor_or_the_custom_marker() {
+        let mut cfg = base_config();
+        cfg.providers[0].vendor = None;
+        assert!(
+            cfg.validate()
+                .iter()
+                .any(|issue| issue.code == "provider_vendor_missing" && issue.level == "error"),
+            "a provider without a vendor must be rejected"
+        );
+
+        cfg.providers[0].vendor = Some(crate::vendors::CUSTOM.into());
+        assert!(
+            !cfg.validate()
+                .iter()
+                .any(|issue| issue.level == "error" && issue.code.starts_with("provider_vendor")),
+            "the explicit custom marker is valid"
         );
     }
 

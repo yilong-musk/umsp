@@ -226,8 +226,20 @@ pub enum ProviderCmd {
 #[derive(Debug, clap::Args)]
 pub struct ProviderAddArgs {
     /// Built-in vendor id (see `umsp vendor list`)
-    #[arg(long)]
-    pub vendor: String,
+    #[arg(long, conflicts_with = "base_url")]
+    pub vendor: Option<String>,
+    /// Custom OpenAI-compatible base URL; writes `vendor = "custom"`
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
+    /// Custom Anthropic Messages base URL (defaults to `base_url`)
+    #[arg(long, requires = "base_url", value_name = "URL")]
+    pub anthropic_base_url: Option<String>,
+    /// Comma-separated protocols for a custom endpoint (default: chat)
+    #[arg(long, requires = "base_url", value_name = "LIST")]
+    pub protocols: Option<String>,
+    /// Payload quirks for a custom endpoint: opendesign or deepseek
+    #[arg(long, requires = "base_url")]
+    pub quirks: Option<String>,
     /// Instance id hint; a unique id is always assigned (vendor, vendor-2, …)
     #[arg(long)]
     pub id: Option<String>,

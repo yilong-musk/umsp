@@ -109,6 +109,11 @@ pub const VENDORS: &[Vendor] = &[
     },
 ];
 
+/// Vendor id stored on an instance whose endpoint is not from this catalogue
+/// (`umsp provider add --base-url`). The instance's own `base_url`, protocols,
+/// and quirks apply; only `auth = "api_key"` is allowed.
+pub const CUSTOM: &str = "custom";
+
 pub fn find(id: &str) -> Option<&'static Vendor> {
     VENDORS.iter().find(|vendor| vendor.id == id)
 }

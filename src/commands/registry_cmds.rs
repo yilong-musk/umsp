@@ -215,6 +215,139 @@ fn env_name_for(id: &str) -> String {
     format!("{out}_API_KEY")
 }
 
+/// Everything `provider add` needs, whether it came from the catalogue or from
+/// an explicit endpoint.
+struct NewProvider {
+    vendor: &'static str,
+    vendor_name: &'static str,
+    base_url: String,
+    anthropic_base_url: Option<String>,
+    protocols: Vec<String>,
+    quirks: Option<String>,
+    oauth: bool,
+}
+
+fn resolve_provider_spec(args: &ProviderAddArgs) -> Result<NewProvider> {
+    match (args.vendor.as_deref(), args.base_url.as_deref()) {
+        (None, None) => Err(UmspError::usage(
+            "add a built-in vendor with `--vendor <id>` or a custom endpoint with `--base-url <url>`",
+        )),
+        (Some(_), Some(_)) => Err(UmspError::usage(
+            "--vendor and --base-url are mutually exclusive; a custom endpoint needs no vendor",
+        )),
+        (Some(id), None) => {
+            let vendor = crate::vendors::find(id).ok_or_else(|| {
+                UmspError::usage(format!(
+                    "unknown vendor '{}'; supported: {} (see `umsp vendor list`)",
+                    id,
+                    crate::vendors::ids().join(", ")
+                ))
+            })?;
+            Ok(NewProvider {
+                vendor: vendor.id,
+                vendor_name: vendor.name,
+                base_url: vendor.base_url.to_string(),
+                anthropic_base_url: vendor.anthropic_base_url.map(str::to_string),
+                protocols: vendor.protocols.iter().map(|p| (*p).to_string()).collect(),
+                quirks: vendor.quirks.map(str::to_string),
+                oauth: vendor.auth == crate::config::AUTH_OAUTH,
+            })
+        }
+        (None, Some(url)) => {
+            let base_url = url.trim().to_string();
+            require_http_url("--base-url", &base_url)?;
+            let anthropic_base_url = match args.anthropic_base_url.as_deref() {
+                Some(value) => {
+                    let value = value.trim().to_string();
+                    require_http_url("--anthropic-base-url", &value)?;
+                    Some(value)
+                }
+                None => None,
+            };
+            Ok(NewProvider {
+                vendor: crate::vendors::CUSTOM,
+                vendor_name: "Custom",
+                base_url,
+                anthropic_base_url,
+                protocols: parse_protocols(args.protocols.as_deref())?,
+                quirks: parse_quirks(args.quirks.as_deref())?,
+                oauth: false,
+            })
+        }
+    }
+}
+
+fn require_http_url(flag: &str, value: &str) -> Result<()> {
+    if value.starts_with("http://") || value.starts_with("https://") {
+        Ok(())
+    } else {
+        Err(UmspError::usage(format!(
+            "{flag} must start with http:// or https://"
+        )))
+    }
+}
+
+fn parse_protocols(raw: Option<&str>) -> Result<Vec<String>> {
+    let mut protocols: Vec<String> = Vec::new();
+    for item in raw.unwrap_or("chat").split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if !PROTOCOLS.contains(&item) {
+            return Err(UmspError::usage(format!(
+                "unknown protocol '{item}'; supported: {}",
+                PROTOCOLS.join(", ")
+            )));
+        }
+        if !protocols.iter().any(|have| have == item) {
+            protocols.push(item.to_string());
+        }
+    }
+    if protocols.is_empty() {
+        return Err(UmspError::usage(format!(
+            "--protocols must name at least one of: {}",
+            PROTOCOLS.join(", ")
+        )));
+    }
+    Ok(protocols)
+}
+
+/// Payload quirks a custom endpoint may opt into. Transport adapters stay
+/// vendor-bound (`grok`, `chatgpt`, `opencode-go`) and are not selectable here.
+fn parse_quirks(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim() {
+        "" | "none" => Ok(None),
+        name if ["opendesign", "deepseek"].contains(&name) => Ok(Some(name.to_string())),
+        name => Err(UmspError::usage(format!(
+            "unknown quirks '{name}'; supported: none, opendesign, deepseek"
+        ))),
+    }
+}
+
+/// Id hint from the endpoint: `api.example.com` → `example`, so the key
+/// variable becomes `EXAMPLE_API_KEY` without asking the operator to name it.
+fn id_hint_from_url(url: &str) -> String {
+    let host = url.split("://").nth(1).unwrap_or(url);
+    let host = host.split('/').next().unwrap_or(host);
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    let mut labels = host.split('.').filter(|label| !label.is_empty());
+    let mut first = labels.next().unwrap_or("");
+    if matches!(first, "api" | "www") {
+        first = labels.next().unwrap_or(first);
+    }
+    let slug = slugify(first);
+    if slug.is_empty() || slug.chars().all(|ch| ch.is_ascii_digit()) {
+        "custom".to_string()
+    } else {
+        slug
+    }
+}
+
 fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool) -> Result<i32> {
     if !path.exists() {
         return Err(UmspError::config(format!(
@@ -222,16 +355,16 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
             path.display()
         )));
     }
-    let Some(vendor) = crate::vendors::find(&args.vendor) else {
-        return Err(UmspError::usage(format!(
-            "unknown vendor '{}'; supported: {} (see `umsp vendor list`)",
-            args.vendor,
-            crate::vendors::ids().join(", ")
-        )));
-    };
+    let spec = resolve_provider_spec(&args)?;
 
     let existing = Config::load(path)?;
-    let raw = args.id.clone().unwrap_or_else(|| vendor.id.to_string());
+    let raw = args.id.clone().unwrap_or_else(|| {
+        if spec.vendor == crate::vendors::CUSTOM {
+            id_hint_from_url(&spec.base_url)
+        } else {
+            spec.vendor.to_string()
+        }
+    });
     let requested = {
         let slug = slugify(&raw);
         if slug.is_empty() {
@@ -242,7 +375,7 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
     };
     let id = unique_provider_id(&existing, &requested);
     let renamed_from = (id != requested).then(|| requested.clone());
-    let oauth = vendor.auth == crate::config::AUTH_OAUTH;
+    let oauth = spec.oauth;
     if oauth && args.api_key_env.is_some() {
         return Err(UmspError::usage(
             "oauth providers do not take --api-key-env; each account signs in with `umsp login <id>`",
@@ -271,13 +404,13 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
         Some(secret)
     };
 
-    let protocols: Vec<String> = vendor.protocols.iter().map(|p| (*p).to_string()).collect();
+    let protocols = spec.protocols.clone();
     let mut doc = ConfigDoc::load(path)?;
     let mut table = Table::new();
     table.insert("id", config_edit::str_item(&id));
-    table.insert("vendor", config_edit::str_item(vendor.id));
-    table.insert("base_url", config_edit::str_item(vendor.base_url));
-    if let Some(anthropic) = vendor.anthropic_base_url {
+    table.insert("vendor", config_edit::str_item(spec.vendor));
+    table.insert("base_url", config_edit::str_item(&spec.base_url));
+    if let Some(anthropic) = &spec.anthropic_base_url {
         table.insert("anthropic_base_url", config_edit::str_item(anthropic));
     }
     if oauth {
@@ -286,7 +419,7 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
         table.insert("api_key_env", config_edit::str_item(&api_key_env));
     }
     table.insert("protocols", config_edit::str_array_item(&protocols));
-    if let Some(quirks) = vendor.quirks {
+    if let Some(quirks) = &spec.quirks {
         table.insert("quirks", config_edit::str_item(quirks));
     }
     doc.ensure_table("providers").push(table);
@@ -300,14 +433,14 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
         "provider": {
             "id": id,
             "renamed_from": renamed_from,
-            "vendor": vendor.id,
-            "vendor_name": vendor.name,
-            "base_url": vendor.base_url,
-            "anthropic_base_url": vendor.anthropic_base_url,
+            "vendor": spec.vendor,
+            "vendor_name": spec.vendor_name,
+            "base_url": spec.base_url,
+            "anthropic_base_url": spec.anthropic_base_url,
             "auth": if oauth { crate::config::AUTH_OAUTH } else { crate::config::AUTH_API_KEY },
             "api_key_env": if oauth { Value::Null } else { json!(api_key_env) },
             "protocols": protocols,
-            "quirks": vendor.quirks,
+            "quirks": spec.quirks,
             "key_stored": new_key.is_some(),
         }
     });
@@ -321,10 +454,17 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
         } else {
             String::new()
         };
-        format!(
-            "added provider {id} from vendor {} ({}){renamed}{login}",
-            vendor.id, vendor.base_url
-        )
+        if spec.vendor == crate::vendors::CUSTOM {
+            format!(
+                "added provider {id} with a custom endpoint ({}){renamed}",
+                spec.base_url
+            )
+        } else {
+            format!(
+                "added provider {id} from vendor {} ({}){renamed}{login}",
+                spec.vendor, spec.base_url
+            )
+        }
     })
 }
 
