@@ -240,6 +240,16 @@ as `COMMAND_CODE_API_KEY`. Chat, Responses, and Messages share that base. Each m
 list row names `supported_endpoints`; a Claude model is Messages only, so a Chat client
 is translated onto `/messages` instead of being sent to Chat Completions.
 
+## OpenRouter
+
+`umsp provider add --vendor openrouter` uses `https://openrouter.ai/api/v1`, the key is stored
+as `OPENROUTER_API_KEY`. Chat, Responses, and Messages share that host; Messages lives under
+`https://openrouter.ai/api` (so `/api/v1/messages`). Model ids keep OpenRouter's
+`author/model` form. Each list row names its `endpoints`, so a model that does not serve one
+protocol is translated onto another instead of being sent to the wrong path. The Responses
+API is stateless: the upstream rejects `store: true` and `previous_response_id` with a 400.
+The optional `HTTP-Referer` / `X-Title` attribution headers are not sent.
+
 ## Documentation
 
 | Document | Contents |

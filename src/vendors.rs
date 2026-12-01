@@ -97,6 +97,16 @@ pub const VENDORS: &[Vendor] = &[
         auth: "api_key",
         docs_url: Some("https://commandcode.ai/docs/provider"),
     },
+    Vendor {
+        id: "openrouter",
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        anthropic_base_url: Some("https://openrouter.ai/api"),
+        protocols: &["chat", "responses", "messages"],
+        quirks: None,
+        auth: "api_key",
+        docs_url: Some("https://openrouter.ai/docs"),
+    },
 ];
 
 pub fn find(id: &str) -> Option<&'static Vendor> {
@@ -115,7 +125,7 @@ mod tests {
     fn lookups_are_exact() {
         assert_eq!(find("deepseek").map(|v| v.id), Some("deepseek"));
         assert!(find("DeepSeek").is_none(), "ids are case-sensitive");
-        assert!(find("openrouter").is_none());
+        assert!(find("openrouter").is_some());
     }
 
     #[test]
@@ -144,6 +154,20 @@ mod tests {
         assert_eq!(
             vendor.anthropic_base_url,
             Some("https://token-plan.maas.qianwenaiapi.com/apps/anthropic")
+        );
+        assert_eq!(vendor.protocols, &["chat", "responses", "messages"]);
+        assert!(vendor.quirks.is_none());
+        assert_eq!(vendor.auth, "api_key");
+    }
+
+    #[test]
+    fn openrouter_serves_all_three_protocols() {
+        let vendor = find("openrouter").expect("catalog entry");
+        assert_eq!(vendor.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(
+            vendor.anthropic_base_url,
+            Some("https://openrouter.ai/api"),
+            "Messages is /api/v1/messages, not /api/v1/v1/messages"
         );
         assert_eq!(vendor.protocols, &["chat", "responses", "messages"]);
         assert!(vendor.quirks.is_none());

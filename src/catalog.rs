@@ -88,7 +88,12 @@ pub fn parse_models(body: &Value) -> Option<Vec<ListedModel>> {
                 if listed > 0 {
                     listed
                 } else {
-                    limit_u64(row, "output")
+                    let routed = nested_u64(row, "top_provider", "max_completion_tokens");
+                    if routed > 0 {
+                        routed
+                    } else {
+                        limit_u64(row, "output")
+                    }
                 }
             },
             capabilities,
@@ -348,6 +353,12 @@ fn limit_u64(row: &Value, key: &str) -> u64 {
     number_of(row.get("limit").and_then(|limit| limit.get(key))).unwrap_or(0)
 }
 
+/// A number under a named section, e.g. OpenRouter's
+/// `top_provider.max_completion_tokens` (the cap its routers will honour).
+fn nested_u64(row: &Value, section: &str, key: &str) -> u64 {
+    number_of(row.get(section).and_then(|value| value.get(key))).unwrap_or(0)
+}
+
 fn number_of(value: Option<&Value>) -> Option<u64> {
     let value = value?;
     value.as_u64().or_else(|| {
@@ -427,22 +438,36 @@ fn normalize_modality(mode: &str) -> String {
 }
 
 fn supported_protocols(row: &Value) -> Vec<String> {
-    let Some(items) = row.get("supported_endpoints").and_then(Value::as_array) else {
-        return Vec::new();
-    };
     let mut protocols = Vec::new();
-    for item in items {
-        let Some(text) = item.as_str() else {
+    for key in ["supported_endpoints", "endpoints"] {
+        let Some(items) = row.get(key).and_then(Value::as_array) else {
             continue;
         };
-        let protocol = match text.trim().trim_start_matches('/') {
-            "messages" => "messages",
-            "chat" | "chat/completions" => "chat",
-            "responses" => "responses",
-            _ => continue,
-        };
-        if !protocols.iter().any(|have: &String| have == protocol) {
-            protocols.push(protocol.to_string());
+        for item in items {
+            let Some(text) = item.as_str() else {
+                continue;
+            };
+            let path = text
+                .trim()
+                .split('?')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('/');
+            let protocol = if path == "messages" || path.ends_with("/messages") {
+                "messages"
+            } else if path == "chat"
+                || path == "chat/completions"
+                || path.ends_with("/chat/completions")
+            {
+                "chat"
+            } else if path == "responses" || path.ends_with("/responses") {
+                "responses"
+            } else {
+                continue;
+            };
+            if !protocols.iter().any(|have: &String| have == protocol) {
+                protocols.push(protocol.to_string());
+            }
         }
     }
     protocols
@@ -473,11 +498,26 @@ pub fn protocols_for(
 }
 
 fn tools_supported(row: &Value) -> bool {
-    row.get("capabilities")
+    if let Some(flag) = row
+        .get("capabilities")
         .and_then(|caps| caps.get("tools"))
         .and_then(|tools| tools.get("supported"))
         .and_then(Value::as_bool)
-        .unwrap_or(false)
+    {
+        return flag;
+    }
+    declared_parameters(row)
+        .iter()
+        .any(|parameter| matches!(*parameter, "tools" | "tool_choice"))
+}
+
+/// `supported_parameters` is OpenRouter's per-model list of accepted request
+/// fields; it is the only capability statement its model list carries.
+fn declared_parameters(row: &Value) -> Vec<&str> {
+    row.get("supported_parameters")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
 }
 
 fn reasoning_state(row: &Value) -> (bool, bool) {
@@ -506,6 +546,12 @@ fn reasoning_state(row: &Value) -> (bool, bool) {
             .and_then(Value::as_array)
             .is_some_and(|levels| !levels.is_empty());
         return (supported, true);
+    }
+    if declared_parameters(row)
+        .iter()
+        .any(|parameter| matches!(*parameter, "reasoning" | "reasoning_effort"))
+    {
+        return (true, true);
     }
     (false, false)
 }
@@ -674,6 +720,56 @@ mod tests {
         assert!(parsed.modalities_known);
         assert!(parsed.reasoning_known);
         assert_eq!(parsed.supported_protocols, Vec::<String>::new());
+    }
+
+    #[test]
+    fn openrouter_list_reads_routing_cap_endpoints_and_parameters() {
+        let body = json!({"data": [{
+            "id": "deepseek/deepseek-v4.1-flash",
+            "name": "DeepSeek: V4.1 Flash",
+            "context_length": 1048576,
+            "architecture": {
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"]
+            },
+            "top_provider": {"context_length": 1048576, "max_completion_tokens": 943718},
+            "supported_parameters": ["tools", "tool_choice", "reasoning", "temperature"],
+            "endpoints": [
+                "/api/v1/chat/completions",
+                "/api/v1/completions",
+                "/api/v1/messages",
+                "/api/v1/responses"
+            ]
+        }, {
+            "id": "openai/gpt-4o-mini",
+            "context_length": 128000,
+            "endpoints": ["/api/v1/chat/completions"]
+        }]});
+        let parsed = parse_models(&body).unwrap();
+        assert_eq!(parsed[0].context_length, 1_048_576);
+        assert_eq!(parsed[0].max_completion_tokens, 943_718);
+        assert_eq!(
+            parsed[0].supported_protocols,
+            vec![
+                "chat".to_string(),
+                "messages".to_string(),
+                "responses".to_string()
+            ],
+            "legacy /completions is not a chat endpoint"
+        );
+        assert_eq!(
+            parsed[0].capabilities,
+            vec![
+                "text".to_string(),
+                "vision".to_string(),
+                "reasoning".to_string(),
+                "tools".to_string()
+            ]
+        );
+        assert!(parsed[0].modalities_known);
+        assert!(parsed[0].reasoning_known);
+        assert_eq!(parsed[1].supported_protocols, vec!["chat".to_string()]);
+        assert_eq!(parsed[1].max_completion_tokens, 0);
     }
 
     #[test]
