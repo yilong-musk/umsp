@@ -131,13 +131,16 @@ api_key_env = "DEEPSEEK_API_KEY"
 protocols = ["chat", "responses", "messages"]
 quirks = "deepseek"                # also determines the count_tokens proxy
 
-# The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code.
+# The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter.
 # `command-code` is the Command Code Provider API (`https://api.commandcode.ai/provider/v1`).
 # The $1 Go plan has no API access. GOAT, Pro, Max, Team, and Provider do. The key is
 # the Studio API key (`COMMAND_CODE_API_KEY`). A model's `supported_endpoints` narrows
 # which of chat, responses, and messages that backend is called with. Claude rows are
 # Messages only, so a Chat client is translated onto `/messages` instead of being
 # rejected by the upstream.
+# `openrouter` is `https://openrouter.ai/api/v1` with `OPENROUTER_API_KEY`; Messages is
+# under `https://openrouter.ai/api`. Its model rows list `endpoints` (not
+# `supported_endpoints`) and `top_provider.max_completion_tokens`; both are read.
 # `opencode-go` is the OpenCode Go subscription host (`https://opencode.ai/inference/go`),
 # not the pay-as-you-go host and not the free models. The key is a Console API key.
 # Requests send `User-Agent: umsp/<version>` and `x-opencode-session`. A client header

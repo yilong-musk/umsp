@@ -214,7 +214,7 @@ fn grok_accounts_are_independent_of_each_other_and_of_api_keys() {
 fn provider_add_needs_a_known_vendor() {
     let sb = Sandbox::new("unknown-vendor");
     let out = sb.run(
-        &["provider", "add", "--vendor", "openrouter", "--no-key"],
+        &["provider", "add", "--vendor", "not-a-vendor", "--no-key"],
         None,
     );
     assert!(!out.status.success());
@@ -223,10 +223,10 @@ fn provider_add_needs_a_known_vendor() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(text.contains("unknown vendor 'openrouter'"), "{text}");
+    assert!(text.contains("unknown vendor 'not-a-vendor'"), "{text}");
     assert!(
         text.contains(
-            "open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code"
+            "open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter"
         ),
         "{text}"
     );

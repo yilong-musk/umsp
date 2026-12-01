@@ -211,6 +211,15 @@ GOAT、Pro、Max、Team 和 Provider 套餐有。密钥在 Studio 里生成，�
 `supported_endpoints` 决定这条后端能打哪种协议。Claude 只有 Messages，
 所以 Chat 客户端会被翻译到 `/messages`，而不是直接打 Chat 被上游拒绝。
 
+## OpenRouter
+
+`umsp provider add --vendor openrouter` 走 `https://openrouter.ai/api/v1`，密钥变量名
+`OPENROUTER_API_KEY`。Chat、Responses、Messages 共用这个主机；Messages 在
+`https://openrouter.ai/api` 下（即 `/api/v1/messages`）。模型 id 保留 OpenRouter 的
+`作者/模型` 形式。每条模型列表行都带 `endpoints`，所以不支持某种协议的模型会被翻译到
+另一种协议，而不是打到错误的路径。Responses 是无状态的：上游对 `store: true` 和
+`previous_response_id` 直接返回 400。可选的 `HTTP-Referer` / `X-Title` 归属头不会发送。
+
 ## 文档
 
 | 文档 | 内容 |
