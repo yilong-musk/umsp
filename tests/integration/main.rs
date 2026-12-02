@@ -1,6 +1,6 @@
 //! End-to-end tests over the real router with a fake upstream.
 
-mod bindings;
+mod attribution;
 mod chat;
 mod client_limits;
 mod common;

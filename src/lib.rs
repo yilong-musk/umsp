@@ -5,7 +5,6 @@
 //! the real router; the binary lives in `main.rs`.
 
 pub mod adapter;
-pub mod bindings;
 pub mod capacity;
 pub mod catalog;
 pub mod chatgpt_oauth;

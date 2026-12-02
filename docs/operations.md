@@ -79,7 +79,8 @@ upstream_request_id, client_disconnected, fallbacks, quirks
 
 - No prompt/body is recorded by default.
 - `client_ip` is the effective source IP resolved at auth time (proxy-aware);
-  absent on pre-routing error rows and on rows written before device binding.
+  it is attribution only and never restricts a request. Absent on pre-routing
+  error rows.
 - Each line is a single `write_all` (single-line atomic); under 50-way concurrent load no lines are
   lost or interleaved (regression test `concurrent_appends_never_merge_or_drop_lines`).
 
@@ -148,8 +149,8 @@ journalctl --user -u umsp -f
 
 `EnvironmentFile=%h/.config/umsp/env` injects upstream keys via systemd. `ProtectHome=read-only`
 and `ReadWritePaths=%h/.local/share/umsp %h/.config/umsp/sessions` leave the rest of the home
-directory read-only: the process may write the ledger, the device-binding file
-(`client-bindings.json`) and OAuth session files, nothing else.
+directory read-only: the process may write the ledger, the per-client token-usage file and OAuth
+session files, nothing else.
 
 Hardening already baked into the unit (`deploy/umsp.service`, passes `systemd-analyze verify`):
 
@@ -158,7 +159,7 @@ Hardening already baked into the unit (`deploy/umsp.service`, passes `systemd-an
 | `MemoryMax` | `256M` | If exceeded, the process is OOM-killed by the cgroup and restarted via `Restart=on-failure` (measured peak 14 MB, ample headroom) |
 | `TasksMax` | `256` | Thread/task limit |
 | `LimitNOFILE` | `8192` | Concurrent connection fd limit |
-| `NoNewPrivileges` / `ProtectSystem=strict` / `ProtectHome=read-only` | — | Read-only system and home directories; only the state directory (ledger, device bindings) and `sessions/` are writable |
+| `NoNewPrivileges` / `ProtectSystem=strict` / `ProtectHome=read-only` | — | Read-only system and home directories; only the state directory (ledger, token usage) and `sessions/` are writable |
 | `PrivateTmp` | `true` | Private /tmp |
 
 Prerequisites: `~/.local/bin/umsp` exists, `umsp init` has generated
@@ -292,6 +293,6 @@ Now a single line is one `write_all` plus an in-process mutex. See
   no security upgrade); replacing it with jiff/time touches timestamps in the ledger, CLI, and stream
   parsing, so it is a separate project.
 - The gateway does not terminate TLS or enforce request-rate limits (RPM); put it behind a reverse
-  proxy (see [device binding](configuration.md#device-binding-tofu) for the `X-Forwarded-For`
-  requirements). Multi-replica/Redis aggregation and a UI are not implemented. Per-client token
-  budgets are enforced (see [configuration.md](configuration.md#client-limits)).
+  proxy (see [source IP attribution](configuration.md#source-ip-attribution) for the
+  `X-Forwarded-For` requirements). Multi-replica/Redis aggregation and a UI are not implemented.
+  Per-client token budgets are enforced (see [configuration.md](configuration.md#client-limits)).

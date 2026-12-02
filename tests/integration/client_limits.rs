@@ -53,13 +53,8 @@ async fn expired_key_is_rejected_before_binding() {
     assert_eq!(value["type"], "error");
     assert_eq!(value["error"]["type"], "authentication_error");
 
-    // Never reached the upstream, never claimed a device binding.
+    // Never reached the upstream, never wrote a ledger row.
     assert!(rec.seen.lock().unwrap().is_empty());
-    assert!(
-        umsp::bindings::BindingStore::load(&dir)
-            .bound_ip("tester")
-            .is_none()
-    );
 }
 
 #[tokio::test]

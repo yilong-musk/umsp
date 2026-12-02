@@ -206,8 +206,8 @@ pub struct RequestRecord {
     pub ts: String,
     pub request_id: String,
     pub client: String,
-    /// Effective source IP of the client (proxy-resolved). Absent on rows
-    /// written before device binding existed, and on pre-routing error rows.
+    /// Effective source IP of the client (proxy-resolved, ledger attribution
+    /// only). Absent on pre-routing error rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<String>,
     pub protocol: String,

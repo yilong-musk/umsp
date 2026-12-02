@@ -115,8 +115,8 @@ pub async fn serve(config_path: &std::path::Path, listen_override: Option<String
     use std::io::Write;
     let _ = std::io::stdout().flush();
 
-    // SIGHUP: atomically reload config, env keys, HTTP client, log store and
-    // device bindings when valid; keep the previous snapshot otherwise.
+    // SIGHUP: atomically reload config, env keys, HTTP client and log store
+    // when valid; keep the previous snapshot otherwise.
     let reload_state = state.clone();
     let config_path_owned = config_path.to_path_buf();
     let env_path_owned = env_path.clone();

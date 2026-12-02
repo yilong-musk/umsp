@@ -48,9 +48,6 @@ pub(super) struct Runtime {
     pub(super) env: Arc<EnvFile>,
     pub(super) http: reqwest::Client,
     pub(super) logs: LogWriter,
-    /// TOFU device bindings (client name -> source IP). Reloaded from disk on
-    /// SIGHUP so CLI `client unbind` / `rotate` edits reach the data plane.
-    pub(super) bindings: Arc<crate::bindings::BindingStore>,
     /// Last successful upstream model list, keyed by provider id.
     pub(super) catalog: Arc<HashMap<String, Vec<crate::catalog::ListedModel>>>,
     /// Precomputed logical models (`catalog::merge` over `cfg` + `catalog`).
@@ -129,7 +126,6 @@ impl AppState {
         let http_stream = upstream::build_stream_client()?;
         let state_dir = cfg.server.state_path();
         let logs = LogWriter::new(&state_dir);
-        let bindings = Arc::new(crate::bindings::BindingStore::load(&state_dir));
         let catalog = Arc::new(HashMap::new());
         let models = Arc::new(compute_models(&cfg, &catalog));
         let runtime = Arc::new(Runtime {
@@ -137,7 +133,6 @@ impl AppState {
             env: Arc::new(env),
             http,
             logs,
-            bindings,
             catalog,
             models,
         });
@@ -443,10 +438,9 @@ impl AppState {
 
     /// Atomically replace the reloadable runtime snapshot (SIGHUP reload).
     ///
-    /// Re-reads device bindings from the new `state_dir`, swaps the env file,
-    /// switches the log store when `state_dir` changed, rebuilds the HTTP
-    /// client when `request_timeout_s` changed (keeping existing pools when it
-    /// did not), and recomputes the merged model list.
+    /// Swaps the env file, switches the log store when `state_dir` changed,
+    /// rebuilds the HTTP client when `request_timeout_s` changed (keeping
+    /// existing pools when it did not), and recomputes the merged model list.
     pub fn reload(&self, cfg: Config, env: EnvFile) -> Result<()> {
         let current = self.runtime();
         let next_http = if cfg.server.request_timeout_s != current.cfg.server.request_timeout_s {
@@ -460,7 +454,6 @@ impl AppState {
         } else {
             None
         };
-        let next_bindings = Arc::new(crate::bindings::BindingStore::load(&state_dir));
         self.inner.budgets.reload(&state_dir);
         let next_cfg = Arc::new(cfg);
         let next_env = Arc::new(env);
@@ -472,7 +465,6 @@ impl AppState {
             env: next_env,
             http: next_http.unwrap_or_else(|| guard.http.clone()),
             logs: next_logs.unwrap_or_else(|| guard.logs.clone()),
-            bindings: next_bindings,
             catalog: Arc::clone(&guard.catalog),
             models,
         };
@@ -480,7 +472,7 @@ impl AppState {
         Ok(())
     }
 
-    /// Swap in a new config while keeping the current env file and bindings.
+    /// Swap in a new config while keeping the current env file.
     /// Returns the previous config.
     pub fn replace_config(&self, cfg: Config) -> Arc<Config> {
         let current = self.runtime();
@@ -504,26 +496,11 @@ impl AppState {
             env: Arc::clone(&guard.env),
             http: next_http.unwrap_or_else(|| guard.http.clone()),
             logs: next_logs.unwrap_or_else(|| guard.logs.clone()),
-            bindings: Arc::clone(&guard.bindings),
             catalog: Arc::clone(&guard.catalog),
             models,
         };
         *guard = Arc::new(runtime);
         prev
-    }
-
-    /// Current device-binding store (cheap Arc clone under a read lock).
-    pub fn bindings(&self) -> Arc<crate::bindings::BindingStore> {
-        Arc::clone(&self.runtime().bindings)
-    }
-
-    /// Re-read bindings from disk.
-    pub fn reload_bindings(&self, state_dir: &std::path::Path) {
-        let store = Arc::new(crate::bindings::BindingStore::load(state_dir));
-        let mut guard = self.inner.runtime.write().expect("runtime lock poisoned");
-        let mut next = (**guard).clone();
-        next.bindings = store;
-        *guard = Arc::new(next);
     }
 
     pub fn note_health(&self, provider: &str, status: u16, latency_ms: u64, error: Option<String>) {
