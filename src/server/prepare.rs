@@ -16,7 +16,7 @@ use crate::util;
 
 use super::admission::BudgetSlot;
 use super::error::{GatewayError, Protocol, gateway_error, messages_error};
-use super::log::{plog, plog_binding};
+use super::log::plog;
 use super::state::AppState;
 
 #[derive(Clone)]
@@ -36,8 +36,6 @@ pub(super) async fn auth_middleware(
     let matched = presented.and_then(|key| keys::authenticate(&cfg.clients, &key).cloned());
     match matched {
         Some(client) => {
-            // Expiry is checked before the device binding, so an expired key
-            // can never claim (or probe) a binding.
             if client.is_expired(chrono::Utc::now()) {
                 let request_id = util::new_request_id();
                 plog(
@@ -57,8 +55,8 @@ pub(super) async fn auth_middleware(
                     &request_id,
                 );
             }
-            // TOFU device binding: the first authenticated request binds the
-            // key to its effective source IP; later requests must match.
+            // Ledger attribution only: the effective source IP never gates a
+            // request.
             let peer = req
                 .extensions()
                 .get::<ConnectInfo<SocketAddr>>()
@@ -67,62 +65,10 @@ pub(super) async fn auth_middleware(
                 .headers()
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok());
-            let ip = crate::bindings::effective_client_ip(peer, xff).to_string();
-            match state.bindings().check_or_bind(&client.name, &ip) {
-                crate::bindings::BindOutcome::Allowed { first_use } => {
-                    if first_use {
-                        plog_binding("client_bound", &client.name, &ip, Some(&ip), "-");
-                    }
-                    req.extensions_mut().insert(AuthedClient(client));
-                    req.extensions_mut().insert(ClientIp(ip));
-                    next.run(req).await
-                }
-                crate::bindings::BindOutcome::Mismatch { bound_ip } => {
-                    let request_id = util::new_request_id();
-                    plog_binding(
-                        "device_mismatch",
-                        &client.name,
-                        &ip,
-                        Some(&bound_ip),
-                        &request_id,
-                    );
-                    // The caller may hold a leaked key: never echo the bound
-                    // IP (or any device detail) back in the error body.
-                    let message = "this key is bound to another device; the gateway admin can clear the binding with `umsp client unbind`";
-                    if req.uri().path().starts_with("/v1/messages") {
-                        messages_error(
-                            StatusCode::FORBIDDEN,
-                            "permission_error",
-                            "device_mismatch",
-                            message,
-                            &request_id,
-                        )
-                    } else {
-                        gateway_error(
-                            StatusCode::FORBIDDEN,
-                            "device_mismatch",
-                            message,
-                            &request_id,
-                        )
-                    }
-                }
-                crate::bindings::BindOutcome::PersistFailed => {
-                    let request_id = util::new_request_id();
-                    plog_binding(
-                        "binding_persist_failed",
-                        &client.name,
-                        &ip,
-                        None,
-                        &request_id,
-                    );
-                    gateway_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "binding_persist_failed",
-                        "device binding could not be persisted; request rejected",
-                        &request_id,
-                    )
-                }
-            }
+            let ip = crate::util::effective_client_ip(peer, xff).to_string();
+            req.extensions_mut().insert(AuthedClient(client));
+            req.extensions_mut().insert(ClientIp(ip));
+            next.run(req).await
         }
         None => {
             let request_id = util::new_request_id();
@@ -207,7 +153,7 @@ pub(super) fn auth_error(
 pub(super) struct Prepared {
     pub(super) cfg: Arc<Config>,
     pub(super) client: Client,
-    /// Effective source IP resolved by the auth layer (device binding).
+    /// Effective source IP resolved by the auth layer (ledger attribution only).
     pub(super) client_ip: String,
     pub(super) request_id: String,
     pub(super) started: Instant,

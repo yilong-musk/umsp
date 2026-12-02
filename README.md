@@ -70,22 +70,19 @@ curl -s http://127.0.0.1:3460/v1/chat/completions \
 
 `Authorization: Bearer ***` is equivalent to `x-api-key`.
 
-### Device binding (one key, one device)
+### Source IP attribution (one key, any device)
 
-Client keys use trust-on-first-use (TOFU) device binding: a new key is unbound,
-and the **first authenticated request** binds it to that request's source IP.
-Every later request with that key must come from the same IP or it is rejected
-with `403 device_mismatch` (the error body never reveals the bound IP).
-Bindings persist in `state_dir/client-bindings.json` and survive restarts.
+Client keys are not restricted by device or IP. The gateway resolves each
+request's effective source IP for the ledger only, so one key used from several
+machines stays traceable without being locked to one.
 
-- Behind a reverse proxy the real client IP is the rightmost `X-Forwarded-For`
+- Behind a reverse proxy the attributed IP is the rightmost `X-Forwarded-For`
   entry written by the trusted loopback proxy; client-supplied entries are
-  ignored. Local (loopback) callers bind to `127.0.0.1`.
-- `umsp client list` shows each key's bound IP. `umsp client unbind <name>`
-  clears a binding (the next request re-binds — use it when a device's IP
-  changes); `rotate` and `remove` clear it automatically.
-- Devices behind the same NAT share one public IP and are indistinguishable;
-  issue one key per device for attribution and per-device revocation.
+  ignored. Local (loopback) callers are recorded as `127.0.0.1`.
+- Issuing one key per device is still recommended: it gives per-device
+  revocation and cleaner `umsp usage by-client` numbers.
+- The ledger row carries `client_ip` (see `docs/operations.md`); nothing in
+  authentication, routing, or limits depends on it.
 
 ### Client limits
 
@@ -168,7 +165,8 @@ umsp provider list|add|remove|test      # upstream instances; add uses the built
 umsp login|logout grok                  # per-provider Grok device-code session
 umsp model list|add|remove              # logical models and aliases
 umsp model backend add|remove           # attach/detach a backend (--first = higher priority)
-umsp client list|add|remove|rotate|unbind # client keys (SHA-256 stored) + TOFU device binding
+umsp client list|add|remove|rotate          # client keys (SHA-256 stored) + limits
+umsp usage by-client                        # per-key usage from the ledger
 umsp env list|set|unset                 # upstream keys, masked
 umsp usage summary|by-model|prune       # query the request ledger
 umsp doctor [--online]                  # diagnostics; --online spends a few tokens

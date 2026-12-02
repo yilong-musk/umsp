@@ -78,24 +78,3 @@ pub fn plog(
     });
     eprintln!("{line}");
 }
-
-/// Operational log for device-binding events. Server-side only: the bound IP
-/// never appears in client-facing responses.
-pub(super) fn plog_binding(
-    event: &str,
-    client: &str,
-    presented_ip: &str,
-    bound_ip: Option<&str>,
-    request_id: &str,
-) {
-    let line = json!({
-        "ts": util::now_rfc3339(),
-        "level": if event == "client_bound" { "info" } else { "warn" },
-        "event": event,
-        "request_id": request_id,
-        "client": client,
-        "presented_ip": presented_ip,
-        "bound_ip": bound_ip,
-    });
-    eprintln!("{line}");
-}

@@ -335,8 +335,6 @@ pub enum ClientCmd {
     Rotate { name: String },
     /// Change a client's limits without rotating its key
     Update(ClientUpdateArgs),
-    /// Clear a client's device binding (next request re-binds, TOFU)
-    Unbind { name: String },
 }
 
 #[derive(Debug, clap::Args)]
@@ -404,8 +402,6 @@ pub enum KeyCmd {
     Add(ClientAddArgs),
     /// Alias of `client remove`
     Revoke { name: String },
-    /// Alias of `client unbind`
-    Unbind { name: String },
 }
 
 #[derive(Debug, Subcommand)]

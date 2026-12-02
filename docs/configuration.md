@@ -21,8 +21,8 @@ config path globally.
 | `umsp env list\|set\|unset` | Manage upstream keys in the env file (masked display only; `set` hides input on a TTY) |
 | `umsp model list [--aliases]\|add\|remove` | Manage the local model registry (logical id + aliases) |
 | `umsp model backend add\|remove` | Attach/detach a backend for an existing model (`--first` inserts at the front of the tie-break order) |
-| `umsp client list\|add\|remove\|rotate\|update\|unbind` | Manage client keys (only SHA-256 stored); `list` shows the TOFU device binding and limits, `update` changes limits, `unbind` clears the binding |
-| `umsp key list\|add\|revoke\|unbind` | Compatibility alias for `client` |
+| `umsp client list\|add\|remove\|rotate\|update` | Manage client keys (only SHA-256 stored); `list` shows limits and usage, `update` changes limits |
+| `umsp key list\|add\|revoke` | Compatibility alias for `client` |
 | `umsp usage summary\|by-client\|by-model\|by-protocol\|prune` | Aggregate the JSONL ledger |
 | `umsp probe --provider ID [--protocol chat\|responses] [--model ID]` | Send one minimal request (chat by default) to a provider |
 | `umsp call --model ID --prompt TEXT` | Call the upstream once directly (chat, non-streaming) |
@@ -102,7 +102,7 @@ for `config.toml` to preserve comments and formatting, writes a temporary file, 
 replaces it with `rename`; if a running `umsp serve` still holds the lock on `state_dir/umsp.pid`,
 it automatically sends `SIGHUP` to trigger a hot reload (disable with `--no-reload`). On `SIGHUP`
 the server atomically replaces its configuration, upstream env keys, HTTP client timeout, ledger
-store, and device bindings as one snapshot. A pid file left behind by a crashed server is not locked
+store, per-client token usage, and the merged model list as one snapshot. A pid file left behind by a crashed server is not locked
 and is never signalled. `umsp serve` refuses to start while another server holds the same pid file.
 
 ---
@@ -204,30 +204,26 @@ Conventions:
 - `/v1/models` shows exactly one entry per logical model, with no provider / upstream fields; view
   aliases with `umsp model list --aliases`.
 
-## Device binding (TOFU)
+## Source IP attribution
 
-Every client key is bound to one device by trust-on-first-use: the key starts
-unbound, the first authenticated request binds it to the effective source IP,
-and later requests from any other IP get `403 device_mismatch`. The error body
-never reveals the bound IP. Bindings live in `state_dir/client-bindings.json`
-(written atomically by the data plane, never in config.toml) and survive
-restarts; a corrupt file starts empty with an operational warning.
-
-Effective IP resolution:
+Requests are not restricted by source IP. The effective client IP is resolved
+only for the ledger row (`client_ip`), so one key used from several machines
+stays traceable:
 
 - The socket peer is used directly for non-loopback peers.
 - UMSP listens on loopback, so proxied requests arrive with peer `127.0.0.1`;
-  the real client IP is the **rightmost** `X-Forwarded-For` entry — the one the
+  the attributed IP is the **rightmost** `X-Forwarded-For` entry — the one the
   trusted proxy wrote. Entries left of it are client-supplied and ignored, and
   a non-parsing rightmost entry falls back to the peer address. Configure the
   proxy to overwrite the header (Caddy: `header_up X-Forwarded-For {remote_host}`).
 - **TCP passthrough edges need PROXY protocol.** A layer-4 proxy (e.g. haproxy
   in `mode tcp`) re-originates the connection, so the TLS terminator sees the
-  proxy's address, not the client's — every public key would bind to one shared
-  loopback identity. The real IP only survives if the proxy emits PROXY
-  protocol (haproxy: `send-proxy-v2`, plus `check-send-proxy` on health checks)
-  and the TLS terminator parses it **before** the handshake. In Caddy (>= 2.7)
-  that is a dedicated listener with an explicit `tls` marker after the wrapper:
+  proxy's address, not the client's — every public request would be attributed
+  to one shared loopback identity. The real IP only survives if the proxy emits
+  PROXY protocol (haproxy: `send-proxy-v2`, plus `check-send-proxy` on health
+  checks) and the TLS terminator parses it **before** the handshake. In Caddy
+  (>= 2.7) that is a dedicated listener with an explicit `tls` marker after the
+  wrapper:
 
   ```
   servers 127.0.0.1:8445 {
@@ -245,23 +241,6 @@ Effective IP resolution:
   fails. Use a TLS-level health check (`check-ssl` in haproxy) so probes do not
   abort mid-handshake.
 - In-process requests without a socket peer (tests) are treated as loopback.
-
-Lifecycle:
-
-- `umsp client list` shows `bound_ip` per client (`-` when unbound).
-- `umsp client unbind <name>` clears the binding; the next request re-binds.
-  Use it when the bound device's IP changes (dynamic broadband, travel).
-- `umsp client rotate <name>` issues a new key and clears the binding;
-  `remove` clears it too, so a re-added name never inherits an old binding.
-- The server re-reads the binding file on SIGHUP, so CLI edits reach the
-  running data plane without a restart.
-- A first-use binding that cannot be persisted fails the request closed
-  (`500 binding_persist_failed`) instead of silently resetting TOFU.
-
-Limits: devices behind one NAT share a public IP and cannot be told apart;
-binding is per key, so issue one key per device. Binding events (`client_bound`,
-`device_mismatch`) go to the operational log with both IPs; ledger rows carry
-`client_ip` for attribution.
 
 ## Client limits
 
@@ -282,8 +261,7 @@ umsp client update hermes --no-expiry             # never expires
   absolute whole-second UTC timestamp, `expires_at = "2026-12-25T02:00:00Z"`.
   No `expires_at` means the key never expires.
 - From that instant every request with the key gets `401 key_expired`
-  (`authentication_error` on `/v1/messages`). Expiry is checked before the
-  device binding, so an expired key never claims a binding.
+  (`authentication_error` on `/v1/messages`).
 - A malformed `expires_at` fails `umsp check` and is treated as expired at
   runtime (fail closed).
 - `umsp client rotate` keeps the expiry; `umsp client list` shows it.

@@ -1,5 +1,7 @@
 //! Small utilities: time, ids, keys, hex, durations, globs.
 
+use std::net::{IpAddr, Ipv4Addr};
+
 use crate::error::{Result, UmspError};
 use chrono::{DateTime, Local, SecondsFormat, TimeDelta, Utc};
 
@@ -268,6 +270,28 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8], mode: u32) -> std::io:
     ))
 }
 
+/// Source IP attributed to a request for the ledger.
+///
+/// `peer` is the socket peer address (`None` for the in-process test router,
+/// treated as loopback). `xff` is the raw `X-Forwarded-For` header value, if
+/// any. XFF is trusted only from loopback peers (the reverse proxy), and only
+/// its rightmost entry — the one the proxy itself wrote. A rightmost entry
+/// that does not parse falls back to the peer address; entries further left
+/// are client-controlled and never consulted.
+pub fn effective_client_ip(peer: Option<IpAddr>, xff: Option<&str>) -> IpAddr {
+    let peer = peer.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if peer.is_loopback() {
+        if let Some(ip) = xff
+            .and_then(|value| value.rsplit(',').next())
+            .map(str::trim)
+            .and_then(|entry| entry.parse::<IpAddr>().ok())
+        {
+            return ip;
+        }
+    }
+    peer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +419,28 @@ mod tests {
         assert_eq!(enc, "00010f10ff");
         assert_eq!(hex_decode(&enc).unwrap(), raw);
         assert!(hex_decode("abc").is_none());
+    }
+
+    #[test]
+    fn effective_client_ip_uses_the_rightmost_xff_from_loopback_only() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(effective_client_ip(None, None), ip("127.0.0.1"));
+        assert_eq!(effective_client_ip(None, Some("9.9.9.9")), ip("9.9.9.9"));
+        assert_eq!(
+            effective_client_ip(Some(ip("10.1.2.3")), Some("9.9.9.9")),
+            ip("10.1.2.3"),
+            "a non-loopback peer ignores XFF"
+        );
+        assert_eq!(
+            effective_client_ip(Some(ip("127.0.0.1")), Some("1.2.3.4, 5.6.7.8, 9.9.9.9")),
+            ip("9.9.9.9")
+        );
+        assert_eq!(
+            effective_client_ip(Some(ip("127.0.0.1")), Some("9.9.9.9, unknown")),
+            ip("127.0.0.1"),
+            "an unparsable rightmost entry falls back to the peer"
+        );
     }
 
     #[test]
