@@ -304,7 +304,9 @@ impl AppState {
         };
         if use_pin {
             if let Some((provider, reason)) = drop {
-                if self.forget_route(model, &provider) {
+                // An expired pin stays in place so `remember` can step its
+                // streak; a provider that actually failed is forgotten.
+                if reason != crate::route::PinDrop::Expired && self.forget_route(model, &provider) {
                     plog_route("route_unpin", model, &provider, reason.as_str());
                 }
             }
