@@ -254,20 +254,7 @@ pub(super) async fn prepare_request(
     let bytes = match axum::body::to_bytes(body, max_body).await {
         Ok(bytes) => bytes,
         Err(err) => {
-            let status = if err
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("length limit")
-            {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            let code = if status == StatusCode::PAYLOAD_TOO_LARGE {
-                "request_too_large"
-            } else {
-                "invalid_body"
-            };
+            let (status, code) = body_read_failure(&err.to_string());
             return Err(reject(status, code, "", 0, err.to_string()));
         }
     };
@@ -441,10 +428,48 @@ pub(super) fn log_gateway_error(
     state.finish_request(&record);
 }
 
+/// Why a failed request-body read is reported the way it is.
+///
+/// Only the body limit is a bad request: the client sent more than it declared
+/// or more than the gateway accepts. Anything else means the connection went
+/// away mid-upload (a proxy cancelling the request, a reset, a stall past the
+/// read deadline), so the ledger should blame a disconnect, not the payload.
+/// 499 is nginx's "client closed request"; `http` has no constant for it.
+fn client_closed_request() -> StatusCode {
+    StatusCode::from_u16(499).expect("499 is a valid status code")
+}
+
+fn body_read_failure(message: &str) -> (StatusCode, &'static str) {
+    if message.to_ascii_lowercase().contains("length limit") {
+        (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large")
+    } else {
+        (client_closed_request(), "client_disconnected")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_body_read_failure_names_the_side_at_fault() {
+        assert_eq!(
+            body_read_failure("length limit exceeded"),
+            (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large")
+        );
+        for message in [
+            "connection reset by peer",
+            "error reading a body from connection",
+            "operation timed out",
+        ] {
+            assert_eq!(
+                body_read_failure(message),
+                (client_closed_request(), "client_disconnected"),
+                "{message}"
+            );
+        }
+    }
 
     #[test]
     fn output_cap_uses_the_field_the_model_default_and_n() {
