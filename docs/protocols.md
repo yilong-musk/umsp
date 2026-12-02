@@ -58,8 +58,9 @@ these routes stay same-protocol passthrough.
   exhausted. Providers with fresh usage (U) are tried before providers with neither usage nor a
   usable balance (X), which are tried before balance-only providers (B). U is ranked by the
   tightest remaining fraction; only fractions are compared, never request/token/currency
-  absolutes. The provider that serves a model is remembered for five hours and is reused until
-  that record expires or the provider cannot take a request. Failover happens only **before any
+  absolutes. The provider that serves a model is pinned for 5 minutes, then 30 minutes, 1 hour and 6
+  hours (cap) on consecutive re-selections; a provider failure resets the ladder. The record is
+  reused until its window expires or the provider cannot take a request. Failover happens only **before any
   response bytes have been sent to the client** (once SSE has returned 200, it no longer switches),
   and each backend is tried at most once.
 - **Retryable**: connection errors, timeouts, 429, 5xx, 402; **not retried**: 400/401/403/404/422

@@ -4,16 +4,32 @@
 //! a missing or expired snapshot counts as "no data". Healthy providers are
 //! ordered U (fresh usage) > X (no data) > B (balance only), with U ranked by
 //! remaining fraction and configuration order as the final tie-break. The
-//! provider that serves a model sticks for [`PIN_TTL`]. The operator-facing
-//! rules are in `docs/model-routing.md` ("Capacity-aware selection").
+//! provider that serves a model sticks for a duration that grows with each
+//! consecutive re-selection (see [`PIN_TTLS`]). The operator-facing rules are
+//! in `docs/model-routing.md` ("Capacity-aware selection").
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub use crate::capacity::{BalanceSample, Capacity, UsageWindow};
 
-/// How long a per-model provider record stays in force.
-pub const PIN_TTL: Duration = Duration::from_secs(5 * 60 * 60);
+/// Stickiness ladder. The first successful selection holds for five minutes,
+/// and each later selection of the same provider (after the previous window
+/// expired without a failure) steps one rung up, capped at six hours. A
+/// provider failure clears the model's record and the next success starts at
+/// the first rung again. Later successes inside a live window never extend it.
+pub const PIN_TTLS: &[Duration] = &[
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(60 * 60),
+    Duration::from_secs(6 * 60 * 60),
+];
+
+/// Duration for the `streak`-th consecutive selection (1-based).
+pub fn pin_ttl(streak: u8) -> Duration {
+    let index = (usize::from(streak.max(1)) - 1).min(PIN_TTLS.len() - 1);
+    PIN_TTLS[index]
+}
 /// A usage snapshot is refreshed every four minutes; five keeps one miss fresh.
 pub const USAGE_SNAPSHOT_TTL: Duration = Duration::from_secs(5 * 60);
 /// Balance is refreshed on a five-minute poll, so the snapshot outlives one miss.
@@ -32,6 +48,10 @@ pub struct UsageSnapshot {
 pub struct Pin {
     pub provider_id: String,
     pub recorded_at: Instant,
+    /// How long this record stays in force.
+    pub ttl: Duration,
+    /// Consecutive selections that led to this record (1 = first rung).
+    pub streak: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +88,10 @@ pub struct Plan {
     pub provider_ids: Vec<String>,
     pub kind: PlanKind,
     /// Remove this pin before using `provider_ids`. The id is the one that was
-    /// stored, so a newer pin written by another request is left alone.
+    /// stored, so a newer pin written by another request is left alone. An
+    /// `Expired` pin is not removed: it carries the streak that the next
+    /// success of the same provider steps up, so the caller keeps it and lets
+    /// selection replace it.
     pub drop: Option<(String, PinDrop)>,
 }
 
@@ -112,18 +135,26 @@ impl RouteTable {
     }
 
     /// Record `provider` for `model` when no live pin exists. A live pin is
-    /// kept, including its original timestamp.
+    /// kept, including its original timestamp. An expired record for the same
+    /// provider steps the stickiness ladder; anything else starts at rung one.
     pub fn remember(&mut self, model: &str, provider: &str, now: Instant) -> bool {
+        let mut streak = 0u8;
         if let Some(pin) = self.pins.get(model) {
-            if now.saturating_duration_since(pin.recorded_at) <= PIN_TTL {
+            if now.saturating_duration_since(pin.recorded_at) <= pin.ttl {
                 return false;
             }
+            if pin.provider_id == provider {
+                streak = pin.streak;
+            }
         }
+        let streak = streak.saturating_add(1);
         self.pins.insert(
             model.to_string(),
             Pin {
                 provider_id: provider.to_string(),
                 recorded_at: now,
+                ttl: pin_ttl(streak),
+                streak,
             },
         );
         true
@@ -183,7 +214,7 @@ impl RouteTable {
         let mut drop = None;
         if use_pin {
             if let Some(pin) = self.pins.get(model) {
-                let reason = if now.saturating_duration_since(pin.recorded_at) > PIN_TTL {
+                let reason = if now.saturating_duration_since(pin.recorded_at) > pin.ttl {
                     Some(PinDrop::Expired)
                 } else if excluded.contains(&pin.provider_id) {
                     Some(PinDrop::Unreachable)
@@ -670,10 +701,10 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_at_exactly_five_hours_is_still_live() {
+    fn a_pin_at_exactly_its_ttl_is_still_live() {
         let now = now();
         let mut table = RouteTable::default();
-        table.remember("m", "od", earlier(now, PIN_TTL));
+        table.remember("m", "od", earlier(now, pin_ttl(1)));
         let plan = table.plan(
             "m",
             &ids(&["od", "other"]),
@@ -687,11 +718,15 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_older_than_five_hours_is_dropped_and_selection_runs() {
+    fn an_expired_pin_is_reported_and_selection_runs() {
         let now = now();
         let mut table = RouteTable::default();
         table.note_usage("fresh", vec![window(now, 5 * 3600, 1.0)]);
-        table.remember("m", "stale", earlier(now, PIN_TTL + Duration::from_secs(1)));
+        table.remember(
+            "m",
+            "stale",
+            earlier(now, pin_ttl(1) + Duration::from_secs(1)),
+        );
         let plan = table.plan(
             "m",
             &ids(&["stale", "fresh"]),
@@ -703,6 +738,48 @@ mod tests {
         assert_eq!(plan.kind, PlanKind::Ranked);
         assert_eq!(plan.provider_ids, ids(&["fresh", "stale"]));
         assert_eq!(plan.drop, Some(("stale".to_string(), PinDrop::Expired)));
+    }
+
+    #[test]
+    fn repeated_selections_step_the_stickiness_ladder_and_cap() {
+        let start = now();
+        let mut table = RouteTable::default();
+        let steps = [5 * 60, 30 * 60, 60 * 60, 6 * 60 * 60, 6 * 60 * 60];
+        let mut at = start;
+        for (index, expected) in steps.iter().enumerate() {
+            assert!(table.remember("m", "od", at), "selection {}", index + 1);
+            let pin = table.pin("m").unwrap();
+            assert_eq!(pin.streak as usize, index + 1);
+            assert_eq!(pin.ttl, Duration::from_secs(*expected));
+            assert_eq!(pin_ttl(pin.streak), pin.ttl);
+            at += pin.ttl + Duration::from_secs(1);
+        }
+    }
+
+    #[test]
+    fn a_different_provider_restarts_the_ladder() {
+        let start = now();
+        let mut table = RouteTable::default();
+        assert!(table.remember("m", "od", start));
+        let later = start + pin_ttl(1) + Duration::from_secs(1);
+        assert!(table.remember("m", "other", later));
+        let pin = table.pin("m").unwrap();
+        assert_eq!(pin.provider_id, "other");
+        assert_eq!(pin.streak, 1);
+        assert_eq!(pin.ttl, pin_ttl(1));
+    }
+
+    #[test]
+    fn forgetting_the_pin_restarts_the_ladder() {
+        let start = now();
+        let mut table = RouteTable::default();
+        assert!(table.remember("m", "od", start));
+        let later = start + pin_ttl(1) + Duration::from_secs(1);
+        assert!(table.remember("m", "od", later));
+        assert_eq!(table.pin("m").unwrap().streak, 2);
+        assert!(table.forget_if("m", "od"));
+        assert!(table.remember("m", "od", later + Duration::from_secs(1)));
+        assert_eq!(table.pin("m").unwrap().streak, 1);
     }
 
     #[test]

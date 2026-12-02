@@ -14,7 +14,8 @@ protocol — or translates it when the backend cannot. No UI, database, Redis, o
   JSONL request ledger in `~/.local/share/umsp/`.
 - Logical models: callers see one model id; each model has an ordered `backends` list.
 - Capacity-aware selection: fresh usage first (U), then no data (X), then balance-only (B);
-  a successful provider stays pinned for five hours.
+  a successful provider is pinned for 5 min, then 30 min, 1 h, and 6 h (cap) on
+  consecutive re-selections; a failure restarts at 5 min.
 - Per-provider circuit breaking, DeepSeek balance health, Grok weekly-quota polling.
   Qwen Token Plan has neither, so it stays in X.
 - Client requests are provider-invisible; upstream errors are mapped to neutral gateway errors.
