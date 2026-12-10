@@ -112,6 +112,10 @@ umsp usage prune --days 30 --json    # keep the last 30 days; today's file is ne
 umsp usage prune --before 30d        # equivalent form (mutually exclusive with --days)
 ```
 
+`umsp usage by-provider` lists every configured provider instance, including instances with zero
+traffic in the window; a provider that was removed from the config still appears while the ledger
+holds rows for it. Tokens are booked to the instance that actually served the request.
+
 - In `summary`, `requests` / `by_status` / `by_protocol` / `by_model` / `by_client` / `by_provider`
   all aggregate the same set of records, and the sum of buckets always equals `requests` (unit test
   `aggregate_buckets_and_tokens_match_the_record_count`).
