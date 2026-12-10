@@ -6,17 +6,16 @@
 
 [Deutsch](README.de.md) | [English](README.md) | [Español](README.es.md) | [Français](README.fr.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Português](README.pt.md) | Русский | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
-Шлюз ИИ: **один бинарник, только loopback**. На одном порту отдаёт OpenAI Chat Completions, OpenAI Responses и Anthropic Messages и пересылает каждый запрос upstream, который говорит тем же протоколом, — или переводит, если бэкенд не умеет. Без интерфейса, базы, Redis и Docker.
-
-- Один бинарник `umsp`; конфиг в `~/.config/umsp/config.toml`, ключи в `~/.config/umsp/env` (0600), журнал запросов JSONL в `~/.local/share/umsp/`.
-- Логические модели: вызывающий видит один id модели; у каждой модели упорядоченный список `backends`.
-- Выбор по ёмкости: сначала свежее использование (U), затем нет данных (X), затем только баланс (B); успешный provider остаётся закреплённым пять часов.
-- Размыкатель на каждый provider, здоровье баланса DeepSeek, опрос недельной квоты Grok. У Qwen Token Plan нет ни того ни другого, поэтому он остаётся в X.
-- Запросы клиента не показывают provider; ошибки upstream отображаются в нейтральные ошибки шлюза.
+Шлюз ИИ: **один бинарник, только loopback**. Отдаёт OpenAI Chat Completions, OpenAI
+Responses и Anthropic Messages на одном порту, пересылает каждый запрос в upstream и
+переводит между протоколами, когда бэкенд не умеет протокол вызывающего. Без интерфейса,
+базы данных, Redis и Docker.
 
 ## Встроенные поставщики
 
-`umsp vendor list` печатает каталог ниже. `provider add --vendor <id>` превращает поставщика в независимый экземпляр provider: если добавить одного и того же поставщика дважды, получатся `deepseek` и `deepseek-2`, у каждого свой ключ, размыкатель и OAuth-сессия. Эндпоинты, протоколы и quirks берутся из каталога.
+`umsp vendor list` печатает каталог ниже. `provider add --vendor <id>` превращает поставщика
+в независимый экземпляр provider: если добавить одного и того же поставщика дважды, получатся
+`deepseek` и `deepseek-2`, у каждого свой ключ и OAuth-сессия.
 
 <table>
   <thead>
@@ -34,8 +33,8 @@
   </tbody>
 </table>
 
-Provider вне каталога добавляется через `provider add --base-url URL --protocols chat,responses` и сохраняется как `vendor = "custom"`.
-
+Поставщик вне каталога добавляется через `provider add --base-url URL --protocols chat,responses`
+и сохраняется как `vendor = "custom"`.
 
 ## Быстрый старт
 
@@ -45,12 +44,14 @@ Provider вне каталога добавляется через `provider add
 
 ```bash
 tar -xzf umsp-<version>-x86_64-unknown-linux-musl.tar.gz
-install -Dm755 umsp-<version>-x86_64-unknown-linux-musl/umsp ~/.local/bin/umsp
 sha256sum -c umsp-<version>-x86_64-unknown-linux-musl.tar.gz.sha256
-file ~/.local/bin/umsp                   # статическая линковка
+install -Dm755 umsp-<version>-x86_64-unknown-linux-musl/umsp ~/.local/bin/umsp
+file ~/.local/bin/umsp                   # static-pie linked
 ```
 
-Аннотированный тег `vX.Y.Z` (номер должен совпасть с `version` в `Cargo.toml`) публикует этот архив как GitHub Release, подписанный minisign ([`umsp.pub`](umsp.pub)). Ставить его вам: у репозитория нет и доступа к хосту. См. [Установка релиза](docs/operations.md#installing-a-release).
+Теги публикуют подписанные архивы; проверяйте их через [`umsp.pub`](umsp.pub) (minisign). Установка
+остаётся за вами — у репозитория нет доступа к хосту. См.
+[Установка релиза](docs/operations.md#installing-a-release).
 
 ### Сборка из исходников
 
@@ -71,38 +72,47 @@ umsp check --json                        # должно быть зелёным
 umsp serve                               # печатает {"event":"ready",...}
 ```
 
-Вызов из другого терминала:
+`umsp init` пишет рабочую конфигурацию с OpenDesign и DeepSeek; добавляйте поставщиков через
+`umsp provider add --vendor <id>`.
+
+### Первый запрос
 
 ```bash
 export UMSP_API_KEY=umsp_xxx
-curl -s http://127.0.0.1:3460/v1/models -H "x-api-key: ***" | jq
+curl -s http://127.0.0.1:3460/v1/models -H "x-api-key: $UMSP_API_KEY" | jq
 
 curl -s http://127.0.0.1:3460/v1/chat/completions \
-  -H "x-api-key: ***" -H 'Content-Type: application/json' \
+  -H "x-api-key: $UMSP_API_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Reply with only: OK"}]}' | jq
 ```
 
 `Authorization: Bearer ***` равнозначно `x-api-key`.
 
-### Привязка устройства (один ключ, одно устройство)
+### Ключи клиента и лимиты
 
-Ключи клиента привязывают устройство при первом использовании (TOFU): новый ключ не привязан, и **первый аутентифицированный запрос** привязывает его к исходному IP этого запроса. Каждый следующий запрос с этим ключом должен прийти с того же IP, иначе он отвергается с `403 device_mismatch` (тело ошибки никогда не раскрывает привязанный IP). Привязки лежат в `state_dir/client-bindings.json` и переживают перезапуск.
+Каждый ключ может нести необязательные лимиты; не задано — значит без лимита. Они задаются в
+`umsp client add` и меняются через `umsp client update <name>`:
 
-- За обратным прокси настоящий IP клиента — самая правая запись `X-Forwarded-For`, которую записал доверенный loopback-прокси; записи, подставленные клиентом, игнорируются. Локальные (loopback) вызывающие привязываются к `127.0.0.1`.
-- `umsp client list` показывает привязанный IP каждого ключа. `umsp client unbind <name>` снимает привязку (следующий запрос привяжет заново — когда у устройства сменился IP); `rotate` и `remove` снимают её сами.
-- Устройства за одним NAT делят один публичный IP и неразличимы; выдавайте по ключу на устройство для учёта и отзыва по устройству.
+- `--expires-in 30d` — после этого срока ключ отвергается (`--no-expiry` снимает срок).
+- `--max-concurrency 1` — одновременно не больше N (1-9) вызовов модели (`--no-concurrency-limit`).
+- `--budget-tokens 5000000` — пожизненный бюджет токенов (`--reset-usage` / `--no-budget`).
 
-### Лимиты клиента
-
-У каждого ключа могут быть необязательные лимиты; не задано — значит без лимита. Ставятся в `umsp client add` и меняются через `umsp client update <name>`:
-
-- `--expires-in 30d` — после этого срока ключ отвергается с `401 key_expired` (`--no-expiry` у `update` снимает срок).
-- `--max-concurrency 1` — одновременно не больше N (1-9) вызовов модели; лишние получают `429 concurrency_limit` (`--no-concurrency-limit` снимает ограничение).
-- `--budget-tokens 5000000` — пожизненный бюджет токенов. Каждый вызов сначала резервирует потолок вывода (значение модели по умолчанию, если запрос его не задал) и отвергается с `403 budget_exhausted`, если не помещается; фактический расход списывается потом (`--reset-usage` / `--no-budget` у `update`).
-
+Ключи не привязаны к устройству или IP. Один ключ на устройство всё равно рекомендуется: это даёт
+отзыв по устройству и более чистые цифры в `umsp usage by-client`.
 Подробности: [docs/configuration.md](docs/configuration.md#client-limits).
 
 ## Конфигурация
+
+`umsp init` пишет `~/.config/umsp/config.toml`. Поставщики, модели и клиенты
+управляются из CLI; ручное редактирование нужно только для продвинутых полей.
+
+- Ключи upstream лежат в `~/.config/umsp/env`, никогда в `config.toml`; `api_key_env` хранит
+  только имя переменной.
+- Приоритет: `--config` > `$UMSP_CONFIG` > `~/.config/umsp/config.toml`;
+  `$UMSP_LISTEN`, `$UMSP_STATE_DIR`, `$UMSP_ENV_FILE` перекрывают отдельные пути.
+- Вызывающие видят только логические id моделей. Шлюз читает список моделей каждого provider каждые
+  12 часов, а `umsp catalog refresh` читает сразу. `allowed_models = ["*"]` (или
+  пустой список) открывает клиенту весь каталог.
 
 Минимальный `~/.config/umsp/config.toml`:
 
@@ -126,81 +136,66 @@ aliases = ["deepseek-flash"]
 context_length = 1048000
 max_completion_tokens = 128000
 capabilities = ["text", "vision", "tools", "reasoning"]
-backends = [
-  { provider = "deepseek", upstream = "deepseek-flash" },
-]
+backends = [{ provider = "deepseek", upstream = "deepseek-flash" }]
 
 [[clients]]
 name = "hermes"
 key_hash = "sha256:..."                   # пишет `umsp client add`
 key_prefix = "umsp_ab12cd34"
 allowed_models = ["*"]
-allowed_protocols = ["chat", "responses", "messages"]
 ```
 
-- Ключи upstream никогда не попадают в `config.toml`; там только имена `api_key_env`.
-- Приоритет: `--config` > `$UMSP_CONFIG` > `~/.config/umsp/config.toml`; `$UMSP_LISTEN`, `$UMSP_STATE_DIR`, `$UMSP_ENV_FILE` перекрывают отдельные пути.
-- `/v1/models` содержит одну запись на логическую модель и никогда не показывает provider. Каждые 12 часов шлюз читает список моделей каждого provider и убирает дубли по id. Контекст, предел вывода, отображаемое имя и возможности берутся из этого списка, когда provider их прислал, включая каждый ярус контекста. Одно `context_length` — единственный ярус или наибольший, если в списке их несколько. Документированное значение по умолчанию заполняет поле, которое список оставил пустым, и никогда не затирает значение upstream. Рукописная запись `[[models]]` заполняет то, что после этого всё ещё пусто. `umsp catalog refresh` читает сразу. `allowed_models = ["*"]` (или пустой список) показывает этот полный каталог.
-- `provider add --vendor ID` принимает только id поставщика и ключ; каждое добавление получает свой id.
-
-Полная схема, управление provider/model/client и все примеры CLI: [docs/configuration.md](docs/configuration.md).
+Полная схема и справочник CLI: [docs/configuration.md](docs/configuration.md).
 
 ## Частые команды
 
 ```bash
 umsp provider list|add|remove|test      # экземпляры upstream; add берёт встроенный каталог
-umsp login|logout grok                  # сессия кода устройства Grok, на каждый provider
+umsp login|logout <provider>            # сессии OAuth (Grok, ChatGPT)
 umsp model list|add|remove              # логические модели и псевдонимы
-umsp model backend add|remove           # прицепить или снять бэкенд (--first = выше приоритет)
-umsp client list|add|remove|rotate|unbind # ключи клиента (хранится SHA-256) + привязка TOFU
+umsp model backend add|remove           # прицепить или снять бэкенд
+umsp client list|add|remove|rotate      # ключи клиента и лимиты
 umsp env list|set|unset                 # ключи upstream, маскируются
-umsp usage summary|by-model|prune       # запрос журнала
+umsp usage summary|by-model|by-client|prune
 umsp doctor [--online]                  # диагностика; --online тратит несколько токенов
 ```
 
-Каждая подкоманда поддерживает `--json`. Полная таблица подкоманд и флагов — в [docs/configuration.md](docs/configuration.md).
+Каждая подкоманда поддерживает `--json`.
 
 ## Конечные точки HTTP
 
 | Метод | Путь | Auth | Назначение |
 |---|---|---|---|
-| GET | `/healthz` | Нет | Состояние, которое можно спросить curl: размыкатель, сбои, последний результат, свежий `usage` |
-| GET | `/metrics` | Нет | Текст Prometheus, в памяти, только loopback |
-| GET | `/v1/models` | Да | Реестр логических моделей (плоские метаданные + конверт `meta`) |
+| GET | `/healthz` | Нет | Состояние, размыкатель, свежее использование |
+| GET | `/metrics` | Нет | Текст Prometheus, только loopback |
+| GET | `/v1/models` | Да | Реестр логических моделей |
 | POST | `/v1/chat/completions` | Да | Chat Completions, поток и без потока |
 | POST | `/v1/responses` | Да | Responses, поток и без потока |
 | POST | `/v1/messages` | Да | Anthropic Messages, поток и без потока |
 | POST | `/v1/messages/count_tokens` | Да | Проксируется там, где бэкенд это умеет |
 | HEAD | `/api/hello` | Нет | Прогрев соединения Claude Code |
 
-Поведение конечных точек, отображение ошибок, метрики, поля журнала, юнит systemd, коды выхода и диагностика: [docs/operations.md](docs/operations.md).
+## Подписки
 
-## Подписки Grok
+Grok и ChatGPT используют сессии OAuth вместо ключей API; каждый id provider получает свой
+файл сессии.
 
-`umsp provider add --vendor grok` создаёт provider на сессии OAuth с кодом устройства в `{config_dir}/sessions/<id>.json`. `umsp provider add --vendor chatgpt` использует Sign in with ChatGPT (PKCE на `127.0.0.1`, использование плана на `https://api.openai.com/v1/responses` с `store: false` и обязательным потоком). Ни одно из двух разрешений не является ключом API, и две сессии никогда не делят refresh token. `umsp login <id>` входит в один provider; `umsp logout <id>` удаляет только этот файл.
+```bash
+umsp provider add --vendor grok && umsp login grok
+umsp provider add --vendor chatgpt && umsp login chatgpt
+```
 
-> **Экспериментально / риск для аккаунта.** Поддержка Grok использует публичный OAuth-клиент CLI и конечную точку подписки `cli-chat-proxy`. Это не официальная интеграция API xAI: она может сломаться без предупреждения и может нарушать условия xAI, включая блокировку аккаунта. Используйте только с аккаунтом, которым готовы рискнуть.
-
-Шлюз отправляет требуемый `x-grok-client-version` (перекрывается `UMSP_GROK_CLI_VERSION`, когда xAI поднимает минимум). Недельное использование подписки читается с конечной точки биллинга, а не из короткоживущих заголовков `x-ratelimit-*`. Подробности: [docs/model-routing.md](docs/model-routing.md).
-
-## Qwen Token Plan
-
-`umsp provider add --vendor qwen-token-plan` использует хост Qwen Token Plan из консоли подписки (`token-plan.maas.qianwenaiapi.com`), а не оплату по факту DashScope и не международный хост `qwencloudapi.com`. Ключ `sk-` или хост DashScope этот план не списывают. Chat идёт на `https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1`, Responses на `https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/responses`, Messages на `https://token-plan.maas.qianwenaiapi.com/apps/anthropic`. Переменная ключа — `QWEN_TOKEN_PLAN_API_KEY`. План описан для интерактивных клиентов. Старый региональный хост `token-plan.cn-beijing.maas.aliyuncs.com` всё ещё отвечает, но это не URL консоли.
-
-## OpenCode Go
-
-`umsp provider add --vendor opencode-go` использует хост подписки OpenCode Go `https://opencode.ai/inference/go`, а не хост оплаты по факту и не бесплатные модели (те вне OpenCode возвращают 403). Ключ — это ключ API консоли, он хранится как `OPENCODE_GO_API_KEY`. Chat и Responses используют базу OpenAI; Messages использует `https://opencode.ai/inference/go/anthropic`. Каждый запрос шлёт `User-Agent: umsp/<version>` и `x-opencode-session`. Заголовок клиента с этим именем сохраняется; иначе шлюз хеширует модель и первое сообщение, чтобы один разговор оставался на одной сессии. Go не публикует баланс и снимок остатка квоты, поэтому provider сортируется как неизмеренный.
-
-## Command Code
-
-`umsp provider add --vendor command-code` использует Provider API по адресу `https://api.commandcode.ai/provider/v1`. План Go за 1 $ в месяц этот API не включает. GOAT, Pro, Max, Team и план Provider включают. Ключ берётся в Studio и хранится как `COMMAND_CODE_API_KEY`. Chat, Responses и Messages делят эту базу. Каждая строка списка моделей называет `supported_endpoints`; модель Claude — только Messages, поэтому клиент Chat переводится на `/messages`, а не отправляется в Chat Completions.
+Grok — это интеграция подписки через CLI-прокси, а не официальный API: она может сломаться без
+предупреждения и может нарушать условия обслуживания xAI, вплоть до блокировки аккаунта. Используйте
+её только с аккаунтом, которым готовы рискнуть. ChatGPT использует Sign in with ChatGPT (PKCE на
+`127.0.0.1`). Подробности: [docs/model-routing.md](docs/model-routing.md).
 
 ## Документация
 
 | Документ | Содержание |
 |---|---|
 | [docs/configuration.md](docs/configuration.md) | Схема конфига, справочник CLI, сценарии provider/model/client |
-| [docs/operations.md](docs/operations.md) | Конечные точки, метрики, журнал, коды выхода, systemd, диагностика, измерения |
+| [docs/operations.md](docs/operations.md) | Конечные точки, метрики, журнал, коды выхода, systemd, диагностика |
 | [docs/protocols.md](docs/protocols.md) | Quirks каждого upstream, переключение, прозрачность, SSE, Responses, Messages |
 | [docs/model-routing.md](docs/model-routing.md) | Логические модели, бэкенды, классы ёмкости, закрепление, квота Grok |
 | [docs/protocol-matrix.md](docs/protocol-matrix.md) | Матрица перевода между протоколами и поля с потерей |
@@ -214,7 +209,8 @@ make check          # fmt + clippy -D warnings + тесты + проверка �
 ./scripts/build-musl.sh
 ```
 
-Текст репозитория только на английском (`AGENTS.md`). Английский — единственный источник истины; эта страница — его русский перевод. Снимки вех в `docs/internal/` — история, а не текущее поведение.
+Текст репозитория только на английском (`AGENTS.md`); локализованные копии этой страницы лежат в
+`README.<tag>.md`.
 
 ## License
 
