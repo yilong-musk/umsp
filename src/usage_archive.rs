@@ -193,11 +193,12 @@ pub fn refresh(state_dir: &Path) -> io::Result<usize> {
         };
         let meta = entry.metadata()?;
         let current = source_meta(&meta);
-        if state.files.get(&stem) == Some(&current) {
+        let archived = dir.join(format!("{stem}.jsonl"));
+        if state.files.get(&stem) == Some(&current) && archived.exists() {
             continue;
         }
         let rows = build_day(&path)?;
-        write_day(&dir.join(format!("{stem}.jsonl")), &rows)?;
+        write_day(&archived, &rows)?;
         state.files.insert(stem, current);
         rebuilt += 1;
     }
