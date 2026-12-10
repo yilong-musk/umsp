@@ -6,23 +6,16 @@
 
 [German](README.de.md) | English | [Spanish](README.es.md) | [French](README.fr.md) | [Japanese](README.ja.md) | [Korean](README.ko.md) | [Portuguese](README.pt.md) | [Russian](README.ru.md) | [Chinese (Simplified)](README.zh-CN.md) | [Chinese (Traditional)](README.zh-TW.md)
 
-A **single-binary, loopback-only** AI gateway. It exposes OpenAI Chat Completions, OpenAI Responses,
-and Anthropic Messages on one port, then forwards each request to an upstream that speaks the same
-protocol — or translates it when the backend cannot. No UI, database, Redis, or Docker.
-
-- One `umsp` binary; config in `~/.config/umsp/config.toml`, keys in `~/.config/umsp/env` (0600),
-  JSONL request ledger in `~/.local/share/umsp/`.
-- Logical models: callers see one model id; each model has an ordered `backends` list.
-- Capacity-aware selection: fresh usage first (U), then no data (X), then balance-only (B);
-  a successful provider is pinned for 5 min, then 30 min, 1 h, and 6 h (cap) on
-  consecutive re-selections; a failure restarts at 5 min.
-- Per-provider circuit breaking, DeepSeek balance health, Grok weekly-quota polling.
-  Qwen Token Plan has neither, so it stays in X.
-- Client requests are provider-invisible; upstream errors are mapped to neutral gateway errors.
+A **single-binary, loopback-only** AI gateway. It exposes OpenAI Chat Completions, OpenAI
+Responses, and Anthropic Messages on one port, forwards each request to an upstream, and
+translates between protocols when the backend cannot speak the caller one. No UI,
+database, Redis, or Docker.
 
 ## Built-in vendors
 
-`umsp vendor list` prints the catalog below. `provider add --vendor <id>` turns one vendor into an independent provider instance: adding the same vendor twice yields `deepseek` and `deepseek-2`, each with its own key, circuit breaker, and OAuth session. Endpoints, protocols, and quirks come from the catalog.
+`umsp vendor list` prints the catalog below. `provider add --vendor <id>` turns one vendor
+into an independent provider instance: adding the same vendor twice yields `deepseek` and
+`deepseek-2`, each with its own key and OAuth session.
 
 <table>
   <thead>
@@ -40,26 +33,24 @@ protocol — or translates it when the backend cannot. No UI, database, Redis, o
   </tbody>
 </table>
 
-A provider outside the catalog is added with `provider add --base-url URL --protocols chat,responses` and stored as `vendor = "custom"`.
-
+A provider outside the catalog is added with `provider add --base-url URL --protocols chat,responses`
+and stored as `vendor = "custom"`.
 
 ## Quick start
 
 ### Install
 
-Release package (no Rust toolchain on the server):
+Release package (no Rust toolchain needed on the server):
 
 ```bash
 tar -xzf umsp-<version>-x86_64-unknown-linux-musl.tar.gz
-install -Dm755 umsp-<version>-x86_64-unknown-linux-musl/umsp ~/.local/bin/umsp
 sha256sum -c umsp-<version>-x86_64-unknown-linux-musl.tar.gz.sha256
-file ~/.local/bin/umsp                   # statically linked
+install -Dm755 umsp-<version>-x86_64-unknown-linux-musl/umsp ~/.local/bin/umsp
+file ~/.local/bin/umsp                   # static-pie linked
 ```
 
-Pushing an annotated tag `vX.Y.Z` (the number must match `version` in `Cargo.toml`)
-publishes this archive as a GitHub Release, signed with minisign
-([`umsp.pub`](umsp.pub)). Installing it is up to you: the repository also
-gets no host access. See
+Tags publish signed archives; check them with [`umsp.pub`](umsp.pub) (minisign). Installing
+is up to you — the repository has no host access. See
 [Installing a release](docs/operations.md#installing-a-release).
 
 ### Build from source
@@ -81,7 +72,10 @@ umsp check --json                        # must be green
 umsp serve                               # prints {"event":"ready",...}
 ```
 
-Call it from another terminal:
+`umsp init` writes a working config with OpenDesign and DeepSeek; add more vendors with
+`umsp provider add --vendor <id>`.
+
+### First request
 
 ```bash
 export UMSP_API_KEY=umsp_xxx
@@ -94,37 +88,31 @@ curl -s http://127.0.0.1:3460/v1/chat/completions \
 
 `Authorization: Bearer ***` is equivalent to `x-api-key`.
 
-### Source IP attribution (one key, any device)
-
-Client keys are not restricted by device or IP. The gateway resolves each
-request's effective source IP for the ledger only, so one key used from several
-machines stays traceable without being locked to one.
-
-- Behind a reverse proxy the attributed IP is the rightmost `X-Forwarded-For`
-  entry written by the trusted loopback proxy; client-supplied entries are
-  ignored. Local (loopback) callers are recorded as `127.0.0.1`.
-- Issuing one key per device is still recommended: it gives per-device
-  revocation and cleaner `umsp usage by-client` numbers.
-- The ledger row carries `client_ip` (see `docs/operations.md`); nothing in
-  authentication, routing, or limits depends on it.
-
-### Client limits
+### Client keys and limits
 
 Each key can carry optional limits; unset means unlimited. Set them on
 `umsp client add` and change them with `umsp client update <name>`:
 
-- `--expires-in 30d` — the key is rejected with `401 key_expired` after that
-  (`--no-expiry` on `update` removes it).
-- `--max-concurrency 1` — at most N (1-9) model calls in flight; more get
-  `429 concurrency_limit` (`--no-concurrency-limit` removes it).
-- `--budget-tokens 5000000` — lifetime token budget. Each call first reserves
-  the output it may produce (the model's default when the request sets no cap)
-  and is refused with `403 budget_exhausted` when that does not fit; real usage
-  is charged afterwards (`--reset-usage` / `--no-budget` on `update`).
+- `--expires-in 30d` — reject the key after that (`--no-expiry` removes it).
+- `--max-concurrency 1` — at most N (1-9) model calls in flight (`--no-concurrency-limit`).
+- `--budget-tokens 5000000` — lifetime token budget (`--reset-usage` / `--no-budget`).
 
+Keys are not bound to a device or IP. One key per device is still recommended: it gives
+per-device revocation and cleaner `umsp usage by-client` numbers.
 Details: [docs/configuration.md](docs/configuration.md#client-limits).
 
 ## Configuration
+
+`umsp init` writes `~/.config/umsp/config.toml`. Providers, models, and clients are
+managed from the CLI; hand-editing is only needed for advanced fields.
+
+- Upstream keys live in `~/.config/umsp/env`, never in `config.toml`; `api_key_env` holds
+  the variable name only.
+- Precedence: `--config` > `$UMSP_CONFIG` > `~/.config/umsp/config.toml`;
+  `$UMSP_LISTEN`, `$UMSP_STATE_DIR`, `$UMSP_ENV_FILE` override individual paths.
+- Callers see logical model ids only. The gateway reads each provider's model list every
+  12 hours, and `umsp catalog refresh` reads immediately. `allowed_models = ["*"]` (or an
+  empty list) exposes the full catalog to a client.
 
 Minimal `~/.config/umsp/config.toml`:
 
@@ -148,141 +136,66 @@ aliases = ["deepseek-flash"]
 context_length = 1048000
 max_completion_tokens = 128000
 capabilities = ["text", "vision", "tools", "reasoning"]
-backends = [
-  { provider = "deepseek", upstream = "deepseek-flash" },
-]
+backends = [{ provider = "deepseek", upstream = "deepseek-flash" }]
 
 [[clients]]
 name = "hermes"
 key_hash = "sha256:..."                   # written by `umsp client add`
 key_prefix = "umsp_ab12cd34"
 allowed_models = ["*"]
-allowed_protocols = ["chat", "responses", "messages"]
 ```
 
-- Upstream keys never go in `config.toml`; only `api_key_env` names do.
-- Precedence: `--config` > `$UMSP_CONFIG` > `~/.config/umsp/config.toml`;
-  `$UMSP_LISTEN`, `$UMSP_STATE_DIR`, `$UMSP_ENV_FILE` override individual paths.
-- `/v1/models` contains one entry per logical model and never exposes providers.
-  Every 12 hours the gateway reads each provider's model list and deduplicates
-  by id. Context, output limit, display name, and capabilities come from that
-  list when the provider sends them, including every context tier. A single
-  `context_length` is the only tier, or the largest when the list has several.
-  A documented default fills a field the
-  list left empty and never overwrites an upstream value. A handwritten
-  `[[models]]` entry then fills whatever is still empty. `umsp catalog refresh` reads
-  immediately. `allowed_models = ["*"]` (or an empty list) shows that full catalog.
-- `provider add --vendor ID` uses the built-in catalog; every add gets its own id.
-  Endpoints outside the catalog are added with `provider add --base-url URL
-  --protocols chat,responses` (optional `--anthropic-base-url`, `--quirks`): the
-  id defaults to the host's first label (`api.example.com` → `example`), the key
-  variable to `EXAMPLE_API_KEY`, and the entry carries `vendor = "custom"`.
-  A provider without a vendor is rejected (`provider_vendor_missing`).
-
-Full schema, provider/model/client management, and all CLI examples:
-[docs/configuration.md](docs/configuration.md).
+Full schema and CLI reference: [docs/configuration.md](docs/configuration.md).
 
 ## Common commands
 
 ```bash
 umsp provider list|add|remove|test      # upstream instances; add uses the built-in vendor catalog
-umsp login|logout grok                  # per-provider Grok device-code session
+umsp login|logout <provider>            # OAuth sessions (Grok, ChatGPT)
 umsp model list|add|remove              # logical models and aliases
-umsp model backend add|remove           # attach/detach a backend (--first = higher priority)
-umsp client list|add|remove|rotate          # client keys (SHA-256 stored) + limits
-umsp usage by-client                        # per-key usage from the ledger
+umsp model backend add|remove           # attach/detach a backend
+umsp client list|add|remove|rotate      # client keys and limits
 umsp env list|set|unset                 # upstream keys, masked
-umsp usage summary|by-model|prune       # query the request ledger
+umsp usage summary|by-model|by-client|prune
 umsp doctor [--online]                  # diagnostics; --online spends a few tokens
 ```
 
-Every subcommand supports `--json`. See [docs/configuration.md](docs/configuration.md) for the full
-table of subcommands and flags.
+Every subcommand supports `--json`.
 
 ## HTTP endpoints
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/healthz` | No | Curl-able status: circuit, failures, last result, fresh `usage` |
-| GET | `/metrics` | No | Prometheus text, in-memory, loopback only |
-| GET | `/v1/models` | Yes | Logical model registry (flat metadata + `meta` envelope) |
+| GET | `/healthz` | No | Status, circuit state, fresh usage |
+| GET | `/metrics` | No | Prometheus text, loopback only |
+| GET | `/v1/models` | Yes | Logical model registry |
 | POST | `/v1/chat/completions` | Yes | Chat Completions, streaming and non-streaming |
 | POST | `/v1/responses` | Yes | Responses, streaming and non-streaming |
 | POST | `/v1/messages` | Yes | Anthropic Messages, streaming and non-streaming |
 | POST | `/v1/messages/count_tokens` | Yes | Proxied where the backend supports it |
 | HEAD | `/api/hello` | No | Claude Code connection warm-up |
 
-Detailed endpoint behavior, error mapping, metrics, ledger fields, systemd unit, exit codes, and
-troubleshooting: [docs/operations.md](docs/operations.md).
+## Subscriptions
 
-## Grok subscriptions
+Grok and ChatGPT use OAuth sessions instead of API keys; every provider id gets its own
+session file.
 
-`umsp provider add --vendor grok` creates a provider backed by a device-code OAuth session at
-`{config_dir}/sessions/<id>.json`. `umsp provider add --vendor chatgpt` uses Sign in with
-ChatGPT (PKCE on `127.0.0.1`, plan usage on `https://api.openai.com/v1/responses` with
-`store: false` and a required stream). Neither grant is an API key, and the two sessions
-never share a refresh token. `umsp login <id>` signs one provider in; `umsp logout <id>`
-deletes only that file.
+```bash
+umsp provider add --vendor grok && umsp login grok
+umsp provider add --vendor chatgpt && umsp login chatgpt
+```
 
-> **Experimental / account risk.** Grok support uses a public CLI OAuth client and the
-> `cli-chat-proxy` subscription endpoint. It is not an official xAI API integration: it can break
-> without notice and may violate xAI's terms of service, including account suspension. Use it only
-> with an account you are willing to risk.
-
-The gateway sends the required `x-grok-client-version` (override with `UMSP_GROK_CLI_VERSION` when
-xAI raises the minimum). Weekly subscription usage is read from the billing endpoint, not from the
-short-lived `x-ratelimit-*` headers. Details: [docs/model-routing.md](docs/model-routing.md).
-
-## Qwen Token Plan
-
-`umsp provider add --vendor qwen-token-plan` uses the Qwen Token Plan host shown in the
-subscription console (`token-plan.maas.qianwenaiapi.com`), not pay-as-you-go DashScope and
-not the international `qwencloudapi.com` host. A `sk-` key or the DashScope host will not
-draw down this plan. Chat goes to
-`https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1`, Responses to
-`https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/responses`, and Messages to
-`https://token-plan.maas.qianwenaiapi.com/apps/anthropic`. The key variable is
-`QWEN_TOKEN_PLAN_API_KEY`. The plan is documented for
-interactive clients. The older regional host
-`token-plan.cn-beijing.maas.aliyuncs.com` still answers, but it is not the console URL.
-
-## OpenCode Go
-
-`umsp provider add --vendor opencode-go` uses the OpenCode Go subscription host
-`https://opencode.ai/inference/go`, not the pay-as-you-go host and not the free models
-(those return 403 outside OpenCode). The key is a Console API key, stored as
-`OPENCODE_GO_API_KEY`. Chat and Responses use the OpenAI base; Messages uses
-`https://opencode.ai/inference/go/anthropic`. Each request sends `User-Agent: umsp/<version>`
-and `x-opencode-session`. A client header with that name is kept; otherwise the gateway
-hashes the model and the first message so one conversation stays on one session.
-Go does not publish a balance or remaining-quota snapshot, so the provider sorts as
-unmeasured.
-
-## Command Code
-
-`umsp provider add --vendor command-code` uses the Provider API at
-`https://api.commandcode.ai/provider/v1`. The $1 Go plan does not include this API.
-GOAT, Pro, Max, Team, and the Provider plan do. The key comes from Studio and is stored
-as `COMMAND_CODE_API_KEY`. Chat, Responses, and Messages share that base. Each model
-list row names `supported_endpoints`; a Claude model is Messages only, so a Chat client
-is translated onto `/messages` instead of being sent to Chat Completions.
-
-## OpenRouter
-
-`umsp provider add --vendor openrouter` uses `https://openrouter.ai/api/v1`, the key is stored
-as `OPENROUTER_API_KEY`. Chat, Responses, and Messages share that host; Messages lives under
-`https://openrouter.ai/api` (so `/api/v1/messages`). Model ids keep OpenRouter's
-`author/model` form. Each list row names its `endpoints`, so a model that does not serve one
-protocol is translated onto another instead of being sent to the wrong path. The Responses
-API is stateless: the upstream rejects `store: true` and `previous_response_id` with a 400.
-The optional `HTTP-Referer` / `X-Title` attribution headers are not sent.
+Grok is a CLI-proxy subscription integration, not an official API: it can break without
+notice and may violate xAI's terms of service, including account suspension. Use it only
+with an account you are willing to risk. ChatGPT uses Sign in with ChatGPT (PKCE on
+`127.0.0.1`). Details: [docs/model-routing.md](docs/model-routing.md).
 
 ## Documentation
 
 | Document | Contents |
 |---|---|
 | [docs/configuration.md](docs/configuration.md) | Config schema, CLI reference, provider/model/client workflows |
-| [docs/operations.md](docs/operations.md) | Endpoints, metrics, ledger, exit codes, systemd, troubleshooting, measurements |
+| [docs/operations.md](docs/operations.md) | Endpoints, metrics, ledger, exit codes, systemd, troubleshooting |
 | [docs/protocols.md](docs/protocols.md) | Per-upstream quirks, failover, transparency, SSE, Responses, Messages |
 | [docs/model-routing.md](docs/model-routing.md) | Logical models, backends, capacity classes, pinning, Grok quota |
 | [docs/protocol-matrix.md](docs/protocol-matrix.md) | Cross-protocol translation matrix and lossy fields |
@@ -296,8 +209,8 @@ make check          # fmt + clippy -D warnings + tests + English-only langcheck
 ./scripts/build-musl.sh
 ```
 
-The repository is English-only (`AGENTS.md`). Translations of this page: `README.de.md`, `README.es.md`, `README.fr.md`, `README.ja.md`, `README.ko.md`, `README.pt.md`, `README.ru.md`, `README.zh-CN.md`, `README.zh-TW.md`.
-Historical milestone snapshots live in `docs/internal/` and are not current behavior.
+The repository is English-only (`AGENTS.md`); localized copies of this page live in
+`README.<tag>.md`.
 
 ## License
 
