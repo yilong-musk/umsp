@@ -12,12 +12,13 @@ use crate::util;
 pub fn run(path: &Path, cmd: UsageCmd, json: bool) -> Result<i32> {
     let cfg = crate::commands::load_config(path)?;
     let store = LogStore::new(&cfg.server.state_path());
+    let provider_ids: Vec<String> = cfg.providers.iter().map(|p| p.id.clone()).collect();
     match cmd {
         UsageCmd::Summary(args) => summary(&store, args, json),
-        UsageCmd::ByClient(args) => grouped(&store, args, GroupBy::Client, json),
-        UsageCmd::ByModel(args) => grouped(&store, args, GroupBy::Model, json),
-        UsageCmd::ByProtocol(args) => grouped(&store, args, GroupBy::Protocol, json),
-        UsageCmd::ByProvider(args) => grouped(&store, args, GroupBy::Provider, json),
+        UsageCmd::ByClient(args) => grouped(&store, args, GroupBy::Client, json, &[]),
+        UsageCmd::ByModel(args) => grouped(&store, args, GroupBy::Model, json, &[]),
+        UsageCmd::ByProtocol(args) => grouped(&store, args, GroupBy::Protocol, json, &[]),
+        UsageCmd::ByProvider(args) => grouped(&store, args, GroupBy::Provider, json, &provider_ids),
         UsageCmd::Prune(args) => prune(&store, args, cfg.server.log_retention_days, json),
     }
 }
@@ -101,7 +102,11 @@ enum GroupBy {
     Provider,
 }
 
-fn group_rows(records: &[RequestRecord], by: GroupBy) -> Vec<(String, Aggregate)> {
+fn group_rows(
+    records: &[RequestRecord],
+    by: GroupBy,
+    extra: &[String],
+) -> Vec<(String, Aggregate)> {
     let mut keys: Vec<String> = records
         .iter()
         .map(|r| match by {
@@ -111,6 +116,7 @@ fn group_rows(records: &[RequestRecord], by: GroupBy) -> Vec<(String, Aggregate)
             GroupBy::Provider => r.provider.clone(),
         })
         .collect();
+    keys.extend(extra.iter().cloned());
     keys.sort();
     keys.dedup();
 
@@ -131,9 +137,22 @@ fn group_rows(records: &[RequestRecord], by: GroupBy) -> Vec<(String, Aggregate)
     rows
 }
 
-fn grouped(store: &LogStore, args: UsageFilterArgs, by: GroupBy, json: bool) -> Result<i32> {
+fn grouped(
+    store: &LogStore,
+    args: UsageFilterArgs,
+    by: GroupBy,
+    json: bool,
+    extra_providers: &[String],
+) -> Result<i32> {
     let (records, since, until) = filtered(store, &args)?;
-    let rows = group_rows(&records, by);
+    // An explicit --provider filter means "only this one": do not add idle
+    // instances from the config back in.
+    let extra: &[String] = if args.provider.is_some() {
+        &[]
+    } else {
+        extra_providers
+    };
+    let rows = group_rows(&records, by, extra);
 
     let dim = match by {
         GroupBy::Client => "client",
@@ -314,7 +333,7 @@ mod tests {
 
     #[test]
     fn groups_tokens_by_provider_instance() {
-        let rows = group_rows(&fixture(), GroupBy::Provider);
+        let rows = group_rows(&fixture(), GroupBy::Provider, &[]);
         assert_eq!(rows.len(), 2);
         let od = rows.iter().find(|(key, _)| key == "od").expect("od row");
         assert_eq!(od.1.requests, 2);
@@ -327,6 +346,18 @@ mod tests {
             .expect("deepseek row");
         assert_eq!(deepseek.1.requests, 1);
         assert_eq!(deepseek.1.total_tokens, 1);
+    }
+
+    #[test]
+    fn by_provider_lists_configured_instances_with_zero_usage() {
+        let rows = group_rows(&fixture(), GroupBy::Provider, &["grok".to_string()]);
+        assert_eq!(rows.len(), 3);
+        let grok = rows
+            .iter()
+            .find(|(key, _)| key == "grok")
+            .expect("grok row");
+        assert_eq!(grok.1.requests, 0);
+        assert_eq!(grok.1.total_tokens, 0);
     }
 
     #[test]
