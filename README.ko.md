@@ -14,6 +14,29 @@
 - provider별 차단기, DeepSeek 잔액 건강, Grok 주간 할당량 폴링. Qwen Token Plan에는 둘 다 없어 X에 남습니다.
 - 클라이언트 요청에서는 provider가 보이지 않습니다. 업스트림 오류는 중립적인 게이트웨이 오류로 옮깁니다.
 
+## 내장 벤더
+
+`umsp vendor list`는 아래 카탈로그를 출력합니다. `provider add --vendor <id>`는 벤더를 독립적인 provider 인스턴스로 만듭니다. 같은 벤더를 두 번 추가하면 `deepseek`와 `deepseek-2`가 되고, 각자 고유한 키, 차단기, OAuth 세션을 가집니다. 엔드포인트, 프로토콜, quirks는 카탈로그에서 가져옵니다.
+
+<table>
+  <thead>
+    <tr><th width="180">공급자</th><th>프로토콜</th><th>인증</th><th>비고</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><img src="docs/assets/open-design.png" width="18" height="18" align="absmiddle" alt="OpenDesign">&nbsp;OpenDesign</td><td>Chat · Responses · Messages</td><td>API 키</td><td>OpenAI 호환 리셀러</td></tr>
+    <tr><td><img src="docs/assets/deepseek.png" width="18" height="18" align="absmiddle" alt="DeepSeek">&nbsp;DeepSeek</td><td>Chat · Responses · Messages</td><td>API 키</td><td>공식 API</td></tr>
+    <tr><td><img src="docs/assets/grok.png" width="18" height="18" align="absmiddle" alt="Grok">&nbsp;Grok</td><td>Responses</td><td>OAuth(디바이스 코드)</td><td>구독, 실험적</td></tr>
+    <tr><td><img src="docs/assets/chatgpt.png" width="18" height="18" align="absmiddle" alt="ChatGPT">&nbsp;ChatGPT</td><td>Responses</td><td>OAuth(PKCE)</td><td>ChatGPT 요금제</td></tr>
+    <tr><td><img src="docs/assets/qwen-token-plan.png" width="18" height="18" align="absmiddle" alt="Qwen Token Plan">&nbsp;Qwen&nbsp;Token&nbsp;Plan</td><td>Chat · Responses · Messages</td><td>API 키</td><td>Token Plan 콘솔</td></tr>
+    <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>API 키</td><td>구독, 할당량 API 없음</td></tr>
+    <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>API 키</td><td>Provider API(GOAT 이상)</td></tr>
+    <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>API 키</td><td>애그리게이터</td></tr>
+  </tbody>
+</table>
+
+카탈로그 밖의 provider는 `provider add --base-url URL --protocols chat,responses`로 추가하며 `vendor = "custom"`으로 저장됩니다.
+
+
 ## 빠른 시작
 
 ### 설치

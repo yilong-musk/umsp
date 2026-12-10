@@ -14,6 +14,29 @@
 - 按 provider 熔斷、DeepSeek 餘額健康檢查、Grok 週額度輪詢。千問 Token Plan 兩者都沒有，所以留在 X。
 - 對用戶端隱藏 provider；上游錯誤映射成中性的閘道錯誤。
 
+## 內建廠商
+
+`umsp vendor list` 印出下面的目錄。`provider add --vendor <id>` 會把一個廠商變成獨立的 provider 實例：同一廠商加入兩次會得到 `deepseek` 與 `deepseek-2`，各自的金鑰、熔斷器與 OAuth 工作階段互相獨立。端點、協議與 quirks 都來自目錄。
+
+<table>
+  <thead>
+    <tr><th width="180">供應商</th><th>協議</th><th>認證</th><th>說明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><img src="docs/assets/open-design.png" width="18" height="18" align="absmiddle" alt="OpenDesign">&nbsp;OpenDesign</td><td>Chat · Responses · Messages</td><td>API 金鑰</td><td>OpenAI 相容轉售商</td></tr>
+    <tr><td><img src="docs/assets/deepseek.png" width="18" height="18" align="absmiddle" alt="DeepSeek">&nbsp;DeepSeek</td><td>Chat · Responses · Messages</td><td>API 金鑰</td><td>官方 API</td></tr>
+    <tr><td><img src="docs/assets/grok.png" width="18" height="18" align="absmiddle" alt="Grok">&nbsp;Grok</td><td>Responses</td><td>OAuth（裝置碼）</td><td>訂閱，實驗性</td></tr>
+    <tr><td><img src="docs/assets/chatgpt.png" width="18" height="18" align="absmiddle" alt="ChatGPT">&nbsp;ChatGPT</td><td>Responses</td><td>OAuth（PKCE）</td><td>ChatGPT 方案</td></tr>
+    <tr><td><img src="docs/assets/qwen-token-plan.png" width="18" height="18" align="absmiddle" alt="Qwen Token Plan">&nbsp;Qwen&nbsp;Token&nbsp;Plan</td><td>Chat · Responses · Messages</td><td>API 金鑰</td><td>Token Plan 主控台主機</td></tr>
+    <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>API 金鑰</td><td>訂閱，無額度介面</td></tr>
+    <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>API 金鑰</td><td>Provider API（GOAT 以上）</td></tr>
+    <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>API 金鑰</td><td>聚合器</td></tr>
+  </tbody>
+</table>
+
+目錄之外的 provider 用 `provider add --base-url URL --protocols chat,responses` 加入，存成 `vendor = "custom"`。
+
+
 ## 快速開始
 
 ### 安裝
