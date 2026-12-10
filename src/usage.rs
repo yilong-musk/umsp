@@ -786,11 +786,14 @@ mod tests {
 
     #[test]
     fn aggregates_tokens_and_counts() {
-        let agg = aggregate(&[record(200, (10, 5)), record(500, (1, 0))]);
+        let mut ok = record(200, (10, 5));
+        ok.cache_creation_tokens = 3;
+        let agg = aggregate(&[ok, record(500, (1, 0))]);
         assert_eq!(agg.requests, 2);
         assert_eq!(agg.ok, 1);
         assert_eq!(agg.errors, 1);
         assert_eq!(agg.prompt_tokens, 11);
+        assert_eq!(agg.cache_creation_tokens, 3);
         assert_eq!(agg.total_tokens, 16);
         assert_eq!(agg.by_status.get("200"), Some(&1));
         assert_eq!(agg.avg_duration_ms(), 100.0);

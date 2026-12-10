@@ -107,7 +107,7 @@ Query and cleanup:
 umsp usage summary --since 24h --json                    # totals/buckets/tokens
 umsp usage summary --since 7d --provider deepseek --json # only the provider that actually served
 umsp usage summary --since 7d --client planner --protocol chat --json
-umsp usage by-client|by-model|by-protocol --since 30d --json
+umsp usage by-client|by-model|by-protocol|by-provider --since 30d --json
 umsp usage prune --days 30 --json    # keep the last 30 days; today's file is never deleted
 umsp usage prune --before 30d        # equivalent form (mutually exclusive with --days)
 ```

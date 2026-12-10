@@ -23,7 +23,7 @@ config path globally.
 | `umsp model backend add\|remove` | Attach/detach a backend for an existing model (`--first` inserts at the front of the tie-break order) |
 | `umsp client list\|add\|remove\|rotate\|update` | Manage client keys (only SHA-256 stored); `list` shows limits and usage, `update` changes limits |
 | `umsp key list\|add\|revoke` | Compatibility alias for `client` |
-| `umsp usage summary\|by-client\|by-model\|by-protocol\|prune` | Aggregate the JSONL ledger |
+| `umsp usage summary\|by-client\|by-model\|by-protocol\|by-provider\|prune` | Aggregate the JSONL ledger |
 | `umsp probe --provider ID [--protocol chat\|responses] [--model ID]` | Send one minimal request (chat by default) to a provider |
 | `umsp call --model ID --prompt TEXT` | Call the upstream once directly (chat, non-streaming) |
 | `umsp logs tail [--lines N] [--follow]` | View the request ledger |

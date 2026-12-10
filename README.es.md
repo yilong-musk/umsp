@@ -155,7 +155,7 @@ umsp model list|add|remove              # modelos lógicos y alias
 umsp model backend add|remove           # enganchar o soltar un backend
 umsp client list|add|remove|rotate      # claves de cliente y límites
 umsp env list|set|unset                 # claves de origen, enmascaradas
-umsp usage summary|by-model|by-client|prune
+umsp usage summary|by-model|by-client|by-provider|prune
 umsp doctor [--online]                  # diagnóstico; --online gasta unos pocos tokens
 ```
 

@@ -139,7 +139,7 @@ umsp model list|add|remove              # 論理モデルと別名
 umsp model backend add|remove           # バックエンドの取り付けと取り外し
 umsp client list|add|remove|rotate      # クライアント鍵と上限
 umsp env list|set|unset                 # 上流の鍵。マスク表示
-umsp usage summary|by-model|by-client|prune
+umsp usage summary|by-model|by-client|by-provider|prune
 umsp doctor [--online]                  # 診断。--online は数 token を使う
 ```
 

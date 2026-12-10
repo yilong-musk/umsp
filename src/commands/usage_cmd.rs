@@ -17,6 +17,7 @@ pub fn run(path: &Path, cmd: UsageCmd, json: bool) -> Result<i32> {
         UsageCmd::ByClient(args) => grouped(&store, args, GroupBy::Client, json),
         UsageCmd::ByModel(args) => grouped(&store, args, GroupBy::Model, json),
         UsageCmd::ByProtocol(args) => grouped(&store, args, GroupBy::Protocol, json),
+        UsageCmd::ByProvider(args) => grouped(&store, args, GroupBy::Provider, json),
         UsageCmd::Prune(args) => prune(&store, args, cfg.server.log_retention_days, json),
     }
 }
@@ -92,20 +93,22 @@ fn summary(store: &LogStore, args: UsageFilterArgs, json: bool) -> Result<i32> {
     Ok(0)
 }
 
+#[derive(Clone, Copy)]
 enum GroupBy {
     Client,
     Model,
     Protocol,
+    Provider,
 }
 
-fn grouped(store: &LogStore, args: UsageFilterArgs, by: GroupBy, json: bool) -> Result<i32> {
-    let (records, since, until) = filtered(store, &args)?;
+fn group_rows(records: &[RequestRecord], by: GroupBy) -> Vec<(String, Aggregate)> {
     let mut keys: Vec<String> = records
         .iter()
         .map(|r| match by {
             GroupBy::Client => r.client.clone(),
             GroupBy::Model => r.requested_model.clone(),
             GroupBy::Protocol => r.protocol.clone(),
+            GroupBy::Provider => r.provider.clone(),
         })
         .collect();
     keys.sort();
@@ -119,16 +122,24 @@ fn grouped(store: &LogStore, args: UsageFilterArgs, by: GroupBy, json: bool) -> 
                 GroupBy::Client => r.client == key,
                 GroupBy::Model => r.requested_model == key,
                 GroupBy::Protocol => r.protocol == key,
+                GroupBy::Provider => r.provider == key,
             })
             .cloned()
             .collect();
         rows.push((key, aggregate(&subset)));
     }
+    rows
+}
+
+fn grouped(store: &LogStore, args: UsageFilterArgs, by: GroupBy, json: bool) -> Result<i32> {
+    let (records, since, until) = filtered(store, &args)?;
+    let rows = group_rows(&records, by);
 
     let dim = match by {
         GroupBy::Client => "client",
         GroupBy::Model => "model",
         GroupBy::Protocol => "protocol",
+        GroupBy::Provider => "provider",
     };
     let table: Vec<Value> = rows
         .iter()
@@ -299,6 +310,23 @@ mod tests {
         a.client = Some("planner".into());
         a.model = Some("deepseek/m".into());
         assert!(filter_records(fixture(), &a).is_empty());
+    }
+
+    #[test]
+    fn groups_tokens_by_provider_instance() {
+        let rows = group_rows(&fixture(), GroupBy::Provider);
+        assert_eq!(rows.len(), 2);
+        let od = rows.iter().find(|(key, _)| key == "od").expect("od row");
+        assert_eq!(od.1.requests, 2);
+        assert_eq!(od.1.prompt_tokens, 17);
+        assert_eq!(od.1.completion_tokens, 8);
+        assert_eq!(od.1.total_tokens, 25);
+        let deepseek = rows
+            .iter()
+            .find(|(key, _)| key == "deepseek")
+            .expect("deepseek row");
+        assert_eq!(deepseek.1.requests, 1);
+        assert_eq!(deepseek.1.total_tokens, 1);
     }
 
     #[test]
