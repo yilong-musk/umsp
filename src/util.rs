@@ -392,10 +392,12 @@ mod tests {
         assert!(parse_since("7d").is_ok());
         assert!(parse_since("2026-11-01T00:00:00Z").is_ok());
         // A bare date means local midnight.
-        assert_eq!(
-            parse_since("2026-11-01").unwrap(),
-            "2026-10-31T16:00:00Z".parse::<DateTime<Utc>>().unwrap()
-        );
+        let expected = Local
+            .with_ymd_and_hms(2026, 11, 1, 0, 0, 0)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_since("2026-11-01").unwrap(), expected);
         assert!(parse_since("nope").is_err());
         assert!(parse_since("12x").is_err());
     }
