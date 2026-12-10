@@ -414,6 +414,8 @@ pub enum UsageCmd {
     ByModel(UsageFilterArgs),
     /// Requests/tokens grouped by protocol
     ByProtocol(UsageFilterArgs),
+    /// Requests/tokens grouped by the provider that actually served them
+    ByProvider(UsageFilterArgs),
     /// Delete ledger files older than a cutoff
     Prune(PruneArgs),
 }

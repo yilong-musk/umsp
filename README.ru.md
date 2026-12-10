@@ -156,7 +156,7 @@ umsp model list|add|remove              # логические модели и �
 umsp model backend add|remove           # прицепить или снять бэкенд
 umsp client list|add|remove|rotate      # ключи клиента и лимиты
 umsp env list|set|unset                 # ключи upstream, маскируются
-umsp usage summary|by-model|by-client|prune
+umsp usage summary|by-model|by-client|by-provider|prune
 umsp doctor [--online]                  # диагностика; --online тратит несколько токенов
 ```
 
