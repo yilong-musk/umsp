@@ -140,6 +140,7 @@ umsp model backend add|remove           # バックエンドの取り付けと�
 umsp client list|add|remove|rotate      # クライアント鍵と上限
 umsp env list|set|unset                 # 上流の鍵。マスク表示
 umsp usage summary|by-model|by-client|by-provider|prune
+umsp usage history                     # 時間別アーカイブからの全期間合計
 umsp doctor [--online]                  # 診断。--online は数 token を使う
 ```
 

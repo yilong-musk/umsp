@@ -116,6 +116,32 @@ umsp usage prune --before 30d        # equivalent form (mutually exclusive with 
 traffic in the window; a provider that was removed from the config still appears while the ledger
 holds rows for it. Tokens are booked to the instance that actually served the request.
 
+The ledger is pruned after `log_retention_days` (30 days by default), so lifetime questions use the
+durable hourly archive instead:
+
+```bash
+umsp usage history                                    # lifetime totals per provider
+umsp usage history --granularity hour --since 24h     # one row per provider per hour
+umsp usage history --granularity day --since 30d      # one row per provider per local day
+umsp usage history --provider open-design --since 2026-11-01T00:00:00+08:00 --until 2026-12-01T00:00:00+08:00
+```
+
+- Archive files live in `state_dir/usage/hourly/`, one file per ledger day; each line is one
+  provider's counters for one UTC hour. `umsp usage prune` refreshes the archive before deleting
+  ledger files and never deletes the archive itself.
+- `--since all` (the default) starts at the earliest archived hour; `--until` defaults to now and
+  accepts an RFC3339 timestamp, a bare `YYYY-MM-DD` (local midnight), or a duration measured back
+  from now (`--until 1d` = up to one day ago). Granularity is `hour`, `day`, or `total` (the
+  default).
+- Hour buckets are UTC in `--json` and rendered in local time in the human output; day buckets use
+  local dates. `--granularity total` includes configured providers with zero traffic and reports
+  each provider's `first_hour` / `last_hour`. Provider ids are the identity: removing a provider
+  keeps its archive, and re-adding the same id continues that history (use a new id for a fresh
+  bucket).
+- The archive is built from the ledger; only ledger days that still exist are backfilled on first
+  run, and it grows forward from then on. It is derived data: deleting `usage/hourly/` rebuilds the
+  days the ledger still covers.
+
 - In `summary`, `requests` / `by_status` / `by_protocol` / `by_model` / `by_client` / `by_provider`
   all aggregate the same set of records, and the sum of buckets always equals `requests` (unit test
   `aggregate_buckets_and_tokens_match_the_record_count`).

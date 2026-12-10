@@ -155,6 +155,7 @@ umsp model backend add|remove           # 挂接/脱离后端
 umsp client list|add|remove|rotate      # 客户端 key 与限额
 umsp env list|set|unset                 # 上游密钥，掩码显示
 umsp usage summary|by-model|by-client|by-provider|prune
+umsp usage history                     # 全生命周期合计（小时归档）
 umsp doctor [--online]                  # 诊断；--online 会花少量 token
 ```
 

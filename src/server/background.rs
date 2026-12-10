@@ -421,10 +421,21 @@ pub(super) async fn health_loop(state: AppState) {
     let mut last_grok_usage: HashMap<String, Instant> = HashMap::new();
     let mut grok_user_ids: HashMap<String, String> = HashMap::new();
     let mut catalog_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let mut archive_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     loop {
         ticker.tick().await;
         while catalog_tasks.try_join_next().is_some() {}
+        while archive_tasks.try_join_next().is_some() {}
+        if archive_tasks.is_empty() {
+            let archive_state = state.clone();
+            archive_tasks.spawn_blocking(move || {
+                let dir = archive_state.cfg().server.state_path();
+                if let Err(err) = crate::usage_archive::refresh(&dir) {
+                    plog_health("usage_archive_failed", "-", "-", &err.to_string());
+                }
+            });
+        }
         if state.catalog_due() && catalog_tasks.is_empty() {
             let refresh = state.clone();
             catalog_tasks.spawn(async move {

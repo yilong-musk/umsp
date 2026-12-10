@@ -157,6 +157,7 @@ umsp model backend add|remove           # ein Backend an- oder abhängen
 umsp client list|add|remove|rotate      # Client-Schlüssel und Grenzen
 umsp env list|set|unset                 # Upstream-Schlüssel, maskiert
 umsp usage summary|by-model|by-client|by-provider|prune
+umsp usage history                     # Lebenszeitsummen aus dem Stundenarchiv
 umsp doctor [--online]                  # Diagnose; --online verbraucht ein paar Tokens
 ```
 

@@ -157,6 +157,7 @@ umsp model backend add|remove           # attacher/détacher un backend
 umsp client list|add|remove|rotate      # clés client et limites
 umsp env list|set|unset                 # clés amont, masquées
 umsp usage summary|by-model|by-client|by-provider|prune
+umsp usage history                     # totaux sur toute la durée depuis l'archive horaire
 umsp doctor [--online]                  # diagnostic ; --online dépense quelques tokens
 ```
 
