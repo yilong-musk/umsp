@@ -799,7 +799,7 @@ mod tests {
         assert_eq!(out, bytes, "Messages SSE must be forwarded verbatim");
         assert!(observer.done());
         let usage = observer.usage().expect("usage from message_start/delta");
-        assert_eq!(usage.input_tokens, 21);
+        assert_eq!(usage.input_tokens, 28);
         assert_eq!(usage.output_tokens, 17);
         assert_eq!(usage.cached_tokens, 4);
         assert_eq!(usage.cache_creation_tokens, 3);

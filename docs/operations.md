@@ -35,7 +35,7 @@ reset on restart; rendering only reads memory and sends no upstream requests, wi
 | `umsp_requests_total` | counter | `provider,model,protocol,status,stream` | Incremented once per **completed client request**; `model` is the logical model id and `provider` is the one that actually served it (after failover, the one that took over); maps one-to-one to ledger lines |
 | `umsp_request_duration_seconds` | histogram | `provider,model,protocol` | End-to-end latency, buckets 0.05/0.1/0.25/0.5/1/2/5/10/30/60/300 |
 | `umsp_ttft_seconds` | histogram | `provider,model,protocol` | Time to first byte for streaming; non-streaming has no TTFT and produces no series |
-| `umsp_tokens_total` | counter | `provider,model,direction` | `direction=input\|output\|cached\|reasoning`; records only tokens the upstream **actually reported** (no series for 0) |
+| `umsp_tokens_total` | counter | `provider,model,direction` | `direction=input\|output\|cached\|cache_creation\|reasoning`; records only tokens the upstream **actually reported** (no series for 0) |
 | `umsp_upstream_errors_total` | counter | `provider,code` | Recorded on **every failed upstream attempt** (`upstream_502`, `upstream_timeout`…), including primary-provider failures absorbed by retry/failover |
 | `umsp_circuit_open` | gauge | `provider` | 1 = circuit open or half-open, 0 = closed; every provider in the config appears |
 | `umsp_inflight_requests` | gauge | `provider` | Number of requests currently waiting on a provider; drops as soon as the request/stream finishes (cancellation also returns it) |
@@ -48,6 +48,11 @@ Accounting rules (aligned with `umsp usage`):
   `upstream_errors_total`; therefore `upstream_errors_total` can exceed `requests_total`.
 - Low-cardinality labels: no `request_id`, client name, or key; `model` is the logical model id
   (without provider prefix); upstream model names appear only in the ledger and runtime logs.
+- `prompt_tokens` is the **full input** on every protocol. Anthropic reports `input_tokens`
+  without the cached parts, so the gateway adds `cache_read_input_tokens` and
+  `cache_creation_input_tokens` into `prompt_tokens` while keeping them as the `cached` and
+  `cache_creation` breakdowns. `total_tokens = prompt_tokens + completion_tokens`. A request whose
+  upstream reports no usage records zeros and the `usage_missing` quirk instead of an estimate.
 - `/metrics`, like `/healthz`, does not require a client key and only accepts loopback sources; when
   the listen address is configured as non-loopback, these two endpoints also return
   `403 loopback_only`.
@@ -73,7 +78,7 @@ One line of JSON per request, written to `state_dir/logs/YYYY-MM-DD.jsonl`:
 ```
 ts, request_id, client, client_ip, protocol, requested_model, provider, upstream_model,
 stream, status, upstream_status, prompt_tokens, completion_tokens, cached_tokens,
-reasoning_tokens, ttft_ms, duration_ms, bytes_in, bytes_out, error_code,
+cache_creation_tokens, reasoning_tokens, ttft_ms, duration_ms, bytes_in, bytes_out, error_code,
 upstream_request_id, client_disconnected, fallbacks, quirks
 ```
 

@@ -314,9 +314,10 @@ async fn ds_messages_non_stream_relays_body_and_records_usage() {
     assert_eq!(record.provider, "deepseek");
     assert_eq!(record.upstream_model, "deepseek-flash");
     // Flat `cache_creation_input_tokens` still leaves the shared fields intact.
-    assert_eq!(record.prompt_tokens, 21);
+    assert_eq!(record.prompt_tokens, 30);
     assert_eq!(record.completion_tokens, 9);
     assert_eq!(record.cached_tokens, 2);
+    assert_eq!(record.cache_creation_tokens, 7);
 }
 
 #[tokio::test]
@@ -348,9 +349,10 @@ async fn ds_messages_stream_relays_events_and_reads_flat_usage() {
     .expect("streaming messages ledger row");
     assert_eq!(record.provider, "deepseek");
     // message_start input/cache + message_delta output merge.
-    assert_eq!(record.prompt_tokens, 21);
+    assert_eq!(record.prompt_tokens, 32);
     assert_eq!(record.completion_tokens, 17);
     assert_eq!(record.cached_tokens, 4);
+    assert_eq!(record.cache_creation_tokens, 7);
     assert!(record.ttft_ms.is_some());
 }
 

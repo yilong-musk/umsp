@@ -128,3 +128,7 @@ struct Usage {
   `output_tokens_details.reasoning_tokens`.
 - Messages: `usage.input_tokens` / `output_tokens` / `cache_read_input_tokens`;
   cache creation supports both nested (OD `cache_creation.ephemeral_*`) and flat (DS `cache_creation_input_tokens`) forms.
+- Normalization: the unified `input_tokens` is the full prompt on every protocol — for Messages it
+  adds `cache_read_input_tokens` and the cache-creation counter to `input_tokens`, while both stay
+  available as `cached_tokens` / `cache_creation_tokens`. `total_tokens` is always
+  `input_tokens + output_tokens`.

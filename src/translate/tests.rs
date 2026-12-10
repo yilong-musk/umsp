@@ -423,7 +423,7 @@ fn messages_usage_keeps_input_tokens_across_message_delta() {
     let mut out = Vec::new();
     bridge.push(raw.as_bytes(), &mut out);
     let usage = bridge.usage().unwrap();
-    assert_eq!(usage.input_tokens, 10);
+    assert_eq!(usage.input_tokens, 17);
     assert_eq!(usage.output_tokens, 5);
     assert_eq!(usage.cached_tokens, 4);
     assert_eq!(usage.cache_creation_tokens, 3);

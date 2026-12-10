@@ -587,11 +587,11 @@ fn merge_usage(old: Usage, new: Usage) -> Usage {
         cached_tokens: new.cached_tokens.max(old.cached_tokens),
         reasoning_tokens: new.reasoning_tokens.max(old.reasoning_tokens),
         cache_creation_tokens: new.cache_creation_tokens.max(old.cache_creation_tokens),
-        total_tokens: new.total_tokens.max(old.total_tokens),
+        total_tokens: 0,
     };
-    if merged.total_tokens == 0 {
-        merged.total_tokens = merged.input_tokens + merged.output_tokens;
-    }
+    // `total` is always derived: a `message_delta` only carries output, so
+    // keeping the max of partial totals would understate the final count.
+    merged.total_tokens = merged.input_tokens + merged.output_tokens;
     merged
 }
 

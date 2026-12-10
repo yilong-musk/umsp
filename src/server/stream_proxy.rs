@@ -709,6 +709,7 @@ pub(super) async fn pump_stream(
             record.prompt_tokens = usage.input_tokens;
             record.completion_tokens = usage.output_tokens;
             record.cached_tokens = usage.cached_tokens;
+            record.cache_creation_tokens = usage.cache_creation_tokens;
             record.reasoning_tokens = usage.reasoning_tokens;
         }
         None if record.error_code.is_none() && !disconnected => {

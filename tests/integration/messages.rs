@@ -120,9 +120,10 @@ async fn messages_non_stream_relays_body_verbatim_and_records_usage() {
     assert!(!r.stream);
     assert_eq!(r.status, 200);
     assert_eq!(r.upstream_status, Some(200));
-    assert_eq!(r.prompt_tokens, 21);
+    assert_eq!(r.prompt_tokens, 30);
     assert_eq!(r.completion_tokens, 9);
     assert_eq!(r.cached_tokens, 4);
+    assert_eq!(r.cache_creation_tokens, 5);
     assert!(r.ttft_ms.is_none());
     assert!(r.bytes_out > 0);
     assert!(r.error_code.is_none());
@@ -245,9 +246,10 @@ async fn messages_stream_relays_event_sequence_verbatim() {
     assert_eq!(r.protocol, "messages");
     assert!(r.stream);
     assert_eq!(r.status, 200);
-    assert_eq!(r.prompt_tokens, 21);
+    assert_eq!(r.prompt_tokens, 28);
     assert_eq!(r.completion_tokens, 17);
     assert_eq!(r.cached_tokens, 4);
+    assert_eq!(r.cache_creation_tokens, 3);
     assert!(r.ttft_ms.is_some(), "ttft_ms from the first data event");
     assert_eq!(r.bytes_out, MESSAGES_SSE.len() as u64);
     assert!(!r.client_disconnected);

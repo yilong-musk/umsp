@@ -712,6 +712,7 @@ pub(super) fn request_record(
         prompt_tokens: 0,
         completion_tokens: 0,
         cached_tokens: 0,
+        cache_creation_tokens: 0,
         reasoning_tokens: 0,
         ttft_ms: None,
         duration_ms,

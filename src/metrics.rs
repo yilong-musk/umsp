@@ -104,6 +104,7 @@ impl Metrics {
             ("input", record.prompt_tokens),
             ("output", record.completion_tokens),
             ("cached", record.cached_tokens),
+            ("cache_creation", record.cache_creation_tokens),
             ("reasoning", record.reasoning_tokens),
         ] {
             if value > 0 {
@@ -372,6 +373,7 @@ mod tests {
             prompt_tokens: 12,
             completion_tokens: 34,
             cached_tokens: 0,
+            cache_creation_tokens: 7,
             reasoning_tokens: 5,
             ttft_ms: stream.then_some(120),
             duration_ms: 1500,
@@ -402,6 +404,9 @@ mod tests {
             "umsp_tokens_total{provider=\"od\",model=\"deepseek-v4.1-flash\",direction=\"input\"} 12"
         ));
         assert!(text.contains("direction=\"reasoning\"} 5"));
+        assert!(text.contains(
+            "umsp_tokens_total{provider=\"od\",model=\"deepseek-v4.1-flash\",direction=\"cache_creation\"} 7"
+        ));
         // Zero token counters do not create series.
         assert!(!text.contains("direction=\"cached\""));
         assert!(text.contains("umsp_circuit_open{provider=\"od\"} 0"));

@@ -48,11 +48,8 @@ impl Usage {
             .pointer("/completion_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let total = usage
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(input + output);
-        if input == 0 && output == 0 && total == 0 {
+        let total = input + output;
+        if input == 0 && output == 0 {
             return None;
         }
         Some(Self {
@@ -94,11 +91,8 @@ impl Usage {
             .pointer("/output_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let total = usage
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(input + output);
-        if input == 0 && output == 0 && total == 0 {
+        let total = input + output;
+        if input == 0 && output == 0 {
             return None;
         }
         Some(Self {
@@ -189,13 +183,18 @@ impl MessagesUsageFields {
         if input == 0 && output == 0 && cached == 0 && cache_creation == 0 {
             return None;
         }
+        // Anthropic reports `input_tokens` without the cached parts. Fold both
+        // cache counters into the prompt total so `prompt_tokens` means the
+        // same thing on every protocol (input includes cache reads/writes);
+        // the two breakdowns stay available on their own fields.
+        let prompt = input + cached + cache_creation;
         Some(Usage {
-            input_tokens: input,
+            input_tokens: prompt,
             output_tokens: output,
             cached_tokens: cached,
             reasoning_tokens: 0,
             cache_creation_tokens: cache_creation,
-            total_tokens: input + output,
+            total_tokens: prompt + output,
         })
     }
 }
@@ -224,6 +223,8 @@ pub struct RequestRecord {
     pub completion_tokens: u64,
     #[serde(default)]
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
     #[serde(default)]
     pub reasoning_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -540,6 +541,7 @@ pub struct Aggregate {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cached_tokens: u64,
+    pub cache_creation_tokens: u64,
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
     pub bytes_in: u64,
@@ -574,6 +576,7 @@ pub fn aggregate(records: &[RequestRecord]) -> Aggregate {
         agg.prompt_tokens += r.prompt_tokens;
         agg.completion_tokens += r.completion_tokens;
         agg.cached_tokens += r.cached_tokens;
+        agg.cache_creation_tokens += r.cache_creation_tokens;
         agg.reasoning_tokens += r.reasoning_tokens;
         agg.total_tokens += r.total_tokens();
         agg.bytes_in += r.bytes_in;
@@ -675,11 +678,11 @@ mod tests {
             }
         });
         let usage = Usage::from_messages(&value).unwrap();
-        assert_eq!(usage.input_tokens, 12);
+        assert_eq!(usage.input_tokens, 33);
         assert_eq!(usage.output_tokens, 34);
         assert_eq!(usage.cached_tokens, 5);
         assert_eq!(usage.cache_creation_tokens, 16);
-        assert_eq!(usage.total_tokens, 46);
+        assert_eq!(usage.total_tokens, 67);
     }
 
     #[test]
@@ -715,7 +718,7 @@ mod tests {
         let mut merged = start;
         merged.merge(delta);
         let usage = merged.to_usage().unwrap();
-        assert_eq!(usage.input_tokens, 21);
+        assert_eq!(usage.input_tokens, 28);
         assert_eq!(usage.output_tokens, 17);
         assert_eq!(usage.cached_tokens, 4);
         assert_eq!(usage.cache_creation_tokens, 3);
@@ -733,7 +736,7 @@ mod tests {
         let mut merged = start;
         merged.merge(delta);
         let usage = merged.to_usage().unwrap();
-        assert_eq!(usage.input_tokens, 21);
+        assert_eq!(usage.input_tokens, 32);
         assert_eq!(usage.output_tokens, 17);
         assert_eq!(usage.cached_tokens, 4);
         assert_eq!(usage.cache_creation_tokens, 7);
@@ -767,6 +770,7 @@ mod tests {
             prompt_tokens: tokens.0,
             completion_tokens: tokens.1,
             cached_tokens: 0,
+            cache_creation_tokens: 0,
             reasoning_tokens: 0,
             ttft_ms: None,
             duration_ms: 100,

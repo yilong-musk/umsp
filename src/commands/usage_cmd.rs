@@ -63,6 +63,7 @@ fn summary(store: &LogStore, args: UsageFilterArgs, json: bool) -> Result<i32> {
         "prompt_tokens": agg.prompt_tokens,
         "completion_tokens": agg.completion_tokens,
         "cached_tokens": agg.cached_tokens,
+        "cache_creation_tokens": agg.cache_creation_tokens,
         "reasoning_tokens": agg.reasoning_tokens,
         "total_tokens": agg.total_tokens,
         "bytes_in": agg.bytes_in,
@@ -76,13 +77,14 @@ fn summary(store: &LogStore, args: UsageFilterArgs, json: bool) -> Result<i32> {
     });
     crate::commands::emit(json, value, || {
         format!(
-            "{} requests ({} ok, {} errors), tokens in/out {}/{} (cached {}, reasoning {}), avg {} ms",
+            "{} requests ({} ok, {} errors), tokens in/out {}/{} (cached {}, cache write {}, reasoning {}), avg {} ms",
             agg.requests,
             agg.ok,
             agg.errors,
             agg.prompt_tokens,
             agg.completion_tokens,
             agg.cached_tokens,
+            agg.cache_creation_tokens,
             agg.reasoning_tokens,
             agg.avg_duration_ms().round()
         )
@@ -138,6 +140,7 @@ fn grouped(store: &LogStore, args: UsageFilterArgs, by: GroupBy, json: bool) -> 
                 "prompt_tokens": agg.prompt_tokens,
                 "completion_tokens": agg.completion_tokens,
                 "cached_tokens": agg.cached_tokens,
+                "cache_creation_tokens": agg.cache_creation_tokens,
                 "reasoning_tokens": agg.reasoning_tokens,
                 "total_tokens": agg.total_tokens,
                 "avg_duration_ms": agg.avg_duration_ms(),
@@ -241,6 +244,7 @@ mod tests {
             prompt_tokens: tokens.0,
             completion_tokens: tokens.1,
             cached_tokens: 0,
+            cache_creation_tokens: 0,
             reasoning_tokens: 0,
             ttft_ms: None,
             duration_ms: 10,
