@@ -4,21 +4,29 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::cli::{PruneArgs, UsageCmd, UsageFilterArgs};
+use crate::cli::{PruneArgs, UsageCmd, UsageFilterArgs, UsageGranularity, UsageHistoryArgs};
+use crate::config::Config;
 use crate::error::Result;
 use crate::usage::{Aggregate, LogStore, RequestRecord, aggregate};
+use crate::usage_archive::{self, HourRow, ProviderTotal};
 use crate::util;
 
 pub fn run(path: &Path, cmd: UsageCmd, json: bool) -> Result<i32> {
     let cfg = crate::commands::load_config(path)?;
     let store = LogStore::new(&cfg.server.state_path());
     let provider_ids: Vec<String> = cfg.providers.iter().map(|p| p.id.clone()).collect();
+    // Archive before pruning, otherwise the hourly history loses the days
+    // the ledger is about to delete.
+    if matches!(&cmd, UsageCmd::Prune(_)) {
+        let _ = crate::usage_archive::refresh(&cfg.server.state_path());
+    }
     match cmd {
         UsageCmd::Summary(args) => summary(&store, args, json),
         UsageCmd::ByClient(args) => grouped(&store, args, GroupBy::Client, json, &[]),
         UsageCmd::ByModel(args) => grouped(&store, args, GroupBy::Model, json, &[]),
         UsageCmd::ByProtocol(args) => grouped(&store, args, GroupBy::Protocol, json, &[]),
         UsageCmd::ByProvider(args) => grouped(&store, args, GroupBy::Provider, json, &provider_ids),
+        UsageCmd::History(args) => history(&cfg, args, json),
         UsageCmd::Prune(args) => prune(&store, args, cfg.server.log_retention_days, json),
     }
 }
@@ -91,6 +99,211 @@ fn summary(store: &LogStore, args: UsageFilterArgs, json: bool) -> Result<i32> {
             agg.avg_duration_ms().round()
         )
     })?;
+    Ok(0)
+}
+
+fn add_hour(agg: &mut HourRow, row: &HourRow) {
+    agg.requests += row.requests;
+    agg.errors += row.errors;
+    agg.prompt_tokens += row.prompt_tokens;
+    agg.completion_tokens += row.completion_tokens;
+    agg.cached_tokens += row.cached_tokens;
+    agg.cache_creation_tokens += row.cache_creation_tokens;
+    agg.reasoning_tokens += row.reasoning_tokens;
+    agg.bytes_in += row.bytes_in;
+    agg.bytes_out += row.bytes_out;
+    agg.duration_ms_total += row.duration_ms_total;
+}
+
+struct Counters {
+    requests: u64,
+    errors: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+    cache_creation_tokens: u64,
+    reasoning_tokens: u64,
+    duration_ms_total: u64,
+}
+
+impl Counters {
+    fn from_hour(row: &HourRow) -> Self {
+        Self {
+            requests: row.requests,
+            errors: row.errors,
+            prompt_tokens: row.prompt_tokens,
+            completion_tokens: row.completion_tokens,
+            cached_tokens: row.cached_tokens,
+            cache_creation_tokens: row.cache_creation_tokens,
+            reasoning_tokens: row.reasoning_tokens,
+            duration_ms_total: row.duration_ms_total,
+        }
+    }
+
+    fn from_total(total: &ProviderTotal) -> Self {
+        Self {
+            requests: total.requests,
+            errors: total.errors,
+            prompt_tokens: total.prompt_tokens,
+            completion_tokens: total.completion_tokens,
+            cached_tokens: total.cached_tokens,
+            cache_creation_tokens: total.cache_creation_tokens,
+            reasoning_tokens: total.reasoning_tokens,
+            duration_ms_total: total.duration_ms_total,
+        }
+    }
+
+    fn to_value(&self, provider: &str) -> Value {
+        json!({
+            "provider": provider,
+            "requests": self.requests,
+            "errors": self.errors,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "cached_tokens": self.cached_tokens,
+            "cache_creation_tokens": self.cache_creation_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "total_tokens": self.prompt_tokens + self.completion_tokens,
+            "avg_duration_ms": if self.requests == 0 {
+                0.0
+            } else {
+                self.duration_ms_total as f64 / self.requests as f64
+            },
+        })
+    }
+}
+
+fn history(cfg: &Config, args: UsageHistoryArgs, json: bool) -> Result<i32> {
+    let state_dir = cfg.server.state_path();
+    let _ = usage_archive::refresh(&state_dir);
+
+    let now = chrono::Utc::now();
+    let from = if args.since.trim().eq_ignore_ascii_case("all") {
+        usage_archive::earliest(&state_dir).unwrap_or(now - chrono::Duration::hours(1))
+    } else {
+        util::parse_since(&args.since)?
+    };
+    let until = match args.until.as_deref() {
+        Some(raw) => util::parse_since(raw)?,
+        None => now,
+    };
+    if from >= until {
+        return Err(crate::error::UmspError::usage(
+            "--since must be earlier than --until",
+        ));
+    }
+
+    let mut rows = usage_archive::read_range(&state_dir, from, until);
+    if let Some(provider) = &args.provider {
+        rows.retain(|row| &row.provider == provider);
+    }
+
+    let mut table: Vec<Value> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    match args.granularity {
+        UsageGranularity::Hour => {
+            for row in &rows {
+                table.push({
+                    let mut value = Counters::from_hour(row).to_value(&row.provider);
+                    value["hour"] = json!(row.hour);
+                    value
+                });
+                lines.push(format!(
+                    "{}  {:<16} {:>6} req  {:>12} in  {:>9} out  {:>12} total",
+                    usage_archive::local_hour_label(&row.hour),
+                    row.provider,
+                    row.requests,
+                    row.prompt_tokens,
+                    row.completion_tokens,
+                    row.total_tokens()
+                ));
+            }
+        }
+        UsageGranularity::Day => {
+            let mut buckets: std::collections::BTreeMap<(String, String), HourRow> =
+                std::collections::BTreeMap::new();
+            for row in &rows {
+                let day = usage_archive::local_date(&row.hour).unwrap_or_default();
+                let agg = buckets
+                    .entry((day.clone(), row.provider.clone()))
+                    .or_insert_with(|| HourRow {
+                        hour: day,
+                        provider: row.provider.clone(),
+                        ..HourRow::default()
+                    });
+                add_hour(agg, row);
+            }
+            for ((day, provider), agg) in buckets {
+                table.push({
+                    let mut value = Counters::from_hour(&agg).to_value(&provider);
+                    value["day"] = json!(day);
+                    value
+                });
+                lines.push(format!(
+                    "{}  {:<16} {:>6} req  {:>12} in  {:>9} out  {:>12} total",
+                    day,
+                    provider,
+                    agg.requests,
+                    agg.prompt_tokens,
+                    agg.completion_tokens,
+                    agg.total_tokens()
+                ));
+            }
+        }
+        UsageGranularity::Total => {
+            let mut totals = usage_archive::totals(&rows);
+            if args.provider.is_none() {
+                for provider in &cfg.providers {
+                    totals
+                        .entry(provider.id.clone())
+                        .or_insert_with(|| ProviderTotal {
+                            provider: provider.id.clone(),
+                            ..ProviderTotal::default()
+                        });
+                }
+            }
+            for (_, total) in totals {
+                table.push({
+                    let mut value = Counters::from_total(&total).to_value(&total.provider);
+                    value["first_hour"] = json!(total.first_hour);
+                    value["last_hour"] = json!(total.last_hour);
+                    value
+                });
+                lines.push(format!(
+                    "{:<16} {:>7} req  {:>14} in  {:>10} out  {:>14} total  {:<17} .. {}",
+                    total.provider,
+                    total.requests,
+                    total.prompt_tokens,
+                    total.completion_tokens,
+                    total.total_tokens(),
+                    if total.first_hour.is_empty() {
+                        "-".to_string()
+                    } else {
+                        usage_archive::local_hour_label(&total.first_hour)
+                    },
+                    if total.last_hour.is_empty() {
+                        "-".to_string()
+                    } else {
+                        usage_archive::local_hour_label(&total.last_hour)
+                    }
+                ));
+            }
+        }
+    }
+
+    let granularity = match args.granularity {
+        UsageGranularity::Hour => "hour",
+        UsageGranularity::Day => "day",
+        UsageGranularity::Total => "total",
+    };
+    let value = json!({
+        "ok": true,
+        "since": from.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "until": until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "granularity": granularity,
+        "rows": table,
+    });
+    crate::commands::emit(json, value, || lines.join("\n"))?;
     Ok(0)
 }
 

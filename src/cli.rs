@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
 use crate::limits::MAX_CONCURRENCY_RANGE;
@@ -416,6 +416,8 @@ pub enum UsageCmd {
     ByProtocol(UsageFilterArgs),
     /// Requests/tokens grouped by the provider that actually served them
     ByProvider(UsageFilterArgs),
+    /// Lifetime hourly usage from the durable archive (survives ledger pruning)
+    History(UsageHistoryArgs),
     /// Delete ledger files older than a cutoff
     Prune(PruneArgs),
 }
@@ -437,6 +439,32 @@ pub struct UsageFilterArgs {
     /// Filter by protocol (chat/responses/messages)
     #[arg(long)]
     pub protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UsageGranularity {
+    /// One row per provider per hour
+    Hour,
+    /// One row per provider per local day
+    Day,
+    /// One lifetime total per provider
+    Total,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UsageHistoryArgs {
+    /// all | 24h | 7d | 30d | YYYY-MM-DD | RFC3339 timestamp
+    #[arg(long, default_value = "all")]
+    pub since: String,
+    /// RFC3339 timestamp, or a duration measured back from now (default: now)
+    #[arg(long)]
+    pub until: Option<String>,
+    /// Bucket size
+    #[arg(long, value_enum, default_value_t = UsageGranularity::Total)]
+    pub granularity: UsageGranularity,
+    /// Filter by provider instance id
+    #[arg(long)]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]

@@ -141,6 +141,7 @@ umsp model backend add|remove           # 掛上或卸下後端
 umsp client list|add|remove|rotate      # 用戶端金鑰與限額
 umsp env list|set|unset                 # 上游金鑰，遮罩顯示
 umsp usage summary|by-model|by-client|by-provider|prune
+umsp usage history                     # 全生命週期合計（小時封存）
 umsp doctor [--online]                  # 診斷；--online 會花少量 token
 ```
 

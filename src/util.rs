@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::error::{Result, UmspError};
-use chrono::{DateTime, Local, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, Local, NaiveDate, SecondsFormat, TimeDelta, TimeZone, Utc};
 
 pub fn now_rfc3339() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -94,6 +94,12 @@ pub fn parse_since(raw: &str) -> Result<DateTime<Utc>> {
     let amount: i64 = match num.parse() {
         Ok(v) => v,
         Err(_) => {
+            if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                && let Some(local) = date.and_hms_opt(0, 0, 0)
+                && let Some(datetime) = Local.from_local_datetime(&local).single()
+            {
+                return Ok(datetime.with_timezone(&Utc));
+            }
             return DateTime::parse_from_rfc3339(s)
                 .map(|dt| dt.with_timezone(&Utc))
                 .map_err(|_| UmspError::usage(format!("invalid --since value: {s}")));
@@ -385,6 +391,13 @@ mod tests {
         assert!(parse_since("24h").is_ok());
         assert!(parse_since("7d").is_ok());
         assert!(parse_since("2026-11-01T00:00:00Z").is_ok());
+        // A bare date means local midnight.
+        let expected = Local
+            .with_ymd_and_hms(2026, 11, 1, 0, 0, 0)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_since("2026-11-01").unwrap(), expected);
         assert!(parse_since("nope").is_err());
         assert!(parse_since("12x").is_err());
     }

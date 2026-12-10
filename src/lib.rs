@@ -31,5 +31,6 @@ pub mod stream;
 pub mod translate;
 pub mod upstream;
 pub mod usage;
+pub mod usage_archive;
 pub mod util;
 pub mod vendors;

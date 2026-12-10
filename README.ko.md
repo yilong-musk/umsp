@@ -157,6 +157,7 @@ umsp model backend add|remove           # 백엔드 붙이기/떼기
 umsp client list|add|remove|rotate      # 클라이언트 키와 한도
 umsp env list|set|unset                 # 업스트림 키, 가림
 umsp usage summary|by-model|by-client|by-provider|prune
+umsp usage history                     # 시간별 아카이브의 전체 기간 합계
 umsp doctor [--online]                  # 진단. --online은 token을 조금 씀
 ```
 
