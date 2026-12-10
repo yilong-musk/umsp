@@ -14,6 +14,29 @@
 - Размыкатель на каждый provider, здоровье баланса DeepSeek, опрос недельной квоты Grok. У Qwen Token Plan нет ни того ни другого, поэтому он остаётся в X.
 - Запросы клиента не показывают provider; ошибки upstream отображаются в нейтральные ошибки шлюза.
 
+## Встроенные поставщики
+
+`umsp vendor list` печатает каталог ниже. `provider add --vendor <id>` превращает поставщика в независимый экземпляр provider: если добавить одного и того же поставщика дважды, получатся `deepseek` и `deepseek-2`, у каждого свой ключ, размыкатель и OAuth-сессия. Эндпоинты, протоколы и quirks берутся из каталога.
+
+<table>
+  <thead>
+    <tr><th width="180">Поставщик</th><th>Протоколы</th><th>Аутентификация</th><th>Примечания</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><img src="docs/assets/open-design.png" width="18" height="18" align="absmiddle" alt="OpenDesign">&nbsp;OpenDesign</td><td>Chat · Responses · Messages</td><td>API-ключ</td><td>Реселлер с OpenAI-совместимым API</td></tr>
+    <tr><td><img src="docs/assets/deepseek.png" width="18" height="18" align="absmiddle" alt="DeepSeek">&nbsp;DeepSeek</td><td>Chat · Responses · Messages</td><td>API-ключ</td><td>Официальный API</td></tr>
+    <tr><td><img src="docs/assets/grok.png" width="18" height="18" align="absmiddle" alt="Grok">&nbsp;Grok</td><td>Responses</td><td>OAuth (код устройства)</td><td>Подписка, экспериментально</td></tr>
+    <tr><td><img src="docs/assets/chatgpt.png" width="18" height="18" align="absmiddle" alt="ChatGPT">&nbsp;ChatGPT</td><td>Responses</td><td>OAuth (PKCE)</td><td>Тариф ChatGPT</td></tr>
+    <tr><td><img src="docs/assets/qwen-token-plan.png" width="18" height="18" align="absmiddle" alt="Qwen Token Plan">&nbsp;Qwen&nbsp;Token&nbsp;Plan</td><td>Chat · Responses · Messages</td><td>API-ключ</td><td>Консоль Token Plan</td></tr>
+    <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>API-ключ</td><td>Подписка, API квоты нет</td></tr>
+    <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>API-ключ</td><td>Provider API (GOAT и выше)</td></tr>
+    <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>API-ключ</td><td>Агрегатор</td></tr>
+  </tbody>
+</table>
+
+Provider вне каталога добавляется через `provider add --base-url URL --protocols chat,responses` и сохраняется как `vendor = "custom"`.
+
+
 ## Быстрый старт
 
 ### Установка

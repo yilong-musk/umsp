@@ -14,6 +14,29 @@
 - provider ごとのサーキットブレーカ、DeepSeek の残高ヘルス、Grok の週次枠のポーリング。Qwen Token Plan にはどちらもないので X のままです。
 - クライアントのリクエストから provider は見えません。上流のエラーは中立なゲートウェイエラーに写像されます。
 
+## 組み込みベンダー
+
+`umsp vendor list` は以下のカタログを表示します。`provider add --vendor <id>` はベンダーを独立した provider インスタンスにします。同じベンダーを 2 回追加すると `deepseek` と `deepseek-2` になり、それぞれ独自の鍵、サーキットブレーカ、OAuth セッションを持ちます。エンドポイント、プロトコル、quirks はカタログから取得します。
+
+<table>
+  <thead>
+    <tr><th width="180">プロバイダー</th><th>プロトコル</th><th>認証</th><th>備考</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><img src="docs/assets/open-design.png" width="18" height="18" align="absmiddle" alt="OpenDesign">&nbsp;OpenDesign</td><td>Chat · Responses · Messages</td><td>API キー</td><td>OpenAI 互換リセラー</td></tr>
+    <tr><td><img src="docs/assets/deepseek.png" width="18" height="18" align="absmiddle" alt="DeepSeek">&nbsp;DeepSeek</td><td>Chat · Responses · Messages</td><td>API キー</td><td>公式 API</td></tr>
+    <tr><td><img src="docs/assets/grok.png" width="18" height="18" align="absmiddle" alt="Grok">&nbsp;Grok</td><td>Responses</td><td>OAuth（デバイスコード）</td><td>サブスクリプション（実験的）</td></tr>
+    <tr><td><img src="docs/assets/chatgpt.png" width="18" height="18" align="absmiddle" alt="ChatGPT">&nbsp;ChatGPT</td><td>Responses</td><td>OAuth（PKCE）</td><td>ChatGPT プラン</td></tr>
+    <tr><td><img src="docs/assets/qwen-token-plan.png" width="18" height="18" align="absmiddle" alt="Qwen Token Plan">&nbsp;Qwen&nbsp;Token&nbsp;Plan</td><td>Chat · Responses · Messages</td><td>API キー</td><td>Token Plan コンソール</td></tr>
+    <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>API キー</td><td>サブスクリプション、クォータ API なし</td></tr>
+    <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>API キー</td><td>Provider API（GOAT 以上）</td></tr>
+    <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>API キー</td><td>アグリゲーター</td></tr>
+  </tbody>
+</table>
+
+カタログ外の provider は `provider add --base-url URL --protocols chat,responses` で追加し、`vendor = "custom"` として保存されます。
+
+
 ## クイックスタート
 
 ### インストール

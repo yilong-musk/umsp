@@ -17,6 +17,29 @@ Responses 和 Anthropic Messages；上游支持同一协议就原样转发，不
 - 按 provider 熔断、DeepSeek 余额健康检查、Grok 周额度轮询。千问 Token Plan 两者都没有，归入 X。
 - 对客户端隐藏 provider；上游错误统一映射为中性网关错误
 
+## 内置厂商
+
+`umsp vendor list` 打印下面的目录。`provider add --vendor <id>` 会把一个厂商变成独立的 provider 实例：同一厂商添加两次会得到 `deepseek` 和 `deepseek-2`，各自的密钥、熔断器和 OAuth 会话互相独立。端点、协议与 quirks 都来自目录。
+
+<table>
+  <thead>
+    <tr><th width="180">提供商</th><th>协议</th><th>认证</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><img src="docs/assets/open-design.png" width="18" height="18" align="absmiddle" alt="OpenDesign">&nbsp;OpenDesign</td><td>Chat · Responses · Messages</td><td>API 密钥</td><td>OpenAI 兼容转售商</td></tr>
+    <tr><td><img src="docs/assets/deepseek.png" width="18" height="18" align="absmiddle" alt="DeepSeek">&nbsp;DeepSeek</td><td>Chat · Responses · Messages</td><td>API 密钥</td><td>官方 API</td></tr>
+    <tr><td><img src="docs/assets/grok.png" width="18" height="18" align="absmiddle" alt="Grok">&nbsp;Grok</td><td>Responses</td><td>OAuth（设备码）</td><td>订阅，实验性</td></tr>
+    <tr><td><img src="docs/assets/chatgpt.png" width="18" height="18" align="absmiddle" alt="ChatGPT">&nbsp;ChatGPT</td><td>Responses</td><td>OAuth（PKCE）</td><td>ChatGPT 套餐</td></tr>
+    <tr><td><img src="docs/assets/qwen-token-plan.png" width="18" height="18" align="absmiddle" alt="Qwen Token Plan">&nbsp;Qwen&nbsp;Token&nbsp;Plan</td><td>Chat · Responses · Messages</td><td>API 密钥</td><td>Token Plan 控制台主机</td></tr>
+    <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>API 密钥</td><td>订阅，无额度接口</td></tr>
+    <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>API 密钥</td><td>Provider API（GOAT 及以上）</td></tr>
+    <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>API 密钥</td><td>聚合器</td></tr>
+  </tbody>
+</table>
+
+目录之外的 provider 用 `provider add --base-url URL --protocols chat,responses` 添加，保存为 `vendor = "custom"`。
+
+
 ## 快速开始
 
 ### 安装

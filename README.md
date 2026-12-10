@@ -20,6 +20,29 @@ protocol — or translates it when the backend cannot. No UI, database, Redis, o
   Qwen Token Plan has neither, so it stays in X.
 - Client requests are provider-invisible; upstream errors are mapped to neutral gateway errors.
 
+## Built-in vendors
+
+`umsp vendor list` prints the catalog below. `provider add --vendor <id>` turns one vendor into an independent provider instance: adding the same vendor twice yields `deepseek` and `deepseek-2`, each with its own key, circuit breaker, and OAuth session. Endpoints, protocols, and quirks come from the catalog.
+
+<table>
+  <thead>
+    <tr><th width="180">Provider</th><th>Protocols</th><th>Auth</th><th>Notes</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><img src="docs/assets/open-design.png" width="18" height="18" align="absmiddle" alt="OpenDesign">&nbsp;OpenDesign</td><td>Chat · Responses · Messages</td><td>API key</td><td>OpenAI-compatible reseller</td></tr>
+    <tr><td><img src="docs/assets/deepseek.png" width="18" height="18" align="absmiddle" alt="DeepSeek">&nbsp;DeepSeek</td><td>Chat · Responses · Messages</td><td>API key</td><td>Official API</td></tr>
+    <tr><td><img src="docs/assets/grok.png" width="18" height="18" align="absmiddle" alt="Grok">&nbsp;Grok</td><td>Responses</td><td>OAuth (device code)</td><td>Subscription, experimental</td></tr>
+    <tr><td><img src="docs/assets/chatgpt.png" width="18" height="18" align="absmiddle" alt="ChatGPT">&nbsp;ChatGPT</td><td>Responses</td><td>OAuth (PKCE)</td><td>ChatGPT plan</td></tr>
+    <tr><td><img src="docs/assets/qwen-token-plan.png" width="18" height="18" align="absmiddle" alt="Qwen Token Plan">&nbsp;Qwen&nbsp;Token&nbsp;Plan</td><td>Chat · Responses · Messages</td><td>API key</td><td>Token Plan console host</td></tr>
+    <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>API key</td><td>Subscription, no quota API</td></tr>
+    <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>API key</td><td>Provider API (GOAT and up)</td></tr>
+    <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>API key</td><td>Aggregator</td></tr>
+  </tbody>
+</table>
+
+A provider outside the catalog is added with `provider add --base-url URL --protocols chat,responses` and stored as `vendor = "custom"`.
+
+
 ## Quick start
 
 ### Install

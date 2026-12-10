@@ -14,6 +14,29 @@ Uma porta de IA de **binário único, só em loopback**. Expõe OpenAI Chat Comp
 - Disjuntor por provider, saúde do saldo DeepSeek, sondagem da quota semanal do Grok. O Qwen Token Plan não tem nenhuma das duas, por isso fica em X.
 - Os pedidos do cliente não revelam o provider; os erros de origem mapeiam-se para erros neutros da porta.
 
+## Fornecedores integrados
+
+`umsp vendor list` imprime o catálogo abaixo. `provider add --vendor <id>` transforma um fornecedor numa instância de provider independente: adicionar o mesmo fornecedor duas vezes dá `deepseek` e `deepseek-2`, cada um com a sua chave, disjuntor e sessão OAuth. Os endpoints, protocolos e quirks vêm do catálogo.
+
+<table>
+  <thead>
+    <tr><th width="180">Fornecedor</th><th>Protocolos</th><th>Auth</th><th>Notas</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><img src="docs/assets/open-design.png" width="18" height="18" align="absmiddle" alt="OpenDesign">&nbsp;OpenDesign</td><td>Chat · Responses · Messages</td><td>Chave de API</td><td>Revendedor compatível com OpenAI</td></tr>
+    <tr><td><img src="docs/assets/deepseek.png" width="18" height="18" align="absmiddle" alt="DeepSeek">&nbsp;DeepSeek</td><td>Chat · Responses · Messages</td><td>Chave de API</td><td>API oficial</td></tr>
+    <tr><td><img src="docs/assets/grok.png" width="18" height="18" align="absmiddle" alt="Grok">&nbsp;Grok</td><td>Responses</td><td>OAuth (código de dispositivo)</td><td>Assinatura, experimental</td></tr>
+    <tr><td><img src="docs/assets/chatgpt.png" width="18" height="18" align="absmiddle" alt="ChatGPT">&nbsp;ChatGPT</td><td>Responses</td><td>OAuth (PKCE)</td><td>Plano ChatGPT</td></tr>
+    <tr><td><img src="docs/assets/qwen-token-plan.png" width="18" height="18" align="absmiddle" alt="Qwen Token Plan">&nbsp;Qwen&nbsp;Token&nbsp;Plan</td><td>Chat · Responses · Messages</td><td>Chave de API</td><td>Consola Token Plan</td></tr>
+    <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>Chave de API</td><td>Assinatura, sem API de quota</td></tr>
+    <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>Chave de API</td><td>API Provider (GOAT ou superior)</td></tr>
+    <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>Chave de API</td><td>Agregador</td></tr>
+  </tbody>
+</table>
+
+Um provider fora do catálogo é adicionado com `provider add --base-url URL --protocols chat,responses` e guardado como `vendor = "custom"`.
+
+
 ## Início rápido
 
 ### Instalação
