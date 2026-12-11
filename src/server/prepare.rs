@@ -109,6 +109,9 @@ fn requested_output_cap(protocol: Protocol, payload: &Value, model_max: u64) -> 
         Protocol::Chat => field("max_completion_tokens").max(field("max_tokens")),
         Protocol::Responses => field("max_output_tokens"),
         Protocol::Messages => field("max_tokens"),
+        Protocol::Pi => payload
+            .pointer("/options/maxTokens")
+            .and_then(positive_token_count),
     };
     let cap = match (cap, model_max) {
         (Some(cap), 0) => cap,

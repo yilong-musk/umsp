@@ -1165,3 +1165,254 @@ fn buffered_pi_response_becomes_chat_json() {
     assert_eq!(value["usage"]["prompt_tokens"], 5);
     assert_eq!(value["usage"]["completion_tokens"], 2);
 }
+
+#[test]
+fn buffered_pi_thinking_reaches_every_client_protocol() {
+    let raw = concat!(
+        "data: {\"type\":\"start\"}\n\n",
+        "data: {\"type\":\"thinking_start\",\"contentIndex\":0}\n\n",
+        "data: {\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"why\"}\n\n",
+        "data: {\"type\":\"thinking_end\",\"contentIndex\":0,\"content\":\"why\",\"contentSignature\":\"sig\"}\n\n",
+        "data: {\"type\":\"text_start\",\"contentIndex\":1}\n\n",
+        "data: {\"type\":\"text_delta\",\"contentIndex\":1,\"delta\":\"hi\"}\n\n",
+        "data: {\"type\":\"text_end\",\"contentIndex\":1,\"content\":\"hi\"}\n\n",
+        "data: {\"type\":\"done\",\"reason\":\"stop\",\"usage\":{\"input\":3,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":5}}\n\n"
+    );
+    let chat = translate_response(raw.as_bytes(), "pi", "chat", "pi-model").unwrap();
+    let chat: Value = serde_json::from_slice(&chat).unwrap();
+    assert_eq!(chat["choices"][0]["message"]["reasoning_content"], "why");
+    assert_eq!(chat["choices"][0]["message"]["content"], "hi");
+
+    let messages = translate_response(raw.as_bytes(), "pi", "messages", "pi-model").unwrap();
+    let messages: Value = serde_json::from_slice(&messages).unwrap();
+    assert_eq!(messages["content"][0]["type"], "thinking");
+    assert_eq!(messages["content"][0]["thinking"], "why");
+    assert_eq!(messages["content"][0]["signature"], "sig");
+    assert_eq!(messages["content"][1]["text"], "hi");
+
+    let responses = translate_response(raw.as_bytes(), "pi", "responses", "pi-model").unwrap();
+    let responses: Value = serde_json::from_slice(&responses).unwrap();
+    assert_eq!(responses["output"][0]["type"], "reasoning");
+    assert_eq!(responses["output"][0]["summary"][0]["text"], "why");
+    assert_eq!(responses["output"][1]["content"][0]["text"], "hi");
+}
+
+#[test]
+fn pi_request_preserves_thinking_tool_metadata_and_errors() {
+    let body = json!({
+        "model": "pi-model",
+        "context": {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "sys",
+                    "sections": {"s1": "section one"},
+                    "toolsAdded": [{
+                        "name": "lookup",
+                        "description": "d",
+                        "parameters": {"type": "object"}
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "hi"},
+                        {"type": "image", "data": "AAAA", "mimeType": "image/png"}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "why", "thinkingSignature": "sig"},
+                        {"type": "text", "text": "ok"},
+                        {
+                            "type": "toolCall",
+                            "id": "c1",
+                            "name": "lookup",
+                            "arguments": {"x": 1},
+                            "thoughtSignature": "ts",
+                            "namespace": "ns"
+                        }
+                    ]
+                },
+                {
+                    "role": "toolResult",
+                    "toolCallId": "c1",
+                    "toolName": "lookup",
+                    "content": [
+                        {"type": "text", "text": "res"},
+                        {"type": "image", "data": "BBBB", "mimeType": "image/png"}
+                    ],
+                    "isError": true
+                }
+            ]
+        },
+        "options": {
+            "maxTokens": 32,
+            "temperature": 0.2,
+            "reasoning": "high",
+            "toolChoice": {"type": "function", "function": {"name": "lookup"}},
+            "sessionId": "sess"
+        }
+    });
+    let translated = translate_request(&body, "pi", "messages").unwrap();
+    assert_eq!(translated.body["system"], "sys\n\nsection one");
+    assert_eq!(translated.body["max_tokens"], 32);
+    assert_eq!(translated.body["messages"][0]["role"], "user");
+    assert_eq!(
+        translated.body["messages"][1]["content"][0]["type"],
+        "thinking"
+    );
+    assert_eq!(
+        translated.body["messages"][1]["content"][0]["signature"],
+        "sig"
+    );
+    assert_eq!(
+        translated.body["messages"][1]["content"][2]["type"],
+        "tool_use"
+    );
+    assert_eq!(
+        translated.body["messages"][1]["content"][2]["input"]["x"],
+        1
+    );
+    let result = &translated.body["messages"][2]["content"][0];
+    assert_eq!(result["type"], "tool_result");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["content"][0]["text"], "res");
+    assert_eq!(result["content"][1]["type"], "image");
+    assert!(
+        translated
+            .notes
+            .contains(&"flattened_system_sections".to_string())
+    );
+    assert!(
+        translated
+            .notes
+            .contains(&"dropped_option:sessionId".to_string())
+    );
+}
+
+#[test]
+fn pi_round_trip_keeps_tool_call_signature_and_namespace() {
+    let body = json!({
+        "model": "pi-model",
+        "context": {
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [{
+                    "type": "toolCall",
+                    "id": "c1",
+                    "name": "lookup",
+                    "arguments": {"q": "x"},
+                    "thoughtSignature": "ts",
+                    "namespace": "ns"
+                }]},
+                {"role": "toolResult", "toolCallId": "c1", "toolName": "lookup", "content": [{"type": "text", "text": "ok"}], "isError": false}
+            ]
+        }
+    });
+    let mut canon = CanonRequest {
+        system: Vec::new(),
+        turns: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        reasoning: None,
+        stream: Some(true),
+        stop: Vec::new(),
+        n: None,
+        parallel_tool_calls: None,
+        response_format: None,
+        notes: Vec::new(),
+    };
+    pi::parse_request(body.as_object().unwrap(), &mut canon).unwrap();
+    let mut out = serde_json::Map::new();
+    let mut notes = Vec::new();
+    pi::emit_request(&canon, &mut out, &mut notes, None);
+    let call = &out["context"]["messages"][1]["content"][0];
+    assert_eq!(call["thoughtSignature"], "ts");
+    assert_eq!(call["namespace"], "ns");
+    assert_eq!(out["context"]["messages"][2]["toolName"], "lookup");
+    assert_eq!(out["context"]["messages"][2]["isError"], false);
+}
+
+#[test]
+fn messages_thinking_stream_becomes_pi_thinking_events() {
+    let raw = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":3}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"why\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let mut bridge = StreamBridge::new("messages", "pi", "logical", false).unwrap();
+    let mut out = Vec::new();
+    bridge.push(raw.as_bytes(), &mut out);
+    bridge.finish(&mut out);
+    let events = parse_sse_json_events(&out);
+    let kinds = events
+        .iter()
+        .filter_map(|event| event.get("type").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    assert!(kinds.contains(&"thinking_start"), "{kinds:?}");
+    assert!(kinds.contains(&"thinking_delta"));
+    assert!(kinds.contains(&"thinking_end"));
+    assert!(kinds.contains(&"text_start"));
+    assert!(kinds.contains(&"text_end"));
+    assert_eq!(kinds.last(), Some(&"done"));
+    let end = events
+        .iter()
+        .find(|event| event["type"] == "thinking_end")
+        .unwrap();
+    assert_eq!(end["content"], "why");
+    assert_eq!(end["contentSignature"], "sig");
+    assert!(bridge.done());
+}
+
+#[test]
+fn chat_reasoning_becomes_pi_thinking() {
+    let raw = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"think\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let mut bridge = StreamBridge::new("chat", "pi", "logical", false).unwrap();
+    let mut out = Vec::new();
+    bridge.push(raw.as_bytes(), &mut out);
+    bridge.finish(&mut out);
+    let events = parse_sse_json_events(&out);
+    let thinking = events
+        .iter()
+        .find(|event| event["type"] == "thinking_delta")
+        .unwrap();
+    assert_eq!(thinking["delta"], "think");
+    assert!(events.iter().any(|event| event["type"] == "done"));
+}
+
+#[test]
+fn pi_response_to_messages_keeps_thinking() {
+    let raw = concat!(
+        "data: {\"type\":\"thinking_start\",\"contentIndex\":0}\n\n",
+        "data: {\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"why\"}\n\n",
+        "data: {\"type\":\"thinking_end\",\"contentIndex\":0,\"content\":\"why\",\"contentSignature\":\"sig\"}\n\n",
+        "data: {\"type\":\"text_delta\",\"contentIndex\":1,\"delta\":\"hi\"}\n\n",
+        "data: {\"type\":\"done\",\"reason\":\"stop\",\"usage\":{\"input\":3,\"output\":1,\"cacheRead\":1,\"cacheWrite\":0}}\n\n"
+    );
+    let mut bridge = StreamBridge::new("pi", "messages", "logical", true).unwrap();
+    let mut out = Vec::new();
+    bridge.push(raw.as_bytes(), &mut out);
+    bridge.finish(&mut out);
+    let body = String::from_utf8(out).unwrap();
+    assert!(body.contains("\"type\":\"thinking\""), "{body}");
+    assert!(body.contains("\"signature\":\"sig\""), "{body}");
+    assert!(body.contains("\"thinking_delta\""), "{body}");
+    assert!(body.contains("message_stop"), "{body}");
+}

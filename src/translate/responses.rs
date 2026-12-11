@@ -58,6 +58,14 @@ pub(super) fn emit_request(
     if let Some(max) = canon.max_tokens {
         obj.insert("max_output_tokens".into(), json!(max));
     }
+    if let Some(reasoning) = &canon.reasoning {
+        let effort = if reasoning == "off" {
+            "minimal"
+        } else {
+            reasoning
+        };
+        obj.insert("reasoning".into(), json!({"effort": effort}));
+    }
     if let Some(parallel) = canon.parallel_tool_calls {
         obj.insert("parallel_tool_calls".into(), json!(parallel));
     }
@@ -105,6 +113,12 @@ pub(super) fn emit_request(
                 } else if parts.iter().any(|part| matches!(part, Part::ImageUrl(_))) {
                     notes.push("dropped_assistant_image".into());
                 }
+                if parts
+                    .iter()
+                    .any(|part| matches!(part, Part::Thinking { .. }))
+                {
+                    notes.push("dropped_thinking".into());
+                }
                 for call in calls {
                     input.push(json!({
                         "type": "function_call",
@@ -114,11 +128,31 @@ pub(super) fn emit_request(
                     }));
                 }
             }
-            Turn::Tool { id, output } => input.push(json!({
-                "type": "function_call_output",
-                "call_id": id,
-                "output": output,
-            })),
+            Turn::Tool {
+                id,
+                output,
+                is_error,
+                images,
+                ..
+            } => {
+                if !images.is_empty() {
+                    notes.push("dropped_tool_result_image".into());
+                }
+                let output = if *is_error {
+                    if output.is_empty() {
+                        "error".to_string()
+                    } else {
+                        format!("error: {output}")
+                    }
+                } else {
+                    output.clone()
+                };
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": id,
+                    "output": output,
+                }));
+            }
         }
     }
     obj.insert("input".into(), Value::Array(input));
@@ -148,6 +182,8 @@ pub(super) fn parse_response(
                         .unwrap_or("function")
                         .to_string(),
                     arguments: json_string(item.get("arguments")),
+                    thought_signature: None,
+                    namespace: None,
                 }),
                 Some("message") | Some("output_text") | None => {
                     let piece = text_of(item.get("content").or_else(|| item.get("text")));
@@ -182,6 +218,20 @@ pub(super) fn parse_response(
 
 pub(super) fn emit_response(canon: &CanonResponse, model_id: &str) -> Value {
     let mut output = Vec::new();
+    let reasoning = canon
+        .thinking
+        .iter()
+        .filter(|block| !block.redacted && !block.text.is_empty())
+        .map(|block| block.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !reasoning.is_empty() {
+        output.push(json!({
+            "type": "reasoning",
+            "id": format!("rs_{}", canon.id),
+            "summary": [{"type": "summary_text", "text": reasoning}],
+        }));
+    }
     if !canon.text.is_empty() || canon.calls.is_empty() {
         output.push(json!({
             "type": "message",
@@ -259,6 +309,14 @@ fn parse_responses_item(item: &Value, canon: &mut CanonRequest) {
                     .unwrap_or("function")
                     .to_string(),
                 arguments: json_string(obj.get("arguments")),
+                thought_signature: obj
+                    .get("thought_signature")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                namespace: obj
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
             };
             if let Some(Turn::Assistant { calls, .. }) = canon.turns.last_mut() {
                 calls.push(call);
@@ -275,7 +333,10 @@ fn parse_responses_item(item: &Value, canon: &mut CanonRequest) {
                 .and_then(Value::as_str)
                 .unwrap_or("call_unknown")
                 .to_string(),
+            name: obj.get("name").and_then(Value::as_str).map(str::to_string),
             output: text_of(obj.get("output")),
+            is_error: obj.get("is_error").and_then(Value::as_bool) == Some(true),
+            images: Vec::new(),
         }),
         Some("message") | None => {
             let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -413,6 +474,7 @@ fn responses_content(parts: &[Part], input: bool) -> Value {
             Part::Text(text) => Some(json!({"type": "output_text", "text": text})),
             Part::ImageUrl(url) if input => Some(json!({"type": "input_image", "image_url": url})),
             Part::ImageUrl(_) => None,
+            Part::Thinking { .. } => None,
         })
         .collect();
     if blocks.is_empty() && input {

@@ -7,7 +7,7 @@
 [Deutsch](README.de.md) | [English](README.md) | [Español](README.es.md) | [Français](README.fr.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Português](README.pt.md) | [Русский](README.ru.md) | 简体中文 | [繁體中文](README.zh-TW.md)
 
 **单二进制、只监听回环地址**的 AI 网关。一个端口同时提供 OpenAI Chat Completions、OpenAI
-Responses 和 Anthropic Messages，把每个请求转发给上游，后端不会说调用方的协议时就做
+Responses、Anthropic Messages 和 Pi 原生 `pi-messages`，把每个请求转发给上游，后端不会说调用方的协议时就做
 协议翻译。没有 UI、数据库、Redis、Docker。
 
 ## 内置厂商
@@ -172,6 +172,7 @@ umsp doctor [--online]                  # 诊断；--online 会花少量 token
 | POST | `/v1/chat/completions` | 是 | Chat Completions，流式/非流式 |
 | POST | `/v1/responses` | 是 | Responses，流式/非流式 |
 | POST | `/v1/messages` | 是 | Anthropic Messages，流式/非流式 |
+| POST | `/v1/pi/messages` | 是 | Pi 原生 `pi-messages`；始终 SSE，需在客户端 key 上显式授予 `pi` |
 | POST | `/v1/messages/count_tokens` | 是 | 后端支持时代理 |
 | HEAD | `/api/hello` | 否 | Claude Code 连接预热 |
 

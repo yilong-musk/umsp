@@ -12,6 +12,7 @@ pub(super) enum Protocol {
     Chat,
     Responses,
     Messages,
+    Pi,
 }
 
 impl Protocol {
@@ -20,6 +21,7 @@ impl Protocol {
             Self::Chat => "chat",
             Self::Responses => "responses",
             Self::Messages => "messages",
+            Self::Pi => "pi",
         }
     }
 }

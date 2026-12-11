@@ -344,7 +344,7 @@ pub struct ClientAddArgs {
     /// Comma list of globs, e.g. 'od/*,deepseek/*' (default: *)
     #[arg(long)]
     pub models: Option<String>,
-    /// Comma list: chat,responses,messages
+    /// Comma list: chat,responses,messages,pi (pi is opt-in)
     #[arg(long, default_value = "chat,responses,messages")]
     pub protocols: String,
     /// Key lifetime counted from now: 90m, 12h, 30d, 2w (default: never expires)

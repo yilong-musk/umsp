@@ -12,7 +12,10 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
-use super::canon::{CanonRequest, CanonResponse, Part, ToolCall, ToolChoice, Turn};
+use super::canon::{
+    CanonRequest, CanonResponse, Part, ThinkingBlock, ToolCall, ToolChoice, ToolDef, Turn,
+    push_text,
+};
 use crate::usage::Usage;
 
 /// Build the Pi request body. `model` is a placeholder: the attempt layer
@@ -69,16 +72,37 @@ pub(super) fn emit_request(
                         Part::Text(text) if !text.is_empty() => {
                             Some(json!({"type": "text", "text": text}))
                         }
+                        Part::Thinking {
+                            text,
+                            signature,
+                            redacted,
+                        } => {
+                            let mut block = json!({"type": "thinking", "thinking": text});
+                            if let Some(signature) = signature {
+                                block["thinkingSignature"] = json!(signature);
+                            }
+                            if *redacted {
+                                block["redacted"] = json!(true);
+                            }
+                            Some(block)
+                        }
                         _ => None,
                     })
                     .collect();
                 for call in calls {
-                    content.push(json!({
+                    let mut block = json!({
                         "type": "toolCall",
                         "id": call.id,
                         "name": call.name,
                         "arguments": parse_arguments(&call.arguments),
-                    }));
+                    });
+                    if let Some(signature) = &call.thought_signature {
+                        block["thoughtSignature"] = json!(signature);
+                    }
+                    if let Some(namespace) = &call.namespace {
+                        block["namespace"] = json!(namespace);
+                    }
+                    content.push(block);
                 }
                 messages.push(json!({
                     "role": "assistant",
@@ -98,14 +122,38 @@ pub(super) fn emit_request(
                     "timestamp": 0,
                 }));
             }
-            Turn::Tool { id, output } => messages.push(json!({
-                "role": "toolResult",
-                "toolCallId": id,
-                "toolName": tool_names.get(id.as_str()).copied().unwrap_or("tool"),
-                "content": [{"type": "text", "text": output}],
-                "isError": false,
-                "timestamp": 0,
-            })),
+            Turn::Tool {
+                id,
+                name,
+                output,
+                is_error,
+                images,
+            } => {
+                let mut content = Vec::new();
+                if !output.is_empty() || images.is_empty() {
+                    content.push(json!({"type": "text", "text": output}));
+                }
+                for url in images {
+                    if let Some((mime_type, data)) = data_url(url) {
+                        content.push(json!({
+                            "type": "image",
+                            "data": data,
+                            "mimeType": mime_type,
+                        }));
+                    }
+                }
+                messages.push(json!({
+                    "role": "toolResult",
+                    "toolCallId": id,
+                    "toolName": name
+                        .clone()
+                        .or_else(|| tool_names.get(id.as_str()).map(|name| (*name).to_string()))
+                        .unwrap_or_else(|| "tool".to_string()),
+                    "content": content,
+                    "isError": is_error,
+                    "timestamp": 0,
+                }));
+            }
         }
     }
 
@@ -140,6 +188,354 @@ pub(super) fn emit_request(
 
     obj.insert("context".into(), json!({"messages": messages}));
     obj.insert("options".into(), Value::Object(options));
+}
+
+/// Parse a Pi-native request body into the canonical form. Pi clients send
+/// `TranscriptContext` (system messages with `toolsAdded`), while the OpenAPI
+/// also allows the `systemPrompt`/`tools` shorthand; both are accepted.
+pub(super) fn parse_request(
+    obj: &Map<String, Value>,
+    canon: &mut CanonRequest,
+) -> Result<(), String> {
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "model" | "context" | "options") {
+            note_once(canon, &format!("dropped_top_level:{key}"));
+        }
+    }
+    let context = obj
+        .get("context")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "pi request requires context".to_string())?;
+    for key in context.keys() {
+        if !matches!(key.as_str(), "systemPrompt" | "tools" | "messages") {
+            note_once(canon, &format!("dropped_context:{key}"));
+        }
+    }
+    if let Some(system) = context.get("systemPrompt").and_then(Value::as_str) {
+        push_text(&mut canon.system, system);
+    }
+
+    let mut tools: Vec<ToolDef> = context
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|items| {
+            note_tool_losses(items, canon);
+            items.iter().filter_map(pi_tool_def).collect()
+        })
+        .unwrap_or_default();
+
+    let messages = context
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "pi request requires context.messages".to_string())?;
+    for message in messages {
+        let Some(message) = message.as_object() else {
+            continue;
+        };
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        if message.get("timestamp").is_some() {
+            note_once(canon, "dropped_timestamps");
+        }
+        match role {
+            "system" => parse_pi_system(message, canon, &mut tools),
+            "user" => {
+                let parts = pi_parts(message.get("content"), canon, "user image");
+                canon.turns.push(Turn::User { parts });
+            }
+            "assistant" => {
+                if has_any(
+                    message,
+                    &[
+                        "api",
+                        "provider",
+                        "model",
+                        "responseModel",
+                        "responseId",
+                        "providerThinkingLevel",
+                        "thinkingLevel",
+                        "diagnostics",
+                        "stopReason",
+                        "deferred",
+                        "errorMessage",
+                        "rawStopReason",
+                        "endTurn",
+                        "durationMs",
+                    ],
+                ) {
+                    note_once(canon, "dropped_assistant_metadata");
+                }
+                if message.get("usage").is_some() {
+                    note_once(canon, "dropped_assistant_usage");
+                }
+                let (parts, calls) = parse_pi_assistant(message, canon);
+                canon.turns.push(Turn::Assistant { parts, calls });
+            }
+            "toolResult" => {
+                if has_any(message, &["details", "usage", "nestedCalls", "durationMs"]) {
+                    note_once(canon, "dropped_tool_result_metadata");
+                }
+                let mut output = String::new();
+                let mut images = Vec::new();
+                if let Some(Value::Array(blocks)) = message.get("content") {
+                    for block in blocks {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                    output.push_str(text);
+                                }
+                            }
+                            Some("image") => {
+                                if let Some(url) = pi_image_url(block) {
+                                    images.push(url);
+                                }
+                            }
+                            _ => note_once(canon, "dropped_tool_result_block"),
+                        }
+                    }
+                }
+                canon.turns.push(Turn::Tool {
+                    id: message
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_unknown")
+                        .to_string(),
+                    name: message
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    output,
+                    is_error: message.get("isError").and_then(Value::as_bool) == Some(true),
+                    images,
+                });
+            }
+            _ => {}
+        }
+    }
+    canon.tools = tools;
+
+    if let Some(options) = obj.get("options").and_then(Value::as_object) {
+        canon.max_tokens = options.get("maxTokens").and_then(Value::as_u64);
+        canon.temperature = options
+            .get("temperature")
+            .filter(|value| value.is_number())
+            .cloned();
+        canon.reasoning = options
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        canon.tool_choice = parse_pi_tool_choice(options.get("toolChoice"));
+        for key in options.keys() {
+            if !matches!(
+                key.as_str(),
+                "maxTokens" | "temperature" | "reasoning" | "toolChoice"
+            ) {
+                note_once(canon, &format!("dropped_option:{key}"));
+            }
+        }
+    }
+    // Pi is always a stream; the request has no `stream` flag.
+    canon.stream = Some(true);
+    Ok(())
+}
+
+fn parse_pi_system(
+    message: &Map<String, Value>,
+    canon: &mut CanonRequest,
+    tools: &mut Vec<ToolDef>,
+) {
+    if let Some(text) = message.get("content").and_then(Value::as_str) {
+        push_text(&mut canon.system, text);
+    } else if let Some(Value::Array(parts)) = message.get("content") {
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                push_text(&mut canon.system, text);
+            }
+        }
+    }
+    if let Some(sections) = message.get("sections").and_then(Value::as_object) {
+        for value in sections.values().filter_map(Value::as_str) {
+            push_text(&mut canon.system, value);
+        }
+        canon.notes.push("flattened_system_sections".into());
+    }
+    if let Some(added) = message.get("toolsAdded").and_then(Value::as_array) {
+        note_tool_losses(added, canon);
+        for tool in added.iter().filter_map(pi_tool_def) {
+            upsert_tool(tools, tool);
+        }
+    }
+    if let Some(removed) = message.get("toolsRemoved").and_then(Value::as_array) {
+        for item in removed {
+            let name = item
+                .as_str()
+                .or_else(|| item.get("name").and_then(Value::as_str));
+            if let Some(name) = name {
+                tools.retain(|tool| tool.name != name);
+            }
+        }
+    }
+}
+
+fn note_once(canon: &mut CanonRequest, note: &str) {
+    if !canon.notes.iter().any(|existing| existing == note) {
+        canon.notes.push(note.to_string());
+    }
+}
+
+fn has_any(message: &Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter().any(|key| message.get(*key).is_some())
+}
+
+fn note_tool_losses(values: &[Value], canon: &mut CanonRequest) {
+    if values
+        .iter()
+        .any(|value| value.get("constrainedSampling").is_some())
+    {
+        note_once(canon, "dropped_tool_constrained_sampling");
+    }
+}
+
+fn upsert_tool(tools: &mut Vec<ToolDef>, tool: ToolDef) {
+    if let Some(existing) = tools.iter_mut().find(|existing| existing.name == tool.name) {
+        *existing = tool;
+    } else {
+        tools.push(tool);
+    }
+}
+
+fn pi_tool_def(value: &Value) -> Option<ToolDef> {
+    let name = value.get("name").and_then(Value::as_str)?.to_string();
+    Some(ToolDef {
+        name,
+        description: value
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|description| !description.is_empty())
+            .map(str::to_string),
+        parameters: value
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object"})),
+    })
+}
+
+fn pi_parts(value: Option<&Value>, canon: &mut CanonRequest, label: &str) -> Vec<Part> {
+    match value {
+        Some(Value::String(text)) => vec![Part::Text(text.clone())],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item.get("type").and_then(Value::as_str) {
+                Some("text") => item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(|text| Part::Text(text.to_string())),
+                Some("image") => pi_image_url(item).map(Part::ImageUrl),
+                _ => {
+                    canon.notes.push(format!("dropped_{label}"));
+                    None
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn pi_image_url(value: &Value) -> Option<String> {
+    let data = value.get("data").and_then(Value::as_str)?;
+    let mime_type = value
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream");
+    Some(format!("data:{mime_type};base64,{data}"))
+}
+
+fn parse_pi_assistant(
+    message: &Map<String, Value>,
+    canon: &mut CanonRequest,
+) -> (Vec<Part>, Vec<ToolCall>) {
+    let mut parts = Vec::new();
+    let mut calls = Vec::new();
+    let Some(Value::Array(content)) = message.get("content") else {
+        return (parts, calls);
+    };
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if block.get("textSignature").is_some() {
+                    note_once(canon, "dropped_text_signature");
+                }
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    parts.push(Part::Text(text.to_string()));
+                }
+            }
+            Some("thinking") => {
+                let text = block
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let signature = block
+                    .get("thinkingSignature")
+                    .and_then(Value::as_str)
+                    .filter(|signature| !signature.is_empty())
+                    .map(str::to_string);
+                parts.push(Part::Thinking {
+                    text,
+                    signature,
+                    redacted: block.get("redacted").and_then(Value::as_bool) == Some(true),
+                });
+            }
+            Some("toolCall") => {
+                let arguments = block
+                    .get("arguments")
+                    .map(|arguments| {
+                        serde_json::to_string(arguments).unwrap_or_else(|_| "{}".into())
+                    })
+                    .unwrap_or_else(|| "{}".into());
+                calls.push(ToolCall {
+                    id: block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_unknown")
+                        .to_string(),
+                    name: block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("function")
+                        .to_string(),
+                    arguments,
+                    thought_signature: block
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    namespace: block
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                });
+            }
+            Some("image") => canon.notes.push("dropped_assistant_image".into()),
+            _ => note_once(canon, "dropped_assistant_block"),
+        }
+    }
+    (parts, calls)
+}
+
+fn parse_pi_tool_choice(value: Option<&Value>) -> Option<ToolChoice> {
+    match value? {
+        Value::String(choice) => match choice.as_str() {
+            "auto" => Some(ToolChoice::Auto),
+            "none" => Some(ToolChoice::None),
+            "required" => Some(ToolChoice::Required),
+            _ => None,
+        },
+        Value::Object(obj) => obj
+            .get("function")
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+            .map(|name| ToolChoice::Named(name.to_string())),
+        _ => None,
+    }
 }
 
 fn pi_tool(tool: &super::canon::ToolDef) -> Value {
@@ -200,6 +596,7 @@ fn pi_user_content(parts: &[Part], notes: &mut Vec<String>) -> Value {
                 })),
                 None => notes.push("dropped_image_url".into()),
             },
+            Part::Thinking { .. } => notes.push("dropped_thinking".into()),
         }
     }
     Value::Array(blocks)
@@ -223,6 +620,8 @@ fn data_url(url: &str) -> Option<(String, String)> {
 pub(super) fn parse_sse_response(bytes: &[u8]) -> Result<CanonResponse, String> {
     let mut text = String::new();
     let mut text_seen: HashMap<u64, bool> = HashMap::new();
+    let mut thinking: Vec<ThinkingBlock> = Vec::new();
+    let mut thinking_slots: HashMap<u64, usize> = HashMap::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut finish = "stop";
     let mut usage: Option<Usage> = None;
@@ -237,6 +636,35 @@ pub(super) fn parse_sse_response(bytes: &[u8]) -> Result<CanonResponse, String> 
             .and_then(Value::as_u64)
             .unwrap_or(0);
         match kind {
+            "thinking_start" => {
+                thinking_slots.insert(content_index, thinking.len());
+                thinking.push(ThinkingBlock {
+                    text: String::new(),
+                    signature: None,
+                    redacted: false,
+                });
+            }
+            "thinking_delta" => {
+                if let Some(index) = thinking_slots.get(&content_index).copied() {
+                    if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                        thinking[index].text.push_str(delta);
+                    }
+                }
+            }
+            "thinking_end" => {
+                if let Some(index) = thinking_slots.get(&content_index).copied() {
+                    if let Some(content) = event.get("content").and_then(Value::as_str) {
+                        thinking[index].text = content.to_string();
+                    }
+                    thinking[index].signature = event
+                        .get("contentSignature")
+                        .and_then(Value::as_str)
+                        .filter(|signature| !signature.is_empty())
+                        .map(str::to_string);
+                    thinking[index].redacted =
+                        event.get("redacted").and_then(Value::as_bool) == Some(true);
+                }
+            }
             "text_start" => {
                 text_seen.insert(content_index, false);
             }
@@ -274,6 +702,8 @@ pub(super) fn parse_sse_response(bytes: &[u8]) -> Result<CanonResponse, String> 
                         id,
                         name,
                         arguments,
+                        thought_signature: None,
+                        namespace: None,
                     });
                 }
             }
@@ -309,6 +739,7 @@ pub(super) fn parse_sse_response(bytes: &[u8]) -> Result<CanonResponse, String> 
     Ok(CanonResponse {
         id: response_id,
         text,
+        thinking,
         calls,
         finish,
         usage,
@@ -484,11 +915,16 @@ mod tests {
                         id: "call_1".into(),
                         name: "lookup".into(),
                         arguments: "{\"q\":\"x\"}".into(),
+                        thought_signature: None,
+                        namespace: None,
                     }],
                 },
                 Turn::Tool {
                     id: "call_1".into(),
+                    name: Some("lookup".into()),
                     output: "ok".into(),
+                    is_error: false,
+                    images: Vec::new(),
                 },
             ],
             tools: Vec::new(),

@@ -73,6 +73,26 @@ pub fn messages_error_event(message: &str) -> Vec<u8> {
     format!("event: error\ndata: {body}\n\n").into_bytes()
 }
 
+/// Build a Pi-native error event for a stream that broke after the 200 was
+/// already sent. Pi events are data-only and carry an explicit `reason`.
+pub fn pi_error_event(message: &str) -> Vec<u8> {
+    let payload = json!({
+        "type": "error",
+        "reason": "error",
+        "usage": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "totalTokens": 0,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+        },
+        "errorMessage": message
+    });
+    let body = serde_json::to_string(&payload).unwrap_or_default();
+    format!("data: {body}\n\n").into_bytes()
+}
+
 /// Incremental SSE observer for Chat Completions streams.
 #[derive(Debug)]
 pub struct SseScanner {
@@ -424,6 +444,62 @@ fn handle_messages_line(
     true
 }
 
+/// Side observer for a Pi-native (`pi-messages`) SSE stream. Bytes are
+/// forwarded verbatim; only the terminal event and usage are read.
+#[derive(Debug)]
+pub struct PiPatcher {
+    framer: LineFramer,
+    saw_data: bool,
+    pub done: bool,
+    pub usage: Option<Usage>,
+}
+
+impl Default for PiPatcher {
+    fn default() -> Self {
+        Self {
+            framer: LineFramer::new(MAX_OBSERVER_LINE_BYTES),
+            saw_data: false,
+            done: false,
+            usage: None,
+        }
+    }
+}
+
+impl PiPatcher {
+    pub fn feed(&mut self, chunk: &[u8]) -> bool {
+        let mut first_data = false;
+        let saw_data = &mut self.saw_data;
+        let done = &mut self.done;
+        let usage = &mut self.usage;
+        self.framer.push(chunk, |piece| {
+            let LinePiece::Line(line) = piece else {
+                return;
+            };
+            let content = sse::trim_eol(line);
+            let Some((b"data", val)) = sse::parse_field(content) else {
+                return;
+            };
+            let payload = trim_ascii(val);
+            if payload.is_empty() {
+                return;
+            }
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) {
+                if let Some("done" | "error") = value.get("type").and_then(|v| v.as_str()) {
+                    *done = true;
+                    if let Some(found) = value.get("usage") {
+                        *usage = crate::translate::pi_usage_of(found);
+                    }
+                }
+            }
+            if !*saw_data {
+                *saw_data = true;
+                first_data = true;
+            }
+        });
+        first_data
+    }
+}
+
 /// Side observer for one SSE stream: chat forwards bytes untouched, Responses
 /// patches event lines. Both answer the same questions for the ledger: TTFT,
 /// usage, terminal marker, and the protocol-native error event.
@@ -432,6 +508,7 @@ pub enum Observer {
     Chat(SseScanner),
     Responses(ResponsesPatcher),
     Messages(MessagesPatcher),
+    Pi(PiPatcher),
 }
 
 impl Observer {
@@ -447,6 +524,10 @@ impl Observer {
         Self::Messages(MessagesPatcher::default())
     }
 
+    pub fn pi() -> Self {
+        Self::Pi(PiPatcher::default())
+    }
+
     /// Feed one upstream chunk; returns `true` on the first data event.
     pub fn transform(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> bool {
         match self {
@@ -457,6 +538,11 @@ impl Observer {
             }
             Observer::Responses(patcher) => patcher.feed(chunk, out),
             Observer::Messages(patcher) => {
+                let first = patcher.feed(chunk);
+                out.extend_from_slice(chunk);
+                first
+            }
+            Observer::Pi(patcher) => {
                 let first = patcher.feed(chunk);
                 out.extend_from_slice(chunk);
                 first
@@ -476,6 +562,7 @@ impl Observer {
             Observer::Chat(scanner) => scanner.done,
             Observer::Responses(patcher) => patcher.done,
             Observer::Messages(patcher) => patcher.done,
+            Observer::Pi(patcher) => patcher.done,
         }
     }
 
@@ -484,11 +571,12 @@ impl Observer {
             Observer::Chat(scanner) => scanner.usage,
             Observer::Responses(patcher) => patcher.usage,
             Observer::Messages(patcher) => patcher.usage(),
+            Observer::Pi(patcher) => patcher.usage,
         }
     }
 
     /// Keepalive frame while the upstream is silent: an SSE comment for
-    /// OpenAI-shaped streams, a real `ping` event for Anthropic.
+    /// OpenAI-shaped and Pi streams, a real `ping` event for Anthropic.
     pub fn keepalive(&self) -> &'static [u8] {
         match self {
             Observer::Messages(_) => MESSAGES_PING_EVENT,
@@ -503,6 +591,7 @@ impl Observer {
                 responses_error_event(message, patcher.last_sequence.map(|seq| seq + 1))
             }
             Observer::Messages(_) => messages_error_event(message),
+            Observer::Pi(_) => pi_error_event(message),
         }
     }
 }

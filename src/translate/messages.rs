@@ -94,6 +94,28 @@ pub(super) fn emit_request(
         notes.push("dropped_parallel_tool_calls".into());
     }
     obj.insert("max_tokens".into(), json!(max));
+    if let Some(reasoning) = &canon.reasoning {
+        let budget = match reasoning.as_str() {
+            "off" => None,
+            "minimal" | "low" => Some(2_048),
+            "medium" => Some(8_192),
+            _ => Some(16_384),
+        };
+        if let Some(budget) = budget {
+            let budget = budget.min(max.saturating_sub(1));
+            if budget < 1_024 {
+                notes.push("dropped_reasoning:budget".into());
+            } else {
+                notes.push("derived_thinking".into());
+                obj.insert(
+                    "thinking".into(),
+                    json!({"type": "enabled", "budget_tokens": budget}),
+                );
+            }
+        } else {
+            obj.insert("thinking".into(), json!({"type": "disabled"}));
+        }
+    }
     if !canon.stop.is_empty() {
         obj.insert("stop_sequences".into(), json!(canon.stop));
     }
@@ -130,15 +152,37 @@ pub(super) fn emit_request(
                 }
                 push_messages_turn(&mut messages, "assistant", blocks);
             }
-            Turn::Tool { id, output } => push_messages_turn(
-                &mut messages,
-                "user",
-                vec![json!({
+            Turn::Tool {
+                id,
+                output,
+                is_error,
+                images,
+                ..
+            } => {
+                let mut content = Vec::new();
+                if !output.is_empty() || images.is_empty() {
+                    content.push(json!({"type": "text", "text": output}));
+                }
+                for url in images {
+                    if let Some(rest) = url.strip_prefix("data:") {
+                        if let Some((media, data)) = rest.split_once(";base64,") {
+                            content.push(json!({
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": media, "data": data},
+                            }));
+                        }
+                    }
+                }
+                let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": id,
-                    "content": output,
-                })],
-            ),
+                    "content": content,
+                });
+                if *is_error {
+                    block["is_error"] = json!(true);
+                }
+                push_messages_turn(&mut messages, "user", vec![block]);
+            }
         }
     }
     obj.insert("messages".into(), Value::Array(messages));
@@ -150,7 +194,7 @@ pub(super) fn parse_response(obj: &Map<String, Value>) -> (String, Vec<ToolCall>
         .into_iter()
         .filter_map(|part| match part {
             Part::Text(text) => Some(text),
-            Part::ImageUrl(_) => None,
+            Part::ImageUrl(_) | Part::Thinking { .. } => None,
         })
         .collect::<Vec<_>>()
         .join("");
@@ -165,6 +209,20 @@ pub(super) fn parse_response(obj: &Map<String, Value>) -> (String, Vec<ToolCall>
 
 pub(super) fn emit_response(canon: &CanonResponse, model_id: &str) -> Value {
     let mut content = Vec::new();
+    for block in &canon.thinking {
+        if block.redacted {
+            content.push(json!({
+                "type": "redacted_thinking",
+                "data": block.signature.clone().unwrap_or_default(),
+            }));
+        } else {
+            let mut value = json!({"type": "thinking", "thinking": block.text});
+            if let Some(signature) = &block.signature {
+                value["signature"] = json!(signature);
+            }
+            content.push(value);
+        }
+    }
     if !canon.text.is_empty() || canon.calls.is_empty() {
         content.push(json!({"type": "text", "text": canon.text}));
     }
@@ -285,8 +343,38 @@ fn split_assistant_blocks(content: Option<&Value>) -> (Vec<Part>, Vec<ToolCall>)
                         arguments
                     }
                 },
+                thought_signature: None,
+                namespace: None,
             }),
-            Some("thinking" | "redacted_thinking") => {}
+            Some("thinking") => {
+                let text = block
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let signature = block
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|signature| !signature.is_empty())
+                    .map(str::to_string);
+                parts.push(Part::Thinking {
+                    text,
+                    signature,
+                    redacted: false,
+                });
+            }
+            Some("redacted_thinking") => {
+                let signature = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .filter(|data| !data.is_empty())
+                    .map(str::to_string);
+                parts.push(Part::Thinking {
+                    text: String::new(),
+                    signature,
+                    redacted: true,
+                });
+            }
             _ => {
                 if let Some(part) = part_of(&Value::Object(block.clone()), Proto::Messages) {
                     parts.push(part);
@@ -315,13 +403,15 @@ fn push_user_blocks(content: Option<&Value>, turns: &mut Vec<Turn>) {
                     parts: std::mem::take(&mut parts),
                 });
             }
-            let mut output = tool_result_text(obj.get("content"));
-            if obj.get("is_error").and_then(Value::as_bool) == Some(true) {
-                output = if output.is_empty() {
-                    "error".to_string()
-                } else {
-                    format!("error: {output}")
-                };
+            let mut images = Vec::new();
+            if let Some(Value::Array(blocks)) = obj.get("content") {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("image") {
+                        if let Some(Part::ImageUrl(url)) = part_of(block, Proto::Messages) {
+                            images.push(url);
+                        }
+                    }
+                }
             }
             turns.push(Turn::Tool {
                 id: obj
@@ -329,7 +419,10 @@ fn push_user_blocks(content: Option<&Value>, turns: &mut Vec<Turn>) {
                     .and_then(Value::as_str)
                     .unwrap_or("toolu_unknown")
                     .to_string(),
-                output,
+                name: None,
+                output: tool_result_text(obj.get("content")),
+                is_error: obj.get("is_error").and_then(Value::as_bool) == Some(true),
+                images,
             });
         } else if let Some(part) = part_of(block, Proto::Messages) {
             parts.push(part);
@@ -372,6 +465,22 @@ fn messages_assistant_text(parts: &[Part]) -> Vec<Value> {
         .iter()
         .filter_map(|part| match part {
             Part::Text(text) => Some(json!({"type": "text", "text": text})),
+            Part::Thinking {
+                text,
+                signature,
+                redacted,
+            } => {
+                if *redacted {
+                    let data = signature.clone().unwrap_or_default();
+                    Some(json!({"type": "redacted_thinking", "data": data}))
+                } else {
+                    let mut block = json!({"type": "thinking", "thinking": text});
+                    if let Some(signature) = signature {
+                        block["signature"] = json!(signature);
+                    }
+                    Some(block)
+                }
+            }
             Part::ImageUrl(_) => None,
         })
         .collect()
@@ -393,6 +502,21 @@ fn messages_part(part: &Part) -> Value {
                 "type": "image",
                 "source": {"type": "url", "url": url},
             })
+        }
+        Part::Thinking {
+            text,
+            signature,
+            redacted,
+        } => {
+            if *redacted {
+                json!({"type": "redacted_thinking", "data": signature.clone().unwrap_or_default()})
+            } else {
+                let mut block = json!({"type": "thinking", "thinking": text});
+                if let Some(signature) = signature {
+                    block["signature"] = json!(signature);
+                }
+                block
+            }
         }
     }
 }

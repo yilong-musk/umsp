@@ -72,6 +72,7 @@ pub(super) enum StreamProtocol {
     Chat,
     Responses { emit_event_lines: bool },
     Messages,
+    Pi,
 }
 
 impl StreamProtocol {
@@ -80,6 +81,7 @@ impl StreamProtocol {
             StreamProtocol::Chat => Protocol::Chat,
             StreamProtocol::Responses { .. } => Protocol::Responses,
             StreamProtocol::Messages => Protocol::Messages,
+            StreamProtocol::Pi => Protocol::Pi,
         }
     }
 
@@ -94,6 +96,7 @@ impl StreamProtocol {
                 stream::Observer::responses(emit_event_lines)
             }
             StreamProtocol::Messages => stream::Observer::messages(),
+            StreamProtocol::Pi => stream::Observer::pi(),
         }
     }
 }
