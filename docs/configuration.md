@@ -155,8 +155,9 @@ quirks = "deepseek"                # also determines the count_tokens proxy
 # under `https://openrouter.ai/api`. Its model rows list `endpoints` (not
 # `supported_endpoints`) and `top_provider.max_completion_tokens`; both are read.
 # `radius` is Earendil's Pi-native gateway (`https://radius.pi.dev/v1`). It speaks
-# `pi-messages` only: `protocols = ["pi"]`. `pi` is upstream-only — callers keep
-# using chat/responses/messages and the gateway translates both ways. The key is
+# `pi-messages` only: `protocols = ["pi"]`. Chat/responses/messages clients reach
+# it through translation; Pi clients can call `/v1/pi/messages` directly when the
+# key grants `pi` (it is opt-in and never part of the default key). The key is
 # `RADIUS_API_KEY` (a personal key uses the owner's Radius membership; a service
 # account can only use pay-as-you-go credit). The model catalog is read from
 # `GET /v1/config`, which carries context/output limits, modalities and reasoning.

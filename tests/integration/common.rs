@@ -522,6 +522,17 @@ pub(crate) const PI_SSE: &str = concat!(
     "data: {\"type\":\"done\",\"reason\":\"toolUse\",\"usage\":{\"input\":10,\"output\":5,\"cacheRead\":2,\"cacheWrite\":1,\"totalTokens\":18},\"responseId\":\"resp_pi\"}\n\n",
 );
 
+pub(crate) const PI_THINKING_SSE: &str = concat!(
+    "data: {\"type\":\"start\"}\n\n",
+    "data: {\"type\":\"thinking_start\",\"contentIndex\":0}\n\n",
+    "data: {\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"why\"}\n\n",
+    "data: {\"type\":\"thinking_end\",\"contentIndex\":0,\"content\":\"why\",\"contentSignature\":\"sig\"}\n\n",
+    "data: {\"type\":\"text_start\",\"contentIndex\":1}\n\n",
+    "data: {\"type\":\"text_delta\",\"contentIndex\":1,\"delta\":\"hi\"}\n\n",
+    "data: {\"type\":\"text_end\",\"contentIndex\":1,\"content\":\"hi\"}\n\n",
+    "data: {\"type\":\"done\",\"reason\":\"stop\",\"usage\":{\"input\":3,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":5}}\n\n",
+);
+
 pub(crate) async fn fake_pi(
     State(rec): State<Recorder>,
     uri: axum::http::Uri,
@@ -543,6 +554,7 @@ pub(crate) async fn fake_pi(
             Json(json!({"error": {"message": "bad radius key", "code": "invalid_api_key"}})),
         )
             .into_response(),
+        "pi-thinking" => sse_response(split_pieces(PI_THINKING_SSE, &[0.3])).await,
         "pi-nodone" => {
             sse_response(split_pieces(
                 "data: {\"type\":\"text_delta\",\"delta\":\"hi\"}\n\n",
@@ -704,6 +716,55 @@ pub(crate) async fn pi_gateway(dir: &Path) -> (Router, Recorder) {
         description: None,
     }];
     cfg.clients[0].allowed_models = vec!["*".into()];
+    cfg.clients[0].allowed_protocols.push("pi".into());
+    let state = AppState::new(cfg, env_file(dir)).unwrap();
+    (build_router(state), rec)
+}
+
+/// Gateway that accepts Pi clients and serves them from the fake Chat
+/// upstream (OpenDesign shape).
+pub(crate) async fn pi_client_gateway(dir: &Path) -> (Router, Recorder) {
+    let (upstream, rec) = start_upstream().await;
+    let mut cfg = config(dir, upstream, 52_428_800);
+    cfg.models[0].id = "pi-model".into();
+    cfg.clients[0].allowed_protocols.push("pi".into());
+    let state = AppState::new(cfg, env_file(dir)).unwrap();
+    (build_router(state), rec)
+}
+
+/// Gateway that accepts Pi clients and serves them from the fake Messages
+/// upstream only.
+pub(crate) async fn pi_client_messages_gateway(dir: &Path) -> (Router, Recorder) {
+    let (upstream, rec) = start_upstream().await;
+    let root = upstream_root(&upstream);
+    let mut cfg = config(dir, upstream, 52_428_800);
+    cfg.providers = vec![Provider {
+        id: "messages-upstream".into(),
+        vendor: Some("deepseek".into()),
+        base_url: root.clone(),
+        anthropic_base_url: Some(format!("{root}/anthropic")),
+        api_key_env: "TEST_OD_KEY".into(),
+        auth: "api_key".into(),
+        protocols: vec!["messages".into()],
+        quirks: None,
+    }];
+    cfg.models = vec![Model {
+        id: "pi-model".into(),
+        backends: vec![Backend {
+            provider: "messages-upstream".into(),
+            upstream: "upstream-model".into(),
+        }],
+        aliases: Vec::new(),
+        context_length: 1_000_000,
+        context_lengths: Vec::new(),
+        max_completion_tokens: 128_000,
+        capabilities: vec!["text".into(), "tools".into(), "reasoning".into()],
+        display_name: Some("Pi Model".into()),
+        created: 1_789_026_056,
+        description: None,
+    }];
+    cfg.clients[0].allowed_models = vec!["*".into()];
+    cfg.clients[0].allowed_protocols.push("pi".into());
     let state = AppState::new(cfg, env_file(dir)).unwrap();
     (build_router(state), rec)
 }

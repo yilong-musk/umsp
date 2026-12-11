@@ -7,9 +7,9 @@
 [German](README.de.md) | English | [Spanish](README.es.md) | [French](README.fr.md) | [Japanese](README.ja.md) | [Korean](README.ko.md) | [Portuguese](README.pt.md) | [Russian](README.ru.md) | [Chinese (Simplified)](README.zh-CN.md) | [Chinese (Traditional)](README.zh-TW.md)
 
 A **single-binary, loopback-only** AI gateway. It exposes OpenAI Chat Completions, OpenAI
-Responses, and Anthropic Messages on one port, forwards each request to an upstream, and
-translates between protocols when the backend cannot speak the caller one. No UI,
-database, Redis, or Docker.
+Responses, Anthropic Messages, and Pi-native `pi-messages` on one port, forwards each request
+to an upstream, and translates between protocols when the backend cannot speak the caller one.
+`pi` is opt-in per client key. No UI, database, Redis, or Docker.
 
 ## Built-in vendors
 
@@ -174,6 +174,7 @@ Every subcommand supports `--json`.
 | POST | `/v1/chat/completions` | Yes | Chat Completions, streaming and non-streaming |
 | POST | `/v1/responses` | Yes | Responses, streaming and non-streaming |
 | POST | `/v1/messages` | Yes | Anthropic Messages, streaming and non-streaming |
+| POST | `/v1/pi/messages` | Yes | Pi-native `pi-messages`; always SSE, opt-in via `allowed_protocols = ["pi"]` |
 | POST | `/v1/messages/count_tokens` | Yes | Proxied where the backend supports it |
 | HEAD | `/api/hello` | No | Claude Code connection warm-up |
 

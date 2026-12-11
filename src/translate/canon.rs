@@ -11,6 +11,14 @@ use super::Proto;
 pub(super) enum Part {
     Text(String),
     ImageUrl(String),
+    /// Assistant reasoning/thinking block. `signature` is the provider's opaque
+    /// replay token (Anthropic and Pi both use one); `redacted` marks a block
+    /// whose text was withheld by the provider.
+    Thinking {
+        text: String,
+        signature: Option<String>,
+        redacted: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -18,6 +26,10 @@ pub(super) struct ToolCall {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) arguments: String,
+    /// Opaque signature some providers attach to a tool call (Pi/Google).
+    pub(super) thought_signature: Option<String>,
+    /// OpenAI Responses namespace for dynamically loaded tools.
+    pub(super) namespace: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -31,7 +43,13 @@ pub(super) enum Turn {
     },
     Tool {
         id: String,
+        /// Pi carries the tool name alongside the result; other protocols do
+        /// not, so it stays optional.
+        name: Option<String>,
         output: String,
+        is_error: bool,
+        /// Image blocks in a tool result, as `data:` URLs.
+        images: Vec<String>,
     },
 }
 
@@ -71,9 +89,17 @@ pub(super) struct CanonRequest {
 }
 
 #[derive(Clone, Debug)]
+pub(super) struct ThinkingBlock {
+    pub(super) text: String,
+    pub(super) signature: Option<String>,
+    pub(super) redacted: bool,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct CanonResponse {
     pub(super) id: String,
     pub(super) text: String,
+    pub(super) thinking: Vec<ThinkingBlock>,
     pub(super) calls: Vec<ToolCall>,
     /// `stop`, `tool_calls`, `length`, or `content_filter`.
     pub(super) finish: &'static str,

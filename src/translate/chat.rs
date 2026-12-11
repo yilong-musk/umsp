@@ -62,7 +62,10 @@ pub(super) fn parse_request(
                     .to_string();
                 canon.turns.push(Turn::Tool {
                     id,
+                    name: None,
                     output: text_of(message.get("content")),
+                    is_error: false,
+                    images: Vec::new(),
                 });
             }
             _ => {}
@@ -84,6 +87,13 @@ pub(super) fn emit_request(
     }
     if let Some(max) = canon.max_tokens {
         obj.insert("max_tokens".into(), json!(max));
+    }
+    if let Some(reasoning) = &canon.reasoning {
+        if reasoning == "off" {
+            notes.push("dropped_reasoning:off".into());
+        } else {
+            obj.insert("reasoning_effort".into(), json!(reasoning));
+        }
     }
     if let Some(n) = canon.n {
         obj.insert("n".into(), json!(n));
@@ -117,6 +127,12 @@ pub(super) fn emit_request(
                 if parts.iter().any(|part| matches!(part, Part::ImageUrl(_))) {
                     notes.push("dropped_assistant_image".into());
                 }
+                if parts
+                    .iter()
+                    .any(|part| matches!(part, Part::Thinking { .. }))
+                {
+                    notes.push("dropped_thinking".into());
+                }
                 let mut message = Map::new();
                 message.insert("role".into(), json!("assistant"));
                 message.insert("content".into(), chat_assistant_content(parts));
@@ -128,11 +144,31 @@ pub(super) fn emit_request(
                 }
                 messages.push(Value::Object(message));
             }
-            Turn::Tool { id, output } => messages.push(json!({
-                "role": "tool",
-                "tool_call_id": id,
-                "content": output,
-            })),
+            Turn::Tool {
+                id,
+                name: _,
+                output,
+                is_error,
+                images,
+            } => {
+                if !images.is_empty() {
+                    notes.push("dropped_tool_result_image".into());
+                }
+                let content = if *is_error {
+                    if output.is_empty() {
+                        "error".to_string()
+                    } else {
+                        format!("error: {output}")
+                    }
+                } else {
+                    output.clone()
+                };
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": content,
+                }));
+            }
         }
     }
     obj.insert("messages".into(), Value::Array(messages));
@@ -165,6 +201,11 @@ pub(super) fn parse_response(obj: &Map<String, Value>) -> (String, Vec<ToolCall>
 }
 
 pub(super) fn emit_response(canon: &CanonResponse, model_id: &str) -> Value {
+    let mut message = chat_assistant(&canon.text, &canon.calls);
+    let reasoning = thinking_text(canon);
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = json!(reasoning);
+    }
     json!({
         "id": format!("chatcmpl-{}", canon.id),
         "object": "chat.completion",
@@ -172,11 +213,21 @@ pub(super) fn emit_response(canon: &CanonResponse, model_id: &str) -> Value {
         "model": model_id,
         "choices": [{
             "index": 0,
-            "message": chat_assistant(&canon.text, &canon.calls),
+            "message": message,
             "finish_reason": chat_finish(canon.finish),
         }],
         "usage": chat_usage(canon.usage),
     })
+}
+
+fn thinking_text(canon: &CanonResponse) -> String {
+    canon
+        .thinking
+        .iter()
+        .filter(|block| !block.redacted && !block.text.is_empty())
+        .map(|block| block.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(super) fn chat_finish(finish: &str) -> &'static str {
@@ -280,6 +331,8 @@ fn parse_chat_calls(value: Option<&Value>) -> Vec<ToolCall> {
                         arguments
                     }
                 },
+                thought_signature: None,
+                namespace: None,
             })
         })
         .collect()
@@ -333,7 +386,7 @@ fn chat_assistant_content(parts: &[Part]) -> Value {
         .iter()
         .filter_map(|part| match part {
             Part::Text(text) => Some(text.as_str()),
-            Part::ImageUrl(_) => None,
+            Part::ImageUrl(_) | Part::Thinking { .. } => None,
         })
         .collect();
     match texts.as_slice() {
@@ -379,13 +432,14 @@ fn chat_content(parts: &[Part]) -> Value {
     if parts.is_empty() {
         return json!("");
     }
-    Value::Array(parts.iter().map(chat_part).collect())
+    Value::Array(parts.iter().filter_map(chat_part).collect())
 }
 
-fn chat_part(part: &Part) -> Value {
+fn chat_part(part: &Part) -> Option<Value> {
     match part {
-        Part::Text(text) => json!({"type": "text", "text": text}),
-        Part::ImageUrl(url) => json!({"type": "image_url", "image_url": {"url": url}}),
+        Part::Text(text) => Some(json!({"type": "text", "text": text})),
+        Part::ImageUrl(url) => Some(json!({"type": "image_url", "image_url": {"url": url}})),
+        Part::Thinking { .. } => None,
     }
 }
 

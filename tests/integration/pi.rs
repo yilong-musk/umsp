@@ -35,6 +35,45 @@ async fn sse_text(response: axum::response::Response) -> String {
     String::from_utf8(body_bytes(response).await).unwrap()
 }
 
+fn pi_events(body: &str) -> Vec<Value> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+fn pi_request(body: Value, mode: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/pi/messages")
+        .header("authorization", format!("Bearer {TEST_KEY}"))
+        .header("content-type", "application/json")
+        .header("x-test-mode", mode)
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap()
+}
+
+fn pi_body() -> Value {
+    json!({
+        "model": "pi-model",
+        "context": {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "be brief",
+                    "toolsAdded": [{
+                        "name": "lookup",
+                        "description": "lookup",
+                        "parameters": {"type": "object"}
+                    }]
+                },
+                {"role": "user", "content": "hello"}
+            ]
+        },
+        "options": {"maxTokens": 32, "reasoning": "high"}
+    })
+}
+
 #[tokio::test]
 async fn buffered_chat_is_translated_to_pi_and_back() {
     let dir = temp_dir("pi-buffered-chat");
@@ -115,6 +154,27 @@ async fn streaming_chat_translates_pi_events() {
 }
 
 #[tokio::test]
+async fn pi_thinking_reaches_a_chat_client() {
+    let dir = temp_dir("pi-thinking-chat");
+    let (app, _) = pi_gateway(&dir).await;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("authorization", format!("Bearer {TEST_KEY}"))
+        .header("content-type", "application/json")
+        .header("x-test-mode", "pi-thinking")
+        .body(Body::from(serde_json::to_vec(&chat_body(true)).unwrap()))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = sse_text(response).await;
+    assert!(body.contains("\"reasoning_content\":\"why\""), "{body}");
+    assert!(body.contains("\"content\":\"hi\""), "{body}");
+    assert!(body.contains("\"finish_reason\":\"stop\""), "{body}");
+}
+
+#[tokio::test]
 async fn messages_client_gets_anthropic_events_from_pi() {
     let dir = temp_dir("pi-stream-messages");
     let (app, _) = pi_gateway(&dir).await;
@@ -135,6 +195,62 @@ async fn messages_client_gets_anthropic_events_from_pi() {
     assert!(body.contains("\"text\":\"Hel\""), "{body}");
     assert!(body.contains("\"type\":\"tool_use\""), "{body}");
     assert!(body.contains("event: message_stop"), "{body}");
+}
+
+#[tokio::test]
+async fn pi_thinking_reaches_a_messages_client() {
+    let dir = temp_dir("pi-thinking-messages");
+    let (app, _) = pi_gateway(&dir).await;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("authorization", format!("Bearer {TEST_KEY}"))
+        .header("content-type", "application/json")
+        .header("x-test-mode", "pi-thinking")
+        .body(Body::from(
+            serde_json::to_vec(&messages_body(true)).unwrap(),
+        ))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = sse_text(response).await;
+    assert!(body.contains("\"type\":\"thinking\""), "{body}");
+    assert!(body.contains("\"signature\":\"sig\""), "{body}");
+    assert!(body.contains("\"thinking_delta\""), "{body}");
+    assert!(body.contains("\"text\":\"hi\""), "{body}");
+}
+
+#[tokio::test]
+async fn pi_thinking_reaches_a_responses_stream() {
+    let dir = temp_dir("pi-thinking-responses");
+    let (app, _) = pi_gateway(&dir).await;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("authorization", format!("Bearer {TEST_KEY}"))
+        .header("content-type", "application/json")
+        .header("x-test-mode", "pi-thinking")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "model": "pi-model",
+                "input": "hello",
+                "stream": true
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = sse_text(response).await;
+    assert!(
+        body.contains("response.reasoning_summary_text.delta"),
+        "{body}"
+    );
+    assert!(body.contains("\"type\":\"reasoning\""), "{body}");
+    assert!(body.contains("\"delta\":\"why\""), "{body}");
+    assert!(body.contains("response.output_text.delta"), "{body}");
 }
 
 #[tokio::test]
@@ -210,4 +326,140 @@ async fn truncated_pi_stream_ends_with_an_error() {
         body.contains("done/error") || body.contains("\"error\""),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn pi_client_streams_from_a_chat_upstream() {
+    let dir = temp_dir("pi-egress-chat");
+    let (app, rec) = pi_client_gateway(&dir).await;
+
+    let response = app.oneshot(pi_request(pi_body(), "sse")).await.unwrap();
+    let status = response.status();
+    let body = sse_text(response).await;
+    if status != StatusCode::OK {
+        panic!("unexpected {status}: {body}");
+    }
+    let events = pi_events(&body);
+    let kinds = events
+        .iter()
+        .filter_map(|event| event.get("type").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    assert!(kinds.contains(&"thinking_start"), "{kinds:?}");
+    assert!(kinds.contains(&"thinking_delta"), "{kinds:?}");
+    assert!(kinds.contains(&"toolcall_start"), "{kinds:?}");
+    assert_eq!(kinds.last(), Some(&"done"), "{body}");
+
+    // The upstream saw a Chat request translated from the Pi transcript.
+    let seen = rec.last();
+    assert_eq!(seen["model"], "upstream-model");
+    assert_eq!(seen["messages"][0]["role"], "system");
+    assert_eq!(seen["messages"][0]["content"], "be brief");
+    assert_eq!(seen["messages"][1]["role"], "user");
+    assert_eq!(seen["max_tokens"], 32);
+    assert_eq!(seen["reasoning_effort"], "high");
+    assert_eq!(seen["tools"][0]["function"]["name"], "lookup");
+}
+
+#[tokio::test]
+async fn pi_to_pi_passthrough_is_lossless() {
+    let dir = temp_dir("pi-egress-passthrough");
+    let (app, rec) = pi_gateway(&dir).await;
+
+    let mut body = pi_body();
+    body["context"]["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "why", "thinkingSignature": "sig"},
+                {"type": "toolCall", "id": "c1", "name": "lookup", "arguments": {"q": "x"}, "thoughtSignature": "ts"}
+            ],
+            "api": "pi-messages",
+            "provider": "radius",
+            "model": "glm-5.3",
+            "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}},
+            "stopReason": "toolUse",
+            "timestamp": 0
+        }));
+    body["context"]["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "role": "toolResult",
+            "toolCallId": "c1",
+            "toolName": "lookup",
+            "content": [{"type": "text", "text": "ok"}],
+            "isError": true,
+            "timestamp": 0
+        }));
+
+    let response = app
+        .oneshot(pi_request(body.clone(), "normal"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = body_bytes(response).await;
+    assert_eq!(
+        String::from_utf8(raw).unwrap(),
+        PI_SSE,
+        "Pi to Pi must forward the upstream stream byte-for-byte"
+    );
+
+    let seen = rec.last();
+    assert_eq!(seen["model"], "glm-5.3");
+    assert_eq!(
+        seen["context"]["messages"][2]["content"][0]["thinkingSignature"],
+        "sig"
+    );
+    assert_eq!(
+        seen["context"]["messages"][2]["content"][1]["thoughtSignature"],
+        "ts"
+    );
+    assert_eq!(seen["context"]["messages"][3]["isError"], true);
+    assert_eq!(seen["options"]["maxTokens"], 32);
+}
+
+#[tokio::test]
+async fn pi_client_without_the_protocol_grant_is_403() {
+    let dir = temp_dir("pi-egress-forbidden");
+    let (app, _key, _rec) = gateway(&dir, 52_428_800).await;
+    let mut body = pi_body();
+    body["model"] = json!("upstream-model");
+
+    let response = app.oneshot(pi_request(body, "normal")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let value = body_json(response).await;
+    assert_eq!(value["error"]["code"], "protocol_not_allowed");
+}
+
+#[tokio::test]
+async fn pi_client_from_a_messages_upstream_keeps_thinking() {
+    let dir = temp_dir("pi-egress-messages");
+    let (app, rec) = pi_client_messages_gateway(&dir).await;
+    let mut body = pi_body();
+    body["options"]["maxTokens"] = json!(4_096);
+
+    let response = app.oneshot(pi_request(body, "sse")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = sse_text(response).await;
+    let events = pi_events(&body);
+    let kinds = events
+        .iter()
+        .filter_map(|event| event.get("type").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    assert!(kinds.contains(&"thinking_start"), "{kinds:?}");
+    assert!(kinds.contains(&"thinking_end"), "{kinds:?}");
+    let end = events
+        .iter()
+        .find(|event| event["type"] == "thinking_end")
+        .unwrap();
+    assert_eq!(end["content"], "why");
+    assert_eq!(end["contentSignature"], "sig");
+    assert!(kinds.contains(&"text_delta"));
+    assert!(kinds.contains(&"toolcall_start"));
+    assert_eq!(kinds.last(), Some(&"done"));
+
+    assert_eq!(rec.last_uri(), "/anthropic/v1/messages");
+    assert_eq!(rec.last()["thinking"]["type"], "enabled");
 }

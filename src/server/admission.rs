@@ -62,6 +62,7 @@ pub(super) async fn admission_middleware(
                 let protocol = match req.uri().path() {
                     "/v1/responses" => "responses",
                     "/v1/messages" => "messages",
+                    "/v1/pi/messages" => "pi",
                     _ => "chat",
                 };
                 let bytes_in = req

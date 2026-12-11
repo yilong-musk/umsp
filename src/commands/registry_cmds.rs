@@ -10,7 +10,7 @@ use crate::cli::{
     ModelCmd, ProviderAddArgs, ProviderCmd, ProviderTestArgs, VendorCmd,
 };
 use crate::commands::config_edit::{self, ConfigDoc};
-use crate::config::{Config, PROTOCOLS};
+use crate::config::{CLIENT_PROTOCOLS, Config, PROTOCOLS};
 use crate::error::{EXIT_USAGE, Result, UmspError};
 use crate::keys;
 use crate::registry;
@@ -1153,7 +1153,7 @@ fn client_add(path: &Path, args: ClientAddArgs, json: bool, no_reload: bool) -> 
         .unwrap_or_else(|| vec!["*".to_string()]);
     let protocols = util::parse_list(&args.protocols);
     for protocol in &protocols {
-        if !PROTOCOLS.contains(&protocol.as_str()) {
+        if !CLIENT_PROTOCOLS.contains(&protocol.as_str()) {
             return Err(UmspError::usage(format!("unknown protocol '{protocol}'")));
         }
     }

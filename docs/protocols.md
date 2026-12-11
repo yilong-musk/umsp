@@ -51,33 +51,44 @@ these routes stay same-protocol passthrough.
 - **usage normalization**: both cache creation shapes are recognized for Messages (OD nested
   `cache_creation.ephemeral_*`, DS flat `cache_creation_input_tokens`).
 
-## Radius (`pi-messages`)
+## Pi-native (`pi-messages`)
 
 `provider = "radius"`, `protocols = ["pi"]`. Radius is Pi-native: it has no OpenAI Chat or
-Anthropic Messages endpoint. `pi` is an **upstream-only** protocol — clients keep calling
-`/v1/chat/completions`, `/v1/responses` or `/v1/messages`, and the gateway translates both ways.
+Anthropic Messages endpoint. `pi` is both an upstream protocol and an **opt-in** client protocol:
+keys keep their default chat/responses/messages grant, and a key must be given `pi` explicitly
+before it may call `/v1/pi/messages`. Pi clients configure one custom provider with
+`api = "pi-messages"` and `baseUrl = "http://<gateway>/v1/pi"`.
 
 | Item | Behavior |
 |---|---|
-| Endpoint | `POST https://radius.pi.dev/v1/messages` |
-| Request | `{model, context: {messages}, options}`; no `stream` flag (always SSE) |
+| Client entry | `POST /v1/pi/messages`; same client key auth; always SSE (Pi has no non-streaming mode) |
+| Upstream endpoint | `POST https://radius.pi.dev/v1/messages` |
+| Request | `{model, context: {messages}, options}`; no `stream` flag |
 | Auth | `Authorization: Bearer $RADIUS_API_KEY` |
 | Catalog | `GET /v1/config` (ids, context/output limits, modalities, reasoning) |
-| Buffered clients | the whole SSE body is collected, aggregated and emitted as the client protocol |
+| Non-Pi clients | the SSE body is collected, aggregated and emitted as chat/responses/messages (thinking becomes `reasoning_content`, a `thinking` block, or a `reasoning` item) |
 
-Request mapping: the system prompt and client tools become the leading Pi `system` message
+Request mapping to Pi: the system prompt and tools become the leading Pi `system` message
 (`content` + `toolsAdded`); user turns carry text and `data:` images; assistant turns carry
-`text` and `toolCall` blocks; tool results become `toolResult` with the name recovered from the
-matching call. `max_tokens` → `options.maxTokens`; `reasoning_effort` / Responses `reasoning.effort`
-→ `options.reasoning` (Messages `thinking.budget_tokens` is mapped heuristically and noted as
-`derived_reasoning`). `top_p`, `stop`, `n`, `parallel_tool_calls` and `response_format` are dropped
-with notes.
+`text`, `thinking` (with `thinkingSignature`/`redacted`) and `toolCall` blocks (with
+`thoughtSignature`/`namespace`); tool results become `toolResult` with `toolName` and `isError`.
+`max_tokens` → `options.maxTokens`; `reasoning_effort` / Responses `reasoning.effort` /
+Messages `thinking.budget_tokens` → `options.reasoning` (Messages is heuristic, noted
+`derived_reasoning`).
 
-Response mapping: `text_*` → text deltas; `toolcall_start/delta/end` → tool calls (the authoritative
-arguments from `toolcall_end` are used to fill any missing suffix); `thinking_*` is dropped because
-the canonical stream has no thinking block; `done` carries usage and the stop reason (`stop`,
-`length`, `toolUse`). A Pi stream that ends without `done` or `error` is treated as an error, not a
-clean stop. Usage folds `cacheRead`/`cacheWrite` into prompt tokens and keeps them as cache details.
+Response mapping from Pi: `text_*` → text; `thinking_*` → canonical thinking (and on to
+Messages `thinking` blocks with `signature`, or Chat `reasoning_content`); `toolcall_*` → tool
+calls (the authoritative `toolcall_end` arguments fill missing deltas); `done` → finish reason
+and usage; `error` → a stream error. A stream without `done`/`error` is an error. Usage folds
+`cacheRead`/`cacheWrite` into prompt tokens and keeps them as cache details.
+
+Pi → Pi is byte-preserving: the request is forwarded unchanged apart from the backend `model`
+rewrite, and the upstream SSE body is relayed verbatim. Translation in either direction records
+every field the target cannot carry in the ledger `quirks` list, including `top_p`, `stop`, `n`,
+`parallel_tool_calls`, `response_format`, URL images, assistant images, `dropped_thinking`,
+`dropped_text_signature`, `dropped_assistant_metadata`, `dropped_tool_result_metadata`,
+`dropped_timestamps`, `flattened_system_sections`, `dropped_option:<name>`,
+`dropped_context:<name>` and `dropped_top_level:<name>`. Nothing is dropped silently.
 
 ## Backend failover and circuit breaking
 

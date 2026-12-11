@@ -1,6 +1,6 @@
 # Protocol matrix
 
-All three entry points share the same model registry and the same set of client keys. A registered model can be called on any of the three. When the provider lists the client's protocol, that attempt is forwarded unchanged. When it does not, the attempt is translated into the first protocol in the provider's own list and the response is translated back. Providers with an open circuit or an exhausted balance are skipped; otherwise configuration order decides. `count_tokens` is not translated and does not read or write the model's provider pin.
+The chat/responses/messages entry points share the same model registry and client keys; `pi` is an additional opt-in entry point on the same registry (see below). A registered model can be called on any granted protocol. When the provider lists the client's protocol, that attempt is forwarded unchanged. When it does not, the attempt is translated into the first protocol in the provider's own list and the response is translated back. Providers with an open circuit or an exhausted balance are skipped; otherwise configuration order decides. `count_tokens` is not translated and does not read or write the model's provider pin.
 
 | Dimension | Chat Completions | Responses | Anthropic Messages |
 |---|---|---|---|
@@ -40,19 +40,23 @@ lossy decision in the request's ledger `quirks` list.
   `parallel_tool_calls` but records `dropped_n`; Messages records `dropped_n` and
   `dropped_parallel_tool_calls`.
 
-### Pi-native upstreams (`pi`)
+### Pi-native protocol (`pi`)
 
-`pi` (`pi-messages`, used by Radius) is never a client protocol. All three entry points translate
-into it:
+`pi` (`pi-messages`, used by Radius) is an upstream protocol and an opt-in client protocol on
+`POST /v1/pi/messages`. Chat/responses/messages entry points translate into it; Pi clients are
+served natively from Radius or bridged from any other upstream.
 
 - Request: system prompt + tools → leading `system` message (`toolsAdded`); user/assistant/tool
-  turns → `user` / `assistant` (`text` + `toolCall`) / `toolResult`; `max_tokens` →
+  turns → `user` / `assistant` (`text`, `thinking` + `thinkingSignature`, `toolCall` +
+  `thoughtSignature`) / `toolResult` (`toolName`, `isError`); `max_tokens` →
   `options.maxTokens`; reasoning effort → `options.reasoning`.
-- Response: `text_*` → text; `toolcall_*` → tool calls; `thinking_*` is dropped (no canonical
-  thinking block); `done` → finish reason + usage. A stream without `done`/`error` is an error.
+- Response: `text_*` → text; `thinking_*` → thinking (signature preserved); `toolcall_*` → tool
+  calls; `done` → finish reason + usage. A stream without `done`/`error` is an error.
+- Pi → Pi: request passthrough (only `model` rewritten) and byte-identical SSE relay.
 - Losses: `top_p`, `stop`, `n`, `parallel_tool_calls`, `response_format`, assistant images and
-  URL (non-`data:`) images are dropped with ledger notes. Anthropic `thinking.budget_tokens` is
-  mapped to a Pi level and noted `derived_reasoning`.
+  URL (non-`data:`) images are dropped with ledger notes. Pi-only metadata (assistant
+  `api`/`provider`/`usage`/`responseId`/timestamps, tool-result `details`/`usage`/`nestedCalls`,
+  text signatures, system `sections`) is recorded as `dropped_*` or `flattened_*` notes.
 
 
 ## DeepSeek highlights

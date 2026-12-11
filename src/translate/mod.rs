@@ -147,6 +147,12 @@ pub fn pi_usage(bytes: &[u8]) -> Option<Usage> {
     pi::usage_from_sse(bytes)
 }
 
+/// Usage object from one Pi terminal event, used by the native stream
+/// observer that forwards Pi bytes verbatim.
+pub fn pi_usage_of(value: &Value) -> Option<Usage> {
+    pi::usage_of(value)
+}
+
 /// Best-effort message from an OpenAI or Anthropic error envelope.
 pub fn error_message(bytes: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
@@ -181,7 +187,7 @@ fn parse_request(body: &Value, from: Proto) -> Result<CanonRequest, String> {
         Proto::Chat => chat::parse_request(obj, &mut canon)?,
         Proto::Responses => responses::parse_request(obj, &mut canon)?,
         Proto::Messages => messages::parse_request(obj, &mut canon)?,
-        Proto::Pi => return Err("pi is an upstream-only protocol".into()),
+        Proto::Pi => pi::parse_request(obj, &mut canon)?,
     }
     if canon.turns.is_empty() && canon.system.is_empty() {
         return Err("request has no messages".into());
@@ -266,6 +272,7 @@ fn parse_response(body: &Value, from: Proto) -> Result<CanonResponse, String> {
     Ok(CanonResponse {
         id,
         text,
+        thinking: Vec::new(),
         calls,
         finish,
         usage,

@@ -27,8 +27,17 @@ use super::responses::responses_usage;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum StreamEvent {
     ResponseId(String),
+    ThinkingStart,
+    ThinkingDelta(String),
+    ThinkingEnd {
+        content: String,
+        signature: Option<String>,
+    },
     TextDelta(String),
-    ToolStart { id: String, name: String },
+    ToolStart {
+        id: String,
+        name: String,
+    },
     ToolArgs(String),
     ToolEnd,
     Usage(Usage),
@@ -190,6 +199,10 @@ struct StreamDecoder {
     responses_open_tool: Option<(String, String)>,
     /// Index of the currently open Messages `tool_use` content block, if any.
     messages_open_tool_index: Option<u64>,
+    /// Open Messages thinking block: index, accumulated text, signature.
+    messages_thinking_index: Option<u64>,
+    messages_thinking_text: String,
+    messages_thinking_signature: Option<String>,
     /// Pi `text_*` blocks track whether deltas were emitted, so `text_end`
     /// only fills in a block whose deltas were entirely omitted.
     pi_text_seen: BTreeMap<u64, bool>,
@@ -211,6 +224,9 @@ impl StreamDecoder {
             responses_text_seen: false,
             responses_open_tool: None,
             messages_open_tool_index: None,
+            messages_thinking_index: None,
+            messages_thinking_text: String::new(),
+            messages_thinking_signature: None,
             pi_text_seen: BTreeMap::new(),
             pi_open_tool: None,
             pi_terminal: false,
@@ -325,6 +341,16 @@ impl StreamDecoder {
         {
             out.push(StreamEvent::TextDelta(text.to_string()));
         }
+        for key in ["reasoning", "reasoning_content"] {
+            if let Some(text) = delta
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                out.push(StreamEvent::ThinkingDelta(text.to_string()));
+                break;
+            }
+        }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
                 self.record_chat_tool(call);
@@ -400,6 +426,15 @@ impl StreamDecoder {
                 {
                     self.responses_text_seen = true;
                     out.push(StreamEvent::TextDelta(delta.to_string()));
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(delta) = value
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|d| !d.is_empty())
+                {
+                    out.push(StreamEvent::ThinkingDelta(delta.to_string()));
                 }
             }
             "response.output_text.done" => {
@@ -532,20 +567,38 @@ impl StreamDecoder {
                 let Some(block) = value.get("content_block").and_then(Value::as_object) else {
                     return;
                 };
-                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                    self.messages_open_tool_index = value.get("index").and_then(Value::as_u64);
-                    out.push(StreamEvent::ToolStart {
-                        id: block
-                            .get("id")
+                match block.get("type").and_then(Value::as_str) {
+                    Some("thinking") => {
+                        self.messages_thinking_index = value.get("index").and_then(Value::as_u64);
+                        self.messages_thinking_text.clear();
+                        self.messages_thinking_signature = None;
+                        out.push(StreamEvent::ThinkingStart);
+                    }
+                    Some("redacted_thinking") => {
+                        self.messages_thinking_index = value.get("index").and_then(Value::as_u64);
+                        self.messages_thinking_text.clear();
+                        self.messages_thinking_signature = block
+                            .get("data")
                             .and_then(Value::as_str)
-                            .unwrap_or("toolu_unknown")
-                            .to_string(),
-                        name: block
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("function")
-                            .to_string(),
-                    });
+                            .map(str::to_string);
+                        out.push(StreamEvent::ThinkingStart);
+                    }
+                    Some("tool_use") => {
+                        self.messages_open_tool_index = value.get("index").and_then(Value::as_u64);
+                        out.push(StreamEvent::ToolStart {
+                            id: block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("toolu_unknown")
+                                .to_string(),
+                            name: block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("function")
+                                .to_string(),
+                        });
+                    }
+                    _ => {}
                 }
             }
             "content_block_delta" => {
@@ -571,11 +624,37 @@ impl StreamDecoder {
                             out.push(StreamEvent::ToolArgs(partial.to_string()));
                         }
                     }
+                    Some("thinking_delta") => {
+                        if let Some(text) = delta
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                        {
+                            self.messages_thinking_text.push_str(text);
+                            out.push(StreamEvent::ThinkingDelta(text.to_string()));
+                        }
+                    }
+                    Some("signature_delta") => {
+                        if let Some(signature) = delta
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .filter(|signature| !signature.is_empty())
+                        {
+                            self.messages_thinking_signature = Some(signature.to_string());
+                        }
+                    }
                     _ => {}
                 }
             }
             "content_block_stop" => {
                 let index = value.get("index").and_then(Value::as_u64);
+                if self.messages_thinking_index.is_some() && self.messages_thinking_index == index {
+                    self.messages_thinking_index = None;
+                    out.push(StreamEvent::ThinkingEnd {
+                        content: std::mem::take(&mut self.messages_thinking_text),
+                        signature: self.messages_thinking_signature.take(),
+                    });
+                }
                 if self.messages_open_tool_index.is_some() && self.messages_open_tool_index == index
                 {
                     self.messages_open_tool_index = None;
@@ -607,6 +686,32 @@ impl StreamDecoder {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         match kind {
+            "thinking_start" => {
+                out.push(StreamEvent::ThinkingStart);
+                self.pi_text_seen.insert(content_index, false);
+            }
+            "thinking_delta" => {
+                if let Some(delta) = value
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|delta| !delta.is_empty())
+                {
+                    out.push(StreamEvent::ThinkingDelta(delta.to_string()));
+                }
+            }
+            "thinking_end" => {
+                let content = value
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let signature = value
+                    .get("contentSignature")
+                    .and_then(Value::as_str)
+                    .filter(|signature| !signature.is_empty())
+                    .map(str::to_string);
+                out.push(StreamEvent::ThinkingEnd { content, signature });
+            }
             "text_start" => {
                 self.pi_text_seen.insert(content_index, false);
             }
@@ -822,6 +927,7 @@ enum TargetEncoder {
     Chat(ChatEncoder),
     Responses(ResponsesEncoder),
     Messages(MessagesEncoder),
+    Pi(PiEncoder),
 }
 
 impl StreamEncoder {
@@ -830,8 +936,7 @@ impl StreamEncoder {
             Proto::Chat => TargetEncoder::Chat(ChatEncoder::default()),
             Proto::Responses => TargetEncoder::Responses(ResponsesEncoder::new(emit_event_lines)),
             Proto::Messages => TargetEncoder::Messages(MessagesEncoder::default()),
-            // `pi` is upstream-only; no client protocol ever encodes to it.
-            Proto::Pi => unreachable!("pi is an upstream-only protocol"),
+            Proto::Pi => TargetEncoder::Pi(PiEncoder::default()),
         };
         Self {
             common: EncoderCommon::new(model_id),
@@ -844,6 +949,7 @@ impl StreamEncoder {
             TargetEncoder::Chat(_) => Proto::Chat,
             TargetEncoder::Responses(_) => Proto::Responses,
             TargetEncoder::Messages(_) => Proto::Messages,
+            TargetEncoder::Pi(_) => Proto::Pi,
         }
     }
 
@@ -863,6 +969,37 @@ impl StreamEncoder {
             StreamEvent::ResponseId(id) => self.common.response_id = id,
             StreamEvent::Usage(usage) => self.common.usage = Some(usage),
             StreamEvent::Finish(reason) => self.common.finish = Some(reason),
+            StreamEvent::ThinkingStart => match &mut self.target {
+                TargetEncoder::Pi(enc) => enc.begin_thinking(&self.common, out),
+                TargetEncoder::Messages(enc) => enc.begin_thinking(&self.common, out),
+                TargetEncoder::Responses(enc) => enc.begin_reasoning(&self.common, out),
+                _ => {}
+            },
+            StreamEvent::ThinkingDelta(text) => {
+                if text.is_empty() {
+                    return;
+                }
+                match &mut self.target {
+                    TargetEncoder::Pi(enc) => enc.emit_thinking(&self.common, &text, out),
+                    TargetEncoder::Messages(enc) => enc.emit_thinking(&self.common, &text, out),
+                    TargetEncoder::Chat(enc) => enc.emit_reasoning(&self.common, &text, out),
+                    TargetEncoder::Responses(enc) => enc.emit_reasoning(&self.common, &text, out),
+                }
+                self.common.saw_output = true;
+            }
+            StreamEvent::ThinkingEnd { content, signature } => {
+                match &mut self.target {
+                    TargetEncoder::Pi(enc) => {
+                        enc.end_thinking(&self.common, &content, &signature, out)
+                    }
+                    TargetEncoder::Messages(enc) => {
+                        enc.end_thinking(&self.common, &content, &signature, out)
+                    }
+                    TargetEncoder::Responses(enc) => enc.close_reasoning(&content, out),
+                    TargetEncoder::Chat(_) => {}
+                }
+                self.common.saw_output = true;
+            }
             StreamEvent::TextDelta(text) => {
                 if text.is_empty() {
                     return;
@@ -871,6 +1008,7 @@ impl StreamEncoder {
                     TargetEncoder::Chat(enc) => enc.emit_text(&self.common, &text, out),
                     TargetEncoder::Responses(enc) => enc.emit_text(&self.common, &text, out),
                     TargetEncoder::Messages(enc) => enc.emit_text(&self.common, &text, out),
+                    TargetEncoder::Pi(enc) => enc.emit_text(&self.common, &text, out),
                 }
                 self.common.saw_output = true;
             }
@@ -880,6 +1018,7 @@ impl StreamEncoder {
                     TargetEncoder::Chat(enc) => enc.begin_tool(&self.common, &id, &name, out),
                     TargetEncoder::Responses(enc) => enc.begin_tool(&self.common, &id, &name, out),
                     TargetEncoder::Messages(enc) => enc.begin_tool(&self.common, &id, &name, out),
+                    TargetEncoder::Pi(enc) => enc.begin_tool(&self.common, &id, &name, out),
                 }
                 self.common.saw_output = true;
             }
@@ -891,6 +1030,7 @@ impl StreamEncoder {
                     TargetEncoder::Chat(enc) => enc.emit_args(&self.common, &args, out),
                     TargetEncoder::Responses(enc) => enc.emit_args(&args, out),
                     TargetEncoder::Messages(enc) => enc.emit_args(&args, out),
+                    TargetEncoder::Pi(enc) => enc.emit_args(&args, out),
                 };
                 if emitted {
                     self.common.saw_output = true;
@@ -900,12 +1040,14 @@ impl StreamEncoder {
                 TargetEncoder::Chat(enc) => enc.close_tool(),
                 TargetEncoder::Responses(enc) => enc.close_tool(out),
                 TargetEncoder::Messages(enc) => enc.close_tool(out),
+                TargetEncoder::Pi(enc) => enc.close_tool(out),
             },
             StreamEvent::Terminal => {
                 match &mut self.target {
                     TargetEncoder::Chat(enc) => enc.emit_terminal(&self.common, out),
                     TargetEncoder::Responses(enc) => enc.emit_terminal(&self.common, out),
                     TargetEncoder::Messages(enc) => enc.emit_terminal(&self.common, out),
+                    TargetEncoder::Pi(enc) => enc.emit_terminal(&self.common, out),
                 }
                 self.common.done = true;
                 self.common.saw_output = true;
@@ -929,6 +1071,7 @@ impl StreamEncoder {
             TargetEncoder::Chat(_) => {
                 out.extend_from_slice(&stream::error_event(message));
             }
+            TargetEncoder::Pi(enc) => enc.emit_error(&self.common, message, out),
         }
     }
 }
@@ -980,6 +1123,28 @@ struct ChatToolArgsFn<'a> {
 }
 
 impl ChatEncoder {
+    fn emit_reasoning(&mut self, common: &EncoderCommon, text: &str, out: &mut Vec<u8>) {
+        self.tool_open = false;
+        let id = format!("chatcmpl-{}", common.response_id);
+        let delta = if common.saw_output {
+            json!({"reasoning_content": text})
+        } else {
+            json!({"role": "assistant", "reasoning_content": text})
+        };
+        let frame = ChatChunkFrame {
+            id: &id,
+            object: "chat.completion.chunk",
+            created: common.created,
+            model: &common.model_id,
+            choices: [ChatChoiceFrame {
+                index: 0,
+                delta,
+                finish_reason: None,
+            }],
+        };
+        write_data_json(&frame, out);
+    }
+
     fn emit_text(&mut self, common: &EncoderCommon, text: &str, out: &mut Vec<u8>) {
         self.tool_open = false;
         let id = format!("chatcmpl-{}", common.response_id);
@@ -1106,11 +1271,328 @@ fn write_chat_value_chunk(
     write_data_json(&payload, out);
 }
 
+// Pi target encoder
+#[derive(Default)]
+struct PiEncoder {
+    started: bool,
+    next_index: u64,
+    open: PiBlock,
+}
+
+#[derive(Default)]
+enum PiBlock {
+    #[default]
+    None,
+    Text {
+        index: u64,
+        buffer: String,
+    },
+    Thinking {
+        index: u64,
+        buffer: String,
+        signature: Option<String>,
+    },
+    Tool {
+        index: u64,
+        id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+impl PiEncoder {
+    fn ensure_started(&mut self, out: &mut Vec<u8>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        write_data_json(&json!({"type": "start"}), out);
+    }
+
+    fn begin_text(&mut self, out: &mut Vec<u8>) {
+        self.close_open(out);
+        self.ensure_started(out);
+        let index = self.next_index;
+        self.next_index += 1;
+        write_data_json(&json!({"type": "text_start", "contentIndex": index}), out);
+        self.open = PiBlock::Text {
+            index,
+            buffer: String::new(),
+        };
+    }
+
+    fn emit_text(&mut self, _common: &EncoderCommon, text: &str, out: &mut Vec<u8>) {
+        if !matches!(self.open, PiBlock::Text { .. }) {
+            self.begin_text(out);
+        }
+        if let PiBlock::Text { index, buffer } = &mut self.open {
+            buffer.push_str(text);
+            write_data_json(
+                &json!({"type": "text_delta", "contentIndex": *index, "delta": text}),
+                out,
+            );
+        }
+    }
+
+    fn begin_thinking(&mut self, _common: &EncoderCommon, out: &mut Vec<u8>) {
+        self.close_open(out);
+        self.ensure_started(out);
+        let index = self.next_index;
+        self.next_index += 1;
+        write_data_json(
+            &json!({"type": "thinking_start", "contentIndex": index}),
+            out,
+        );
+        self.open = PiBlock::Thinking {
+            index,
+            buffer: String::new(),
+            signature: None,
+        };
+    }
+
+    fn emit_thinking(&mut self, common: &EncoderCommon, text: &str, out: &mut Vec<u8>) {
+        if !matches!(self.open, PiBlock::Thinking { .. }) {
+            self.begin_thinking(common, out);
+        }
+        if let PiBlock::Thinking { index, buffer, .. } = &mut self.open {
+            buffer.push_str(text);
+            write_data_json(
+                &json!({"type": "thinking_delta", "contentIndex": *index, "delta": text}),
+                out,
+            );
+        }
+    }
+
+    fn end_thinking(
+        &mut self,
+        common: &EncoderCommon,
+        content: &str,
+        signature: &Option<String>,
+        out: &mut Vec<u8>,
+    ) {
+        if !matches!(self.open, PiBlock::Thinking { .. }) {
+            self.begin_thinking(common, out);
+        }
+        if let PiBlock::Thinking {
+            index,
+            buffer,
+            signature: stored,
+        } = &mut self.open
+        {
+            if buffer.is_empty() {
+                buffer.push_str(content);
+            }
+            if signature.is_some() {
+                *stored = signature.clone();
+            }
+            let mut event = json!({
+                "type": "thinking_end",
+                "contentIndex": *index,
+                "content": buffer,
+            });
+            if let Some(signature) = stored {
+                event["contentSignature"] = json!(signature);
+            }
+            write_data_json(&event, out);
+            self.open = PiBlock::None;
+        }
+    }
+
+    fn begin_tool(&mut self, _common: &EncoderCommon, id: &str, name: &str, out: &mut Vec<u8>) {
+        self.close_open(out);
+        self.ensure_started(out);
+        let index = self.next_index;
+        self.next_index += 1;
+        write_data_json(
+            &json!({
+                "type": "toolcall_start",
+                "contentIndex": index,
+                "id": id,
+                "toolName": name,
+            }),
+            out,
+        );
+        self.open = PiBlock::Tool {
+            index,
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: String::new(),
+        };
+    }
+
+    fn emit_args(&mut self, arguments: &str, out: &mut Vec<u8>) -> bool {
+        let PiBlock::Tool {
+            index,
+            arguments: buf,
+            ..
+        } = &mut self.open
+        else {
+            return false;
+        };
+        buf.push_str(arguments);
+        write_data_json(
+            &json!({"type": "toolcall_delta", "contentIndex": *index, "delta": arguments}),
+            out,
+        );
+        true
+    }
+
+    fn close_tool(&mut self, out: &mut Vec<u8>) {
+        let PiBlock::Tool {
+            index,
+            id,
+            name,
+            arguments,
+        } = std::mem::take(&mut self.open)
+        else {
+            return;
+        };
+        let (arguments, error) = match serde_json::from_str::<Value>(&arguments) {
+            Ok(value @ Value::Object(_)) => (value, None),
+            _ => (json!({}), Some(arguments)),
+        };
+        let mut tool_call = json!({
+            "type": "toolCall",
+            "id": id,
+            "name": name,
+            "arguments": arguments,
+        });
+        if let Some(error) = error {
+            tool_call["argumentsError"] = json!(error);
+        }
+        write_data_json(
+            &json!({
+                "type": "toolcall_end",
+                "contentIndex": index,
+                "toolCall": tool_call,
+            }),
+            out,
+        );
+    }
+
+    fn close_open(&mut self, out: &mut Vec<u8>) {
+        match std::mem::take(&mut self.open) {
+            PiBlock::Text { index, buffer } => {
+                write_data_json(
+                    &json!({
+                        "type": "text_end",
+                        "contentIndex": index,
+                        "content": buffer,
+                    }),
+                    out,
+                );
+            }
+            PiBlock::Thinking {
+                index,
+                buffer,
+                signature,
+            } => {
+                let mut event = json!({
+                    "type": "thinking_end",
+                    "contentIndex": index,
+                    "content": buffer,
+                });
+                if let Some(signature) = signature {
+                    event["contentSignature"] = json!(signature);
+                }
+                write_data_json(&event, out);
+            }
+            PiBlock::Tool {
+                index,
+                id,
+                name,
+                arguments,
+            } => {
+                let (arguments, error) = match serde_json::from_str::<Value>(&arguments) {
+                    Ok(value @ Value::Object(_)) => (value, None),
+                    _ => (json!({}), Some(arguments)),
+                };
+                let mut tool_call = json!({
+                    "type": "toolCall",
+                    "id": id,
+                    "name": name,
+                    "arguments": arguments,
+                });
+                if let Some(error) = error {
+                    tool_call["argumentsError"] = json!(error);
+                }
+                write_data_json(
+                    &json!({
+                        "type": "toolcall_end",
+                        "contentIndex": index,
+                        "toolCall": tool_call,
+                    }),
+                    out,
+                );
+            }
+            PiBlock::None => {}
+        }
+    }
+
+    fn emit_terminal(&mut self, common: &EncoderCommon, out: &mut Vec<u8>) {
+        self.close_open(out);
+        self.ensure_started(out);
+        let mut event = json!({
+            "type": "done",
+            "reason": pi_finish(common.resolved_finish()),
+            "usage": pi_usage(common.usage),
+        });
+        if common.response_id != "umsp" {
+            event["responseId"] = json!(common.response_id);
+        }
+        event["responseModel"] = json!(common.model_id);
+        write_data_json(&event, out);
+    }
+
+    fn emit_error(&mut self, common: &EncoderCommon, message: &str, out: &mut Vec<u8>) {
+        self.close_open(out);
+        self.ensure_started(out);
+        write_data_json(
+            &json!({
+                "type": "error",
+                "reason": "error",
+                "usage": pi_usage(common.usage),
+                "errorMessage": message,
+                "responseModel": common.model_id,
+            }),
+            out,
+        );
+    }
+}
+
+fn pi_finish(finish: &str) -> &'static str {
+    match finish {
+        "length" => "length",
+        "tool_calls" => "toolUse",
+        _ => "stop",
+    }
+}
+
+fn pi_usage(usage: Option<Usage>) -> Value {
+    let usage = usage.unwrap_or_default();
+    let cache_read = usage.cached_tokens;
+    let cache_write = usage.cache_creation_tokens;
+    let input = usage
+        .input_tokens
+        .saturating_sub(cache_read)
+        .saturating_sub(cache_write);
+    json!({
+        "input": input,
+        "output": usage.output_tokens,
+        "cacheRead": cache_read,
+        "cacheWrite": cache_write,
+        "totalTokens": usage.total_tokens,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+    })
+}
+
 // Messages target encoder
 #[derive(Default)]
 struct MessagesEncoder {
     started: bool,
     text_open: bool,
+    thinking_open: bool,
+    thinking_buffer: String,
     tool_open: bool,
     block_index: u32,
 }
@@ -1172,9 +1654,89 @@ impl MessagesEncoder {
         );
     }
 
+    fn begin_thinking(&mut self, common: &EncoderCommon, out: &mut Vec<u8>) {
+        self.ensure_started(common, out);
+        self.close_text(out);
+        self.close_tool(out);
+        if self.thinking_open {
+            return;
+        }
+        self.thinking_open = true;
+        write_sse_json(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": self.block_index,
+                "content_block": {"type": "thinking", "thinking": ""},
+            }),
+            true,
+            out,
+        );
+    }
+
+    fn emit_thinking(&mut self, common: &EncoderCommon, text: &str, out: &mut Vec<u8>) {
+        self.begin_thinking(common, out);
+        self.thinking_buffer.push_str(text);
+        write_sse_json(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": self.block_index,
+                "delta": {"type": "thinking_delta", "thinking": text},
+            }),
+            true,
+            out,
+        );
+    }
+
+    fn end_thinking(
+        &mut self,
+        common: &EncoderCommon,
+        content: &str,
+        signature: &Option<String>,
+        out: &mut Vec<u8>,
+    ) {
+        self.begin_thinking(common, out);
+        if self.thinking_buffer.is_empty() && !content.is_empty() {
+            self.thinking_buffer.push_str(content);
+            write_sse_json(
+                "content_block_delta",
+                &json!({
+                    "type": "content_block_delta",
+                    "index": self.block_index,
+                    "delta": {"type": "thinking_delta", "thinking": content},
+                }),
+                true,
+                out,
+            );
+        }
+        if let Some(signature) = signature {
+            write_sse_json(
+                "content_block_delta",
+                &json!({
+                    "type": "content_block_delta",
+                    "index": self.block_index,
+                    "delta": {"type": "signature_delta", "signature": signature},
+                }),
+                true,
+                out,
+            );
+        }
+        write_sse_json(
+            "content_block_stop",
+            &json!({"type": "content_block_stop", "index": self.block_index}),
+            true,
+            out,
+        );
+        self.thinking_open = false;
+        self.thinking_buffer.clear();
+        self.block_index += 1;
+    }
+
     fn emit_text(&mut self, common: &EncoderCommon, text: &str, out: &mut Vec<u8>) {
         self.ensure_started(common, out);
         self.close_tool(out);
+        self.close_thinking(out);
         if !self.text_open {
             write_sse_json(
                 "content_block_start",
@@ -1202,6 +1764,7 @@ impl MessagesEncoder {
     fn begin_tool(&mut self, common: &EncoderCommon, id: &str, name: &str, out: &mut Vec<u8>) {
         self.ensure_started(common, out);
         self.close_text(out);
+        self.close_thinking(out);
         self.close_tool(out);
         self.tool_open = true;
         write_sse_json(
@@ -1237,6 +1800,21 @@ impl MessagesEncoder {
         true
     }
 
+    fn close_thinking(&mut self, out: &mut Vec<u8>) {
+        if !self.thinking_open {
+            return;
+        }
+        self.thinking_open = false;
+        self.thinking_buffer.clear();
+        write_sse_json(
+            "content_block_stop",
+            &json!({"type": "content_block_stop", "index": self.block_index}),
+            true,
+            out,
+        );
+        self.block_index += 1;
+    }
+
     fn close_text(&mut self, out: &mut Vec<u8>) {
         if !self.text_open {
             return;
@@ -1268,6 +1846,7 @@ impl MessagesEncoder {
     fn emit_terminal(&mut self, common: &EncoderCommon, out: &mut Vec<u8>) {
         self.ensure_started(common, out);
         self.close_text(out);
+        self.close_thinking(out);
         self.close_tool(out);
         let stop = messages_stop(common.resolved_finish());
         let usage = messages_usage(common.usage);
@@ -1290,6 +1869,10 @@ struct ResponsesEncoder {
     emit_event_lines: bool,
     started: bool,
     seq: u64,
+    reasoning_open: bool,
+    reasoning_item_id: String,
+    reasoning_output_index: u32,
+    reasoning_buf: String,
     text_open: bool,
     text_buf: String,
     text_item_id: String,
@@ -1326,11 +1909,101 @@ struct ResponsesToolArgsDeltaFrame<'a> {
 }
 
 impl ResponsesEncoder {
+    fn begin_reasoning(&mut self, common: &EncoderCommon, out: &mut Vec<u8>) {
+        self.ensure_started(common, out);
+        if self.reasoning_open {
+            return;
+        }
+        self.close_text(out);
+        self.close_tool(out);
+        self.reasoning_open = true;
+        self.reasoning_buf.clear();
+        self.reasoning_output_index = self.output_index;
+        self.item_seq += 1;
+        self.reasoning_item_id = format!("rs_{}_{}", common.response_id, self.item_seq);
+        let item_id = self.reasoning_item_id.clone();
+        self.write_value_event(
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": self.reasoning_output_index,
+                "item": {
+                    "type": "reasoning",
+                    "id": item_id,
+                    "summary": [],
+                },
+            }),
+            out,
+        );
+    }
+
+    fn emit_reasoning(&mut self, common: &EncoderCommon, text: &str, out: &mut Vec<u8>) {
+        self.begin_reasoning(common, out);
+        self.reasoning_buf.push_str(text);
+        let seq = self.next_seq();
+        self.write_value_event(
+            "response.reasoning_summary_text.delta",
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": self.reasoning_item_id,
+                "output_index": self.reasoning_output_index,
+                "summary_index": 0,
+                "delta": text,
+                "sequence_number": seq,
+            }),
+            out,
+        );
+    }
+
+    fn close_reasoning(&mut self, content: &str, out: &mut Vec<u8>) {
+        if !self.reasoning_open {
+            return;
+        }
+        self.reasoning_open = false;
+        if !content.is_empty() {
+            self.reasoning_buf = content.to_string();
+        }
+        let text = std::mem::take(&mut self.reasoning_buf);
+        let seq = self.next_seq();
+        self.write_value_event(
+            "response.reasoning_summary_text.done",
+            json!({
+                "type": "response.reasoning_summary_text.done",
+                "item_id": self.reasoning_item_id,
+                "output_index": self.reasoning_output_index,
+                "summary_index": 0,
+                "text": text,
+                "sequence_number": seq,
+            }),
+            out,
+        );
+        let item = json!({
+            "type": "reasoning",
+            "id": self.reasoning_item_id,
+            "summary": [{"type": "summary_text", "text": text}],
+        });
+        self.write_value_event(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": self.reasoning_output_index,
+                "item": item,
+            }),
+            out,
+        );
+        self.output_items.push(item);
+        self.output_index += 1;
+    }
+
     fn new(emit_event_lines: bool) -> Self {
         Self {
             emit_event_lines,
             started: false,
             seq: 0,
+            reasoning_open: false,
+            reasoning_item_id: String::new(),
+            reasoning_output_index: 0,
+            reasoning_buf: String::new(),
             text_open: false,
             text_buf: String::new(),
             text_item_id: String::new(),
@@ -1360,6 +2033,7 @@ impl ResponsesEncoder {
 
     fn emit_text(&mut self, common: &EncoderCommon, text: &str, out: &mut Vec<u8>) {
         self.ensure_started(common, out);
+        self.close_reasoning("", out);
         self.close_tool(out);
         if !self.text_open {
             self.text_open = true;
@@ -1415,6 +2089,7 @@ impl ResponsesEncoder {
 
     fn begin_tool(&mut self, common: &EncoderCommon, id: &str, name: &str, out: &mut Vec<u8>) {
         self.ensure_started(common, out);
+        self.close_reasoning("", out);
         self.close_text(out);
         self.close_tool(out);
         self.tool_id = id.to_string();
@@ -1542,6 +2217,7 @@ impl ResponsesEncoder {
 
     fn emit_terminal(&mut self, common: &EncoderCommon, out: &mut Vec<u8>) {
         self.ensure_started(common, out);
+        self.close_reasoning("", out);
         self.close_text(out);
         self.close_tool(out);
         let finish = common.resolved_finish();

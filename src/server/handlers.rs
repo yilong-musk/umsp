@@ -326,6 +326,16 @@ pub(super) async fn messages_handler(State(state): State<AppState>, req: Request
     .await
 }
 
+/// `POST /v1/pi/messages` — Pi-native `pi-messages` ingress. Pi has no
+/// non-streaming mode, so this always returns SSE.
+pub(super) async fn pi_messages_handler(State(state): State<AppState>, req: Request) -> Response {
+    let prepared = match prepare_request(&state, req, Protocol::Pi).await {
+        Ok(prepared) => prepared,
+        Err(err) => return err.into_response(),
+    };
+    proxy_stream(state, prepared, Vec::new(), StreamProtocol::Pi).await
+}
+
 /// `POST /v1/messages/count_tokens`.
 ///
 /// DeepSeek's Anthropic-compatible endpoint implements it, so the request is

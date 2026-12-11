@@ -35,7 +35,7 @@ use background::health_loop;
 use handlers::{
     admin_loopback_guard, catalog_refresh_handler, chat_handler, healthz_handler, hello_handler,
     messages_count_tokens_handler, messages_handler, metrics_handler, models_handler,
-    responses_handler, responses_unsupported_handler,
+    pi_messages_handler, responses_handler, responses_unsupported_handler,
 };
 use prepare::auth_middleware;
 
@@ -48,6 +48,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_handler))
         .route("/v1/responses", post(responses_handler))
         .route("/v1/messages", post(messages_handler))
+        .route("/v1/pi/messages", post(pi_messages_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             admission_middleware,

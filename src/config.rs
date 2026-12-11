@@ -16,9 +16,12 @@ pub const DEFAULT_STREAM_HEADER_TIMEOUT_S: u64 = 300;
 pub const DEFAULT_STREAM_KEEPALIVE_S: u64 = 15;
 pub const DEFAULT_LOG_RETENTION_DAYS: u32 = 30;
 pub const DEFAULT_CREATED: i64 = 1_789_026_056;
-/// Protocols a client may call. `pi` is deliberately absent: it is an
-/// upstream-only wire format (`pi-messages`) that clients never speak.
+/// Default protocols a client may call. `pi` stays opt-in: new keys get these
+/// three and must be granted `pi` explicitly.
 pub const PROTOCOLS: [&str; 3] = ["chat", "responses", "messages"];
+/// Every protocol a client key may be granted. New keys default to
+/// [`PROTOCOLS`], so `pi` stays opt-in.
+pub const CLIENT_PROTOCOLS: [&str; 4] = ["chat", "responses", "messages", "pi"];
 /// Protocols a provider may be called with. Includes the upstream-only
 /// `pi` format used by Pi-native gateways such as Radius.
 pub const UPSTREAM_PROTOCOLS: [&str; 4] = ["chat", "responses", "messages", "pi"];
@@ -692,7 +695,7 @@ impl Config {
                 ));
             }
             for proto in &c.allowed_protocols {
-                if !PROTOCOLS.contains(&proto.as_str()) {
+                if !CLIENT_PROTOCOLS.contains(&proto.as_str()) {
                     issues.push(err(
                         "client_protocol_unknown",
                         format!("client '{}' has unknown protocol '{proto}'", c.name),
