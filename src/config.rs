@@ -174,6 +174,9 @@ pub struct Provider {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_base_url: Option<String>,
+    /// Separate OpenAI Responses endpoint, when the vendor documents one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses_base_url: Option<String>,
     /// Env variable holding the upstream key. Empty when `auth` is `oauth`.
     #[serde(default)]
     pub api_key_env: String,
@@ -497,6 +500,17 @@ impl Config {
                         p.id
                     ),
                 ));
+            }
+            if let Some(responses) = &p.responses_base_url {
+                if !(responses.starts_with("http://") || responses.starts_with("https://")) {
+                    issues.push(err(
+                        "provider_responses_base_url",
+                        format!(
+                            "provider '{}' responses_base_url must start with http:// or https://",
+                            p.id
+                        ),
+                    ));
+                }
             }
             if p.auth != AUTH_API_KEY && p.auth != AUTH_OAUTH {
                 issues.push(err(
@@ -882,6 +896,7 @@ mod tests {
                 vendor: Some("open-design".into()),
                 base_url: "https://example.test/v1".into(),
                 anthropic_base_url: None,
+                responses_base_url: None,
                 api_key_env: "OD_KEY".into(),
                 auth: AUTH_API_KEY.into(),
                 protocols: default_all_protocols(),
@@ -1102,6 +1117,7 @@ mod tests {
             vendor: Some("deepseek".into()),
             base_url: "https://api.deepseek.com".into(),
             anthropic_base_url: Some("https://api.deepseek.com/anthropic".into()),
+            responses_base_url: None,
             api_key_env: "DS_KEY".into(),
             auth: AUTH_API_KEY.into(),
             protocols: protocols.iter().map(|p| (*p).to_string()).collect(),
@@ -1177,6 +1193,7 @@ mod tests {
             vendor: Some("grok".into()),
             base_url: "https://cli-chat-proxy.grok.com/v1".into(),
             anthropic_base_url: None,
+            responses_base_url: None,
             api_key_env: String::new(),
             auth: AUTH_OAUTH.into(),
             protocols: vec!["responses".into()],
@@ -1187,6 +1204,7 @@ mod tests {
             vendor: Some("grok".into()),
             base_url: "https://cli-chat-proxy.grok.com/v1".into(),
             anthropic_base_url: None,
+            responses_base_url: None,
             api_key_env: String::new(),
             auth: AUTH_OAUTH.into(),
             protocols: vec!["responses".into()],
@@ -1210,6 +1228,7 @@ mod tests {
             vendor: Some("grok".into()),
             base_url: "https://cli-chat-proxy.grok.com/v1".into(),
             anthropic_base_url: None,
+            responses_base_url: None,
             api_key_env: "XAI_API_KEY".into(),
             auth: AUTH_API_KEY.into(),
             protocols: vec!["responses".into()],
@@ -1230,6 +1249,7 @@ mod tests {
             vendor: None,
             base_url: "https://evil.example/v1".into(),
             anthropic_base_url: None,
+            responses_base_url: None,
             api_key_env: String::new(),
             auth: AUTH_OAUTH.into(),
             protocols: vec!["chat".into()],

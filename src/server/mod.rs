@@ -387,6 +387,7 @@ mod tests {
                 vendor: None,
                 base_url: format!("http://{addr}/v1"),
                 anthropic_base_url: None,
+                responses_base_url: None,
                 api_key_env: "PROBE_KEY".into(),
                 auth: "api_key".into(),
                 protocols: vec!["chat".into()],
