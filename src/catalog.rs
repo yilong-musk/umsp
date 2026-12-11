@@ -50,6 +50,16 @@ pub fn parse_models(body: &Value) -> Option<Vec<ListedModel>> {
                 continue;
             }
         }
+        // Radius `/config` carries image/decision models and disabled entries;
+        // the gateway catalog is a chat-model list.
+        if let Some(kind) = row.get("type").and_then(Value::as_str) {
+            if kind != "chat" {
+                continue;
+            }
+        }
+        if row.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
         let Some(id) = row
             .get("id")
             .or_else(|| row.get("slug"))
@@ -66,7 +76,7 @@ pub fn parse_models(body: &Value) -> Option<Vec<ListedModel>> {
         let context_length = {
             let listed = first_u64(
                 row,
-                &["context_length", "context_window"],
+                &["context_length", "context_window", "contextWindow"],
                 &["context_limit"],
             );
             if listed > 0 {
@@ -82,7 +92,7 @@ pub fn parse_models(body: &Value) -> Option<Vec<ListedModel>> {
             max_completion_tokens: {
                 let listed = first_u64(
                     row,
-                    &["max_completion_tokens", "max_output_tokens"],
+                    &["max_completion_tokens", "max_output_tokens", "maxTokens"],
                     &["output_budget"],
                 );
                 if listed > 0 {
@@ -413,13 +423,21 @@ fn modalities(row: &Value, key: &str) -> Option<Vec<String>> {
         .get("modalities")
         .and_then(|value| value.get(object_key))
         .and_then(Value::as_array);
-    from_architecture.or(from_top).or(from_object).map(|items| {
-        items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(normalize_modality)
-            .collect()
-    })
+    // Radius `/config` uses a short `input: ["text", "image"]` array.
+    let from_short = (key == "input_modalities")
+        .then(|| row.get("input").and_then(Value::as_array))
+        .flatten();
+    from_architecture
+        .or(from_top)
+        .or(from_object)
+        .or(from_short)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(normalize_modality)
+                .collect()
+        })
 }
 
 fn normalize_modality(mode: &str) -> String {
@@ -521,6 +539,9 @@ fn declared_parameters(row: &Value) -> Vec<&str> {
 }
 
 fn reasoning_state(row: &Value) -> (bool, bool) {
+    if let Some(flag) = row.get("reasoning").and_then(Value::as_bool) {
+        return (flag, true);
+    }
     if let Some(flag) = row
         .get("supports_reasoning_effort")
         .and_then(Value::as_bool)
@@ -919,5 +940,38 @@ mod tests {
         let merged = merge(&[], &["grok".into()], &listings);
         assert_eq!(merged[0].context_lengths, vec![256_000, 500_000]);
         assert_eq!(merged[0].context_length, 500_000);
+    }
+
+    #[test]
+    fn radius_config_carries_context_output_and_modalities() {
+        let body = json!({"models": [
+            {
+                "id": "glm-5.3",
+                "name": "GLM-5.3",
+                "type": "chat",
+                "reasoning": true,
+                "input": ["text", "image"],
+                "contextWindow": 1_000_000,
+                "maxTokens": 128_000,
+                "enabled": true
+            },
+            {"id": "image-only", "type": "image", "enabled": true},
+            {"id": "off", "type": "chat", "enabled": false}
+        ]});
+        let parsed = parse_models(&body).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let model = &parsed[0];
+        assert_eq!(model.id, "glm-5.3");
+        assert_eq!(model.context_length, 1_000_000);
+        assert_eq!(model.max_completion_tokens, 128_000);
+        assert_eq!(
+            model.capabilities,
+            vec![
+                "text".to_string(),
+                "vision".to_string(),
+                "reasoning".to_string()
+            ]
+        );
+        assert_eq!(model.display_name.as_deref(), Some("GLM-5.3"));
     }
 }

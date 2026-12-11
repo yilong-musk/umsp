@@ -274,6 +274,69 @@ impl Upstream {
             .await
     }
 
+    /// Collect a Pi-native (`pi-messages`) response for a buffered client
+    /// request. Pi always streams; the whole SSE body is read here and the
+    /// translation layer aggregates it into the client's protocol.
+    pub async fn pi(
+        &self,
+        provider: &Provider,
+        body: &Value,
+        client_headers: &HeaderMap,
+    ) -> std::result::Result<ChatOutcome, ProxyError> {
+        let url = upstream::protocol_url(provider, "pi").ok_or_else(|| {
+            ProxyError::Network(format!("provider '{}' has no pi endpoint", provider.id))
+        })?;
+        let started = Instant::now();
+        let payload = Bytes::from(
+            serde_json::to_vec(body)
+                .map_err(|e| ProxyError::Network(format!("cannot serialize request: {e}")))?,
+        );
+        let resp = self
+            .send(
+                &self.http,
+                &url,
+                provider,
+                body,
+                payload,
+                client_headers,
+                "text/event-stream",
+            )
+            .await?;
+        let status = resp.status().as_u16();
+        // The upstream body is SSE, but a buffered client receives the
+        // aggregated JSON translation, so the content type must match.
+        let mut headers: Vec<_> = relay_response_headers(resp.headers())
+            .into_iter()
+            .filter(|(name, _)| name != axum::http::header::CONTENT_TYPE)
+            .collect();
+        headers.push((
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        ));
+        let upstream_request_id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let body_out = resp
+            .bytes()
+            .await
+            .map_err(|e| ProxyError::Network(format!("cannot read upstream response body: {e}")))?
+            .to_vec();
+        let usage = (status < 400)
+            .then(|| crate::translate::pi_usage(&body_out))
+            .flatten();
+        Ok(ChatOutcome {
+            status,
+            headers,
+            body: body_out,
+            usage,
+            quirks: Vec::new(),
+            upstream_request_id,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
     /// Forward Anthropic `POST /v1/messages/count_tokens`. Only
     /// providers that implement it get here — DeepSeek's Anthropic-compatible
     /// endpoint; OpenDesign 404s, so the gateway answers 501 before calling.
@@ -448,6 +511,18 @@ impl Upstream {
             header_timeout,
         )
         .await
+    }
+
+    /// Open a streaming `pi-messages` request (always SSE).
+    pub async fn pi_stream(
+        &self,
+        provider: &Provider,
+        body: &Value,
+        client_headers: &HeaderMap,
+        header_timeout: std::time::Duration,
+    ) -> std::result::Result<ChatStream, ProxyError> {
+        self.forward_stream(provider, "pi", None, body, client_headers, header_timeout)
+            .await
     }
 
     async fn forward_stream(

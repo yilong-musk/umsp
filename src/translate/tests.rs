@@ -998,3 +998,170 @@ fn stream_bridge_output_is_invariant_to_chunk_boundaries() {
         }
     }
 }
+
+#[test]
+fn pi_is_selected_as_the_last_translation_fallback() {
+    assert_eq!(
+        select_upstream_protocol(&protocols(&["pi"]), "chat"),
+        Some("pi")
+    );
+    assert_eq!(
+        select_upstream_protocol(&protocols(&["pi"]), "messages"),
+        Some("pi")
+    );
+    assert_eq!(
+        select_upstream_protocol(&protocols(&["responses", "pi"]), "chat"),
+        Some("responses")
+    );
+}
+
+#[test]
+fn chat_request_becomes_a_pi_transcript() {
+    let body = json!({
+        "model": "client-model",
+        "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "get_weather", "description": "lookup", "parameters": {"type": "object"}}
+        }],
+        "max_tokens": 32,
+        "reasoning_effort": "high",
+        "stream": true
+    });
+    let translated = translate_request(&body, "chat", "pi").unwrap();
+    assert_eq!(translated.body["model"], "");
+    assert!(translated.body.get("stream").is_none());
+    let messages = translated.body["context"]["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["content"], "be brief");
+    assert_eq!(messages[0]["toolsAdded"][0]["name"], "get_weather");
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[2]["content"][0]["type"], "toolCall");
+    assert_eq!(messages[2]["content"][0]["arguments"]["city"], "Paris");
+    assert_eq!(messages[3]["role"], "toolResult");
+    assert_eq!(messages[3]["toolName"], "get_weather");
+    assert_eq!(translated.body["options"]["maxTokens"], 32);
+    assert_eq!(translated.body["options"]["reasoning"], "high");
+}
+
+#[test]
+fn messages_thinking_budget_becomes_a_pi_reasoning_level() {
+    let body = json!({
+        "max_tokens": 64,
+        "thinking": {"type": "enabled", "budget_tokens": 12000},
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let translated = translate_request(&body, "messages", "pi").unwrap();
+    assert_eq!(translated.body["options"]["reasoning"], "high");
+    assert!(translated.notes.contains(&"derived_reasoning".to_string()));
+}
+
+#[test]
+fn pi_stream_becomes_chat_chunks_with_usage_and_tools() {
+    let raw = concat!(
+        "data: {\"type\":\"start\"}\n\n",
+        "data: {\"type\":\"text_start\",\"contentIndex\":0}\n\n",
+        "data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"Hel\"}\n\n",
+        "data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"lo\"}\n\n",
+        "data: {\"type\":\"text_end\",\"contentIndex\":0,\"content\":\"Hello\"}\n\n",
+        "data: {\"type\":\"toolcall_start\",\"contentIndex\":1,\"id\":\"call_1\",\"toolName\":\"lookup\"}\n\n",
+        "data: {\"type\":\"toolcall_delta\",\"contentIndex\":1,\"delta\":\"{\\\"q\\\":\"}\n\n",
+        "data: {\"type\":\"toolcall_delta\",\"contentIndex\":1,\"delta\":\"\\\"x\\\"}\"}\n\n",
+        "data: {\"type\":\"toolcall_end\",\"contentIndex\":1,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call_1\",\"name\":\"lookup\",\"arguments\":{\"q\":\"x\"}}}\n\n",
+        "data: {\"type\":\"done\",\"reason\":\"toolUse\",\"usage\":{\"input\":10,\"output\":5,\"cacheRead\":2,\"cacheWrite\":1,\"totalTokens\":18},\"responseId\":\"resp_1\"}\n\n"
+    );
+    let mut bridge = StreamBridge::new("pi", "chat", "logical", false).unwrap();
+    let mut out = Vec::new();
+    // Split mid-event to exercise framing.
+    for chunk in raw.as_bytes().chunks(17) {
+        bridge.push(chunk, &mut out);
+    }
+    bridge.finish(&mut out);
+    let events = parse_sse_json_events(&out);
+    let text = events
+        .iter()
+        .filter_map(|event| {
+            event
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+        })
+        .collect::<String>();
+    assert_eq!(text, "Hello");
+    assert!(events.iter().any(|event| {
+        event
+            .pointer("/choices/0/delta/tool_calls/0/function/name")
+            .and_then(Value::as_str)
+            == Some("lookup")
+    }));
+    let finish = events.iter().find_map(|event| {
+        event
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+    });
+    assert_eq!(finish, Some("tool_calls"));
+    let usage = bridge.usage().expect("usage");
+    assert_eq!(usage.input_tokens, 13);
+    assert_eq!(usage.output_tokens, 5);
+    assert_eq!(usage.cached_tokens, 2);
+    assert!(bridge.done());
+}
+
+#[test]
+fn pi_stream_becomes_messages_blocks() {
+    let raw = concat!(
+        "data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"hi\"}\n\n",
+        "data: {\"type\":\"done\",\"reason\":\"stop\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0}}\n\n"
+    );
+    let mut bridge = StreamBridge::new("pi", "messages", "logical", true).unwrap();
+    let mut out = Vec::new();
+    bridge.push(raw.as_bytes(), &mut out);
+    bridge.finish(&mut out);
+    let body = String::from_utf8(out).unwrap();
+    assert!(body.contains("event: message_start"));
+    assert!(body.contains("\"text\":\"hi\""));
+    assert!(body.contains("event: message_stop"));
+}
+
+#[test]
+fn pi_stream_without_terminal_is_an_error() {
+    let raw = b"data: {\"type\":\"text_delta\",\"delta\":\"hi\"}\n\n";
+    let mut bridge = StreamBridge::new("pi", "chat", "logical", false).unwrap();
+    let mut out = Vec::new();
+    bridge.push(raw, &mut out);
+    bridge.finish(&mut out);
+    let body = String::from_utf8(out).unwrap();
+    assert!(
+        body.contains("stream ended without done/error") || body.contains("upstream error"),
+        "{body}"
+    );
+    assert!(!bridge.done() || body.contains("error"));
+}
+
+#[test]
+fn buffered_pi_response_becomes_chat_json() {
+    let raw = concat!(
+        "data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"hel\"}\n\n",
+        "data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"lo\"}\n\n",
+        "data: {\"type\":\"toolcall_end\",\"contentIndex\":1,\"toolCall\":{\"id\":\"call_1\",\"name\":\"lookup\",\"arguments\":{\"q\":\"x\"}}}\n\n",
+        "data: {\"type\":\"done\",\"reason\":\"toolUse\",\"usage\":{\"input\":4,\"output\":2,\"cacheRead\":1,\"cacheWrite\":0},\"responseId\":\"resp_9\"}\n\n"
+    );
+    let body = translate_response(raw.as_bytes(), "pi", "chat", "logical").unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["choices"][0]["message"]["content"], "hello");
+    assert_eq!(
+        value["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "lookup"
+    );
+    assert_eq!(value["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(value["usage"]["prompt_tokens"], 5);
+    assert_eq!(value["usage"]["completion_tokens"], 2);
+}

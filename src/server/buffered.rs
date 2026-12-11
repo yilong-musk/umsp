@@ -216,6 +216,10 @@ pub(super) async fn proxy_non_stream(
                             up.messages(&target.provider, query, &attempt_body, &attempt_headers)
                                 .await
                         }
+                        "pi" => {
+                            up.pi(&target.provider, &attempt_body, &attempt_headers)
+                                .await
+                        }
                         _ => {
                             up.chat(
                                 &target.provider,

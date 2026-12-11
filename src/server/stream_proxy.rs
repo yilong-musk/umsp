@@ -215,6 +215,15 @@ pub(super) async fn proxy_stream(
                         )
                         .await
                     }
+                    "pi" => {
+                        up.pi_stream(
+                            &target.provider,
+                            &attempt_body,
+                            &attempt_headers,
+                            header_timeout,
+                        )
+                        .await
+                    }
                     _ => {
                         up.chat_stream(
                             &target.provider,

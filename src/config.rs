@@ -16,7 +16,12 @@ pub const DEFAULT_STREAM_HEADER_TIMEOUT_S: u64 = 300;
 pub const DEFAULT_STREAM_KEEPALIVE_S: u64 = 15;
 pub const DEFAULT_LOG_RETENTION_DAYS: u32 = 30;
 pub const DEFAULT_CREATED: i64 = 1_789_026_056;
+/// Protocols a client may call. `pi` is deliberately absent: it is an
+/// upstream-only wire format (`pi-messages`) that clients never speak.
 pub const PROTOCOLS: [&str; 3] = ["chat", "responses", "messages"];
+/// Protocols a provider may be called with. Includes the upstream-only
+/// `pi` format used by Pi-native gateways such as Radius.
+pub const UPSTREAM_PROTOCOLS: [&str; 4] = ["chat", "responses", "messages", "pi"];
 
 pub fn default_config_path() -> PathBuf {
     home_dir().join(".config/umsp/config.toml")
@@ -549,7 +554,7 @@ impl Config {
                 ));
             }
             for proto in &p.protocols {
-                if !PROTOCOLS.contains(&proto.as_str()) {
+                if !UPSTREAM_PROTOCOLS.contains(&proto.as_str()) {
                     issues.push(err(
                         "provider_protocol_unknown",
                         format!("provider '{}' has unknown protocol '{proto}'", p.id),

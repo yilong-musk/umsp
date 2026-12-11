@@ -30,6 +30,7 @@ en instance de provider indépendante : ajouter deux fois le même fournisseur d
     <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>Clé API</td><td>Abonnement, pas d'API de quota</td></tr>
     <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>Clé API</td><td>API Provider (GOAT et supérieur)</td></tr>
     <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>Clé API</td><td>Agrégateur</td></tr>
+    <tr><td><img src="docs/assets/radius.png" width="18" height="18" align="absmiddle" alt="Radius">&nbsp;Radius</td><td>Natif Pi</td><td>Clé API</td><td>Passerelle native Pi (pi-messages)</td></tr>
   </tbody>
 </table>
 

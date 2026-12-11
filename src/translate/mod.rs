@@ -9,6 +9,7 @@
 mod canon;
 mod chat;
 mod messages;
+mod pi;
 mod responses;
 mod stream_bridge;
 #[cfg(test)]
@@ -29,6 +30,10 @@ pub(super) enum Proto {
     Chat,
     Responses,
     Messages,
+    /// Pi-native `pi-messages` wire format. Upstream-only: clients never
+    /// speak it, so it has no request parser and no response encoder of its
+    /// own; every client protocol is translated into it.
+    Pi,
 }
 
 impl Proto {
@@ -37,6 +42,7 @@ impl Proto {
             "chat" => Ok(Self::Chat),
             "responses" => Ok(Self::Responses),
             "messages" => Ok(Self::Messages),
+            "pi" => Ok(Self::Pi),
             other => Err(format!("unknown protocol '{other}'")),
         }
     }
@@ -62,7 +68,7 @@ pub fn select_upstream_protocol<'a>(
     }
     provider_protocols
         .iter()
-        .find(|protocol| matches!(protocol.as_str(), "chat" | "responses" | "messages"))
+        .find(|protocol| matches!(protocol.as_str(), "chat" | "responses" | "messages" | "pi"))
         .map(String::as_str)
 }
 
@@ -112,8 +118,20 @@ pub fn translate_response(
 ) -> Result<Vec<u8>, String> {
     let from = Proto::parse(from)?;
     let to = Proto::parse(to)?;
+    if to == Proto::Pi {
+        return Err("pi is an upstream-only protocol and cannot be a response target".into());
+    }
     if from == to {
         return Ok(bytes.to_vec());
+    }
+    // Pi has no JSON response envelope: the endpoint always answers with an
+    // SSE stream of assistant-message events, so a buffered (non-streaming)
+    // client request collects that stream and aggregates it here.
+    if from == Proto::Pi {
+        let canon = pi::parse_sse_response(bytes)?;
+        let emitted = emit_response(&canon, to, model_id);
+        return serde_json::to_vec(&emitted)
+            .map_err(|err| format!("cannot serialize translated response: {err}"));
     }
     let value: Value =
         serde_json::from_slice(bytes).map_err(|_| "upstream response is not JSON".to_string())?;
@@ -121,6 +139,12 @@ pub fn translate_response(
     let emitted = emit_response(&canon, to, model_id);
     serde_json::to_vec(&emitted)
         .map_err(|err| format!("cannot serialize translated response: {err}"))
+}
+
+/// Usage from a collected `pi-messages` SSE body. Used by the buffered path
+/// before the translation layer aggregates the response.
+pub fn pi_usage(bytes: &[u8]) -> Option<Usage> {
+    pi::usage_from_sse(bytes)
 }
 
 /// Best-effort message from an OpenAI or Anthropic error envelope.
@@ -145,6 +169,7 @@ fn parse_request(body: &Value, from: Proto) -> Result<CanonRequest, String> {
         max_tokens: None,
         temperature: number_field(obj, "temperature"),
         top_p: number_field(obj, "top_p"),
+        reasoning: None,
         stream: obj.get("stream").and_then(Value::as_bool),
         stop: Vec::new(),
         n: None,
@@ -156,6 +181,7 @@ fn parse_request(body: &Value, from: Proto) -> Result<CanonRequest, String> {
         Proto::Chat => chat::parse_request(obj, &mut canon)?,
         Proto::Responses => responses::parse_request(obj, &mut canon)?,
         Proto::Messages => messages::parse_request(obj, &mut canon)?,
+        Proto::Pi => return Err("pi is an upstream-only protocol".into()),
     }
     if canon.turns.is_empty() && canon.system.is_empty() {
         return Err("request has no messages".into());
@@ -176,6 +202,14 @@ fn emit_request(
     notes: &mut Vec<String>,
     model_max_output: Option<u64>,
 ) -> Value {
+    if to == Proto::Pi {
+        // Pi has no `stream` flag (the endpoint is always SSE), and its
+        // sampling knobs live under `options`, so the generic envelope below
+        // does not apply.
+        let mut obj = Map::new();
+        pi::emit_request(canon, &mut obj, notes, model_max_output);
+        return Value::Object(obj);
+    }
     let mut obj = Map::new();
     if let Some(stream) = canon.stream {
         obj.insert("stream".into(), Value::Bool(stream));
@@ -202,6 +236,8 @@ fn emit_request(
         Proto::Chat => chat::emit_request(canon, &mut obj, notes),
         Proto::Responses => responses::emit_request(canon, &mut obj, notes),
         Proto::Messages => messages::emit_request(canon, &mut obj, notes, model_max_output),
+        // Handled by the early return above; `pi` is upstream-only.
+        Proto::Pi => {}
     }
     Value::Object(obj)
 }
@@ -219,11 +255,13 @@ fn parse_response(body: &Value, from: Proto) -> Result<CanonResponse, String> {
         Proto::Chat => Usage::from_chat(body),
         Proto::Responses => Usage::from_responses(body),
         Proto::Messages => Usage::from_messages(body),
+        Proto::Pi => None,
     };
     let (text, calls, finish) = match from {
         Proto::Chat => chat::parse_response(obj),
         Proto::Responses => responses::parse_response(obj)?,
         Proto::Messages => messages::parse_response(obj),
+        Proto::Pi => return Err("pi responses are SSE and must be parsed as a stream".into()),
     };
     Ok(CanonResponse {
         id,
@@ -239,5 +277,7 @@ fn emit_response(canon: &CanonResponse, to: Proto, model_id: &str) -> Value {
         Proto::Chat => chat::emit_response(canon, model_id),
         Proto::Responses => responses::emit_response(canon, model_id),
         Proto::Messages => messages::emit_response(canon, model_id),
+        // Never a target: `pi` is upstream-only.
+        Proto::Pi => Value::Null,
     }
 }

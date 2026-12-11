@@ -133,6 +133,15 @@ pub(super) async fn probe_inference(
                 "stream": false
             });
             Some(up.responses(provider, &body, &HeaderMap::new()).await)
+        } else if provider.supports("pi") {
+            let body = json!({
+                "model": upstream,
+                "context": {
+                    "messages": [{"role": "user", "content": "ping", "timestamp": 0}]
+                },
+                "options": {"maxTokens": 1}
+            });
+            Some(up.pi(provider, &body, &HeaderMap::new()).await)
         } else {
             None
         }
@@ -222,7 +231,10 @@ pub(super) async fn fetch_model_ids(
             .get(&provider.api_key_env)
             .ok_or_else(|| format!("missing {}", provider.api_key_env))?
     };
-    let url = upstream::join_url(&provider.base_url, "models");
+    let url = upstream::join_url(
+        &provider.base_url,
+        adapter::for_provider(provider).catalog_path(),
+    );
     let mut request = rt
         .http
         .get(&url)

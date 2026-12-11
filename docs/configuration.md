@@ -142,7 +142,7 @@ api_key_env = "DEEPSEEK_API_KEY"
 protocols = ["chat", "responses", "messages"]
 quirks = "deepseek"                # also determines the count_tokens proxy
 
-# The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter.
+# The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter, radius.
 # Instances added with `--base-url` carry vendor = "custom" and keep their own endpoint,
 # protocols, and quirks; a provider with neither a catalog vendor nor "custom" is rejected.
 # `command-code` is the Command Code Provider API (`https://api.commandcode.ai/provider/v1`).
@@ -154,6 +154,13 @@ quirks = "deepseek"                # also determines the count_tokens proxy
 # `openrouter` is `https://openrouter.ai/api/v1` with `OPENROUTER_API_KEY`; Messages is
 # under `https://openrouter.ai/api`. Its model rows list `endpoints` (not
 # `supported_endpoints`) and `top_provider.max_completion_tokens`; both are read.
+# `radius` is Earendil's Pi-native gateway (`https://radius.pi.dev/v1`). It speaks
+# `pi-messages` only: `protocols = ["pi"]`. `pi` is upstream-only — callers keep
+# using chat/responses/messages and the gateway translates both ways. The key is
+# `RADIUS_API_KEY` (a personal key uses the owner's Radius membership; a service
+# account can only use pay-as-you-go credit). The model catalog is read from
+# `GET /v1/config`, which carries context/output limits, modalities and reasoning.
+# A membership is per person: do not share the key outside your organization.
 # `opencode-go` is the OpenCode Go subscription host (`https://opencode.ai/inference/go`),
 # not the pay-as-you-go host and not the free models. The key is a Console API key.
 # Requests send `User-Agent: umsp/<version>` and `x-opencode-session`. A client header

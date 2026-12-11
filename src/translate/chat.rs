@@ -19,6 +19,10 @@ pub(super) fn parse_request(
         .get("max_tokens")
         .and_then(Value::as_u64)
         .or_else(|| obj.get("max_completion_tokens").and_then(Value::as_u64));
+    canon.reasoning = obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     canon.stop = stop_list(obj.get("stop"));
     canon.n = obj.get("n").and_then(Value::as_u64);
     canon.parallel_tool_calls = obj.get("parallel_tool_calls").and_then(Value::as_bool);

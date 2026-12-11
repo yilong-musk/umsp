@@ -64,7 +64,10 @@ pub async fn probe_async(
     let provider = cfg
         .provider(provider_id)
         .ok_or_else(|| UmspError::not_found(format!("provider '{provider_id}' not found")))?;
-    if !provider.supports(protocol) {
+    // A Pi-native provider has no chat endpoint; probe it by translating the
+    // chat smoke test, the same way the data plane does.
+    let probe_via_pi = protocol == "chat" && !provider.supports("chat") && provider.supports("pi");
+    if !provider.supports(protocol) && !probe_via_pi {
         return Err(UmspError::usage(format!(
             "provider '{provider_id}' does not support the {protocol} protocol"
         )));
@@ -103,7 +106,23 @@ pub async fn probe_async(
     let env = EnvFile::load(&Config::resolve_env_path());
     let up = Upstream::new(Arc::new(cfg.clone()), env, sessions_dir)?;
     let started = Instant::now();
-    let outcome = if protocol == "responses" {
+    let outcome = if probe_via_pi {
+        let chat_body = json!({
+            "model": upstream,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1
+        });
+        let translated = crate::translate::translate_request_with_budget(
+            &chat_body,
+            "chat",
+            "pi",
+            Some(model.max_completion_tokens),
+        )
+        .map_err(|err| UmspError::other("TRANSLATION", err))?;
+        let mut body = translated.body;
+        body["model"] = json!(upstream);
+        up.pi(provider, &body, &HeaderMap::new()).await
+    } else if protocol == "responses" {
         let body = json!({
             "model": upstream,
             "input": "ping",
@@ -224,16 +243,43 @@ pub fn run_call(path: &Path, args: CallArgs, json: bool) -> Result<i32> {
         "messages": [{"role": "user", "content": args.prompt}],
         "stream": false
     });
+    // Pi-native providers have no chat endpoint: translate the same request
+    // the data plane would translate, then aggregate the SSE back to chat JSON.
+    let via_pi = !provider.supports("chat") && provider.supports("pi");
+    let body = if via_pi {
+        let translated = crate::translate::translate_request_with_budget(
+            &body,
+            "chat",
+            "pi",
+            Some(model.max_completion_tokens),
+        )
+        .map_err(|err| UmspError::other("TRANSLATION", err))?;
+        let mut translated = translated.body;
+        translated["model"] = json!(upstream);
+        translated
+    } else {
+        body
+    };
 
     let rt = runtime()?;
     let outcome = rt.block_on(async {
-        up.chat(&provider, &upstream, &body, &HeaderMap::new())
-            .await
+        if via_pi {
+            up.pi(&provider, &body, &HeaderMap::new()).await
+        } else {
+            up.chat(&provider, &upstream, &body, &HeaderMap::new())
+                .await
+        }
     });
 
     match outcome {
         Ok(outcome) => {
-            let parsed: Option<Value> = serde_json::from_slice(&outcome.body).ok();
+            let bytes = if via_pi {
+                crate::translate::translate_response(&outcome.body, "pi", "chat", &model.id)
+                    .map_err(|err| UmspError::other("TRANSLATION", err))?
+            } else {
+                outcome.body.clone()
+            };
+            let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
             let content = parsed
                 .as_ref()
                 .and_then(|v| v.pointer("/choices/0/message/content"))

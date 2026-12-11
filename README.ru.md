@@ -30,6 +30,7 @@ Responses и Anthropic Messages на одном порту, пересылает
     <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>API-ключ</td><td>Подписка, API квоты нет</td></tr>
     <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>API-ключ</td><td>Provider API (GOAT и выше)</td></tr>
     <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>API-ключ</td><td>Агрегатор</td></tr>
+    <tr><td><img src="docs/assets/radius.png" width="18" height="18" align="absmiddle" alt="Radius">&nbsp;Radius</td><td>Нативный для Pi</td><td>API-ключ</td><td>Нативный шлюз Pi (pi-messages)</td></tr>
   </tbody>
 </table>
 
