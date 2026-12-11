@@ -59,6 +59,9 @@ pub(super) struct CanonRequest {
     pub(super) max_tokens: Option<u64>,
     pub(super) temperature: Option<Value>,
     pub(super) top_p: Option<Value>,
+    /// Client-requested reasoning effort, normalized to Pi thinking levels
+    /// (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+    pub(super) reasoning: Option<String>,
     pub(super) stream: Option<bool>,
     pub(super) stop: Vec<String>,
     pub(super) n: Option<u64>,
@@ -246,7 +249,7 @@ pub(super) fn named_choice(choice: &str) -> Option<ToolChoice> {
 pub(super) fn map_finish(raw: &str, has_tools: bool) -> &'static str {
     match raw {
         "length" | "max_tokens" => "length",
-        "tool_calls" | "tool_use" => "tool_calls",
+        "tool_calls" | "tool_use" | "toolUse" => "tool_calls",
         "content_filter" | "refusal" => "content_filter",
         _ if has_tools => "tool_calls",
         _ => "stop",

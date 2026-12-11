@@ -339,6 +339,9 @@ pub fn protocol_url(provider: &Provider, protocol: &str) -> Option<String> {
                 Some(join_url(&provider.base_url, "v1/messages"))
             }
         }
+        // Pi-native gateways (Radius) expose the `pi-messages` protocol at
+        // `{base_url}/messages`; the base URL already carries `/v1`.
+        "pi" => Some(join_url(&provider.base_url, "messages")),
         _ => None,
     }
 }

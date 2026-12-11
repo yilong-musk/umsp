@@ -7,6 +7,7 @@ mod common;
 mod deepseek;
 mod messages;
 mod metrics;
+mod pi;
 mod responses;
 mod routing;
 mod runtime;

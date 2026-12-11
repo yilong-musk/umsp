@@ -123,12 +123,21 @@ impl StreamBridge {
             out.extend_from_slice(&bytes);
             return;
         }
-        if !self.encoder.done() && self.encoder.target() != Proto::Messages {
-            events.clear();
-            self.decoder.flush_pending_tools(&mut events);
-            events.push(StreamEvent::Terminal);
-            for event in events {
-                self.encoder.encode(event, out);
+        if !self.encoder.done() {
+            // Pi defines a stream without `done`/`error` as an error. Chat and
+            // Responses would otherwise synthesize a successful terminal here.
+            if self.decoder.from == Proto::Pi && !self.decoder.pi_terminal {
+                let bytes = self.error_event("upstream pi stream ended without done/error");
+                out.extend_from_slice(&bytes);
+                return;
+            }
+            if self.encoder.target() != Proto::Messages {
+                events.clear();
+                self.decoder.flush_pending_tools(&mut events);
+                events.push(StreamEvent::Terminal);
+                for event in events {
+                    self.encoder.encode(event, out);
+                }
             }
         }
     }
@@ -181,6 +190,14 @@ struct StreamDecoder {
     responses_open_tool: Option<(String, String)>,
     /// Index of the currently open Messages `tool_use` content block, if any.
     messages_open_tool_index: Option<u64>,
+    /// Pi `text_*` blocks track whether deltas were emitted, so `text_end`
+    /// only fills in a block whose deltas were entirely omitted.
+    pi_text_seen: BTreeMap<u64, bool>,
+    /// Open Pi tool call: `(content index, id, name, arguments so far)`.
+    pi_open_tool: Option<(u64, String, String, String)>,
+    /// A Pi stream must end with `done` or `error`; EOF without one is an
+    /// error, not a clean stop.
+    pi_terminal: bool,
 }
 
 impl StreamDecoder {
@@ -194,6 +211,9 @@ impl StreamDecoder {
             responses_text_seen: false,
             responses_open_tool: None,
             messages_open_tool_index: None,
+            pi_text_seen: BTreeMap::new(),
+            pi_open_tool: None,
+            pi_terminal: false,
         }
     }
 
@@ -213,8 +233,12 @@ impl StreamDecoder {
         if let Some(usage) = self.note_usage(&value) {
             out.push(StreamEvent::Usage(usage));
         }
-        if let Some(id) = extract_response_id(&value) {
-            out.push(StreamEvent::ResponseId(id));
+        // Pi tool-call events carry an `id` at the top level; treating it as a
+        // response id would rename the client response after a tool call.
+        if self.from != Proto::Pi {
+            if let Some(id) = extract_response_id(&value) {
+                out.push(StreamEvent::ResponseId(id));
+            }
         }
         let kind = event
             .name
@@ -225,6 +249,7 @@ impl StreamDecoder {
             Proto::Chat => self.decode_chat(&value, out),
             Proto::Responses => self.decode_responses(kind, &value, out),
             Proto::Messages => self.decode_messages(kind, &value, out),
+            Proto::Pi => self.decode_pi(kind, &value, out),
         }
     }
 
@@ -255,6 +280,19 @@ impl StreamDecoder {
             }
             Proto::Responses => {
                 let found = Usage::from_responses(value)?;
+                let merged = self.usage.map_or(found, |old| merge_usage(old, found));
+                self.usage = Some(merged);
+                Some(merged)
+            }
+            Proto::Pi => {
+                // Only the terminal `done`/`error` event carries usage.
+                if !matches!(
+                    value.get("type").and_then(Value::as_str),
+                    Some("done" | "error")
+                ) {
+                    return None;
+                }
+                let found = super::pi::usage_of(value.get("usage")?)?;
                 let merged = self.usage.map_or(found, |old| merge_usage(old, found));
                 self.usage = Some(merged);
                 Some(merged)
@@ -560,6 +598,148 @@ impl StreamDecoder {
             _ => {}
         }
     }
+
+    /// Decode the Pi assistant-message event stream into the same canonical
+    /// events the Chat/Responses/Messages decoders produce.
+    fn decode_pi(&mut self, kind: &str, value: &Value, out: &mut Vec<StreamEvent>) {
+        let content_index = value
+            .get("contentIndex")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        match kind {
+            "text_start" => {
+                self.pi_text_seen.insert(content_index, false);
+            }
+            "text_delta" => {
+                if let Some(delta) = value
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|delta| !delta.is_empty())
+                {
+                    self.pi_text_seen.insert(content_index, true);
+                    out.push(StreamEvent::TextDelta(delta.to_string()));
+                }
+            }
+            "text_end" => {
+                let seen = self
+                    .pi_text_seen
+                    .get(&content_index)
+                    .copied()
+                    .unwrap_or(false);
+                if !seen {
+                    if let Some(content) = value
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .filter(|content| !content.is_empty())
+                    {
+                        out.push(StreamEvent::TextDelta(content.to_string()));
+                    }
+                }
+                self.pi_text_seen.remove(&content_index);
+            }
+            "toolcall_start" => {
+                if let (Some(id), Some(name)) = (
+                    value.get("id").and_then(Value::as_str),
+                    value.get("toolName").and_then(Value::as_str),
+                ) {
+                    // Close a tool that never saw its terminal event so the
+                    // encoder's single open-tool slot is not overwritten.
+                    if self.pi_open_tool.take().is_some() {
+                        out.push(StreamEvent::ToolEnd);
+                    }
+                    self.pi_open_tool = Some((
+                        content_index,
+                        id.to_string(),
+                        name.to_string(),
+                        String::new(),
+                    ));
+                    out.push(StreamEvent::ToolStart {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                    });
+                }
+            }
+            "toolcall_delta" => {
+                if let Some(delta) = value
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|delta| !delta.is_empty())
+                {
+                    if let Some((_, _, _, arguments)) = &mut self.pi_open_tool {
+                        arguments.push_str(delta);
+                    }
+                    out.push(StreamEvent::ToolArgs(delta.to_string()));
+                }
+            }
+            "toolcall_end" => {
+                let full = value
+                    .get("toolCall")
+                    .and_then(|call| call.get("arguments"))
+                    .map(|arguments| match arguments {
+                        Value::String(text) => text.clone(),
+                        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
+                    });
+                if let Some((index, _, _, streamed)) = self.pi_open_tool.take() {
+                    if index == content_index {
+                        if let Some(full) = full {
+                            // `toolcall_end` is authoritative; emit only the
+                            // suffix the deltas did not already cover.
+                            if let Some(rest) = full.strip_prefix(streamed.as_str()) {
+                                if !rest.is_empty() {
+                                    out.push(StreamEvent::ToolArgs(rest.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    // Close the open block even if the indexes disagree; an
+                    // encoder only has one open tool slot.
+                    out.push(StreamEvent::ToolEnd);
+                } else if let Some(call) = value.get("toolCall") {
+                    // Some backends only send the terminal event.
+                    let id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_unknown");
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    out.push(StreamEvent::ToolStart {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                    });
+                    if let Some(full) = full.filter(|full| !full.is_empty()) {
+                        out.push(StreamEvent::ToolArgs(full));
+                    }
+                    out.push(StreamEvent::ToolEnd);
+                }
+            }
+            "done" => {
+                self.pi_terminal = true;
+                if let Some(id) = value
+                    .get("responseId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    out.push(StreamEvent::ResponseId(id.to_string()));
+                }
+                out.push(StreamEvent::Finish(map_finish(
+                    value
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("stop"),
+                    false,
+                )));
+                out.push(StreamEvent::Terminal);
+            }
+            "error" => {
+                self.pi_terminal = true;
+                let message = value
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upstream pi stream error");
+                out.push(StreamEvent::Error(message.to_string()));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn extract_response_id(value: &Value) -> Option<String> {
@@ -650,6 +830,8 @@ impl StreamEncoder {
             Proto::Chat => TargetEncoder::Chat(ChatEncoder::default()),
             Proto::Responses => TargetEncoder::Responses(ResponsesEncoder::new(emit_event_lines)),
             Proto::Messages => TargetEncoder::Messages(MessagesEncoder::default()),
+            // `pi` is upstream-only; no client protocol ever encodes to it.
+            Proto::Pi => unreachable!("pi is an upstream-only protocol"),
         };
         Self {
             common: EncoderCommon::new(model_id),

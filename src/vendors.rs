@@ -107,6 +107,19 @@ pub const VENDORS: &[Vendor] = &[
         auth: "api_key",
         docs_url: Some("https://openrouter.ai/docs"),
     },
+    Vendor {
+        id: "radius",
+        name: "Radius",
+        // Radius is Pi-native: `POST /v1/messages` speaks `pi-messages`, not
+        // OpenAI Chat or Anthropic Messages. `pi` is upstream-only; the
+        // gateway translates every client protocol into it.
+        base_url: "https://radius.pi.dev/v1",
+        anthropic_base_url: None,
+        protocols: &["pi"],
+        quirks: None,
+        auth: "api_key",
+        docs_url: Some("https://radius.earendil.com/docs"),
+    },
 ];
 
 /// Vendor id stored on an instance whose endpoint is not from this catalogue
@@ -140,7 +153,7 @@ mod tests {
             assert!(vendor.base_url.starts_with("https://"));
             assert!(!vendor.protocols.is_empty());
             for protocol in vendor.protocols {
-                assert!(crate::config::PROTOCOLS.contains(protocol));
+                assert!(crate::config::UPSTREAM_PROTOCOLS.contains(protocol));
             }
             if let Some(quirks) = vendor.quirks {
                 assert!(["opendesign", "deepseek"].contains(&quirks));

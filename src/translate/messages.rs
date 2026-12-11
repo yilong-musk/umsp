@@ -16,6 +16,29 @@ pub(super) fn parse_request(
     canon: &mut CanonRequest,
 ) -> Result<(), String> {
     canon.max_tokens = obj.get("max_tokens").and_then(Value::as_u64);
+    if let Some(thinking) = obj.get("thinking") {
+        canon.reasoning = match thinking.get("type").and_then(Value::as_str) {
+            Some("enabled") => {
+                let budget = thinking
+                    .get("budget_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                canon.notes.push("derived_reasoning".into());
+                Some(
+                    if budget < 2_048 {
+                        "low"
+                    } else if budget < 8_192 {
+                        "medium"
+                    } else {
+                        "high"
+                    }
+                    .to_string(),
+                )
+            }
+            Some("disabled") => Some("off".to_string()),
+            _ => None,
+        };
+    }
     canon.stop = stop_list(obj.get("stop_sequences"));
     let (tools, dropped) = parse_messages_tools(obj.get("tools"));
     canon.tools = tools;

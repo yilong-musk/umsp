@@ -30,6 +30,7 @@ into an independent provider instance: adding the same vendor twice yields `deep
     <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>API key</td><td>Subscription, no quota API</td></tr>
     <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>API key</td><td>Provider API (GOAT and up)</td></tr>
     <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>API key</td><td>Aggregator</td></tr>
+    <tr><td><img src="docs/assets/radius.png" width="18" height="18" align="absmiddle" alt="Radius">&nbsp;Radius</td><td>Pi-native</td><td>API key</td><td>Pi-native gateway (pi-messages)</td></tr>
   </tbody>
 </table>
 

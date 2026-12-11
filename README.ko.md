@@ -30,6 +30,7 @@ OpenAI Responses, Anthropic Messages를 노출하고, 각 요청을 업스트림
     <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>API 키</td><td>구독, 할당량 API 없음</td></tr>
     <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>API 키</td><td>Provider API(GOAT 이상)</td></tr>
     <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>API 키</td><td>애그리게이터</td></tr>
+    <tr><td><img src="docs/assets/radius.png" width="18" height="18" align="absmiddle" alt="Radius">&nbsp;Radius</td><td>Pi 네이티브</td><td>API 키</td><td>Pi 네이티브 게이트웨이(pi-messages)</td></tr>
   </tbody>
 </table>
 

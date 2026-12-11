@@ -172,6 +172,21 @@ pub(super) fn prepare_attempt(
     let mut body = translated.body;
     if let Some(obj) = body.as_object_mut() {
         obj.insert("model".to_string(), Value::String(target.upstream.clone()));
+        if target.upstream_protocol == "pi" {
+            // Pi transcripts carry the responding model on each assistant
+            // turn; keep the history consistent with the attempt's model.
+            if let Some(messages) = obj
+                .get_mut("context")
+                .and_then(|context| context.get_mut("messages"))
+                .and_then(Value::as_array_mut)
+            {
+                for message in messages {
+                    if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                        message["model"] = Value::String(target.upstream.clone());
+                    }
+                }
+            }
+        }
     }
     notes.extend(adapter::for_provider(&target.provider).patch_request(
         &mut body,
@@ -591,6 +606,16 @@ where
                 Err(message) => (AttemptResult::Untranslatable { message }, None, Vec::new()),
                 Ok((attempt_body, mut attempt_quirks)) => {
                     attempt_quirks.splice(0..0, ctx.request_quirks.iter().cloned());
+                    if target.upstream_protocol == "pi" {
+                        // `stream_options` is a Chat-only request field; the Pi
+                        // translation drops it, so do not claim it was injected.
+                        attempt_quirks.retain(|quirk| {
+                            !matches!(
+                                quirk.as_str(),
+                                "injected_include_usage" | "forced_include_usage"
+                            )
+                        });
+                    }
                     let attempt_headers = headers_for_attempt(
                         ctx.client_headers,
                         protocol_name,

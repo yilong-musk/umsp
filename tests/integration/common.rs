@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
@@ -509,6 +509,81 @@ pub(crate) async fn fake_responses(
     .into_response()
 }
 
+/// Pi-native upstream stream: text, one tool call, terminal `done` with usage.
+pub(crate) const PI_SSE: &str = concat!(
+    "data: {\"type\":\"start\"}\n\n",
+    "data: {\"type\":\"text_start\",\"contentIndex\":0}\n\n",
+    "data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"Hel\"}\n\n",
+    "data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"lo\"}\n\n",
+    "data: {\"type\":\"text_end\",\"contentIndex\":0,\"content\":\"Hello\"}\n\n",
+    "data: {\"type\":\"toolcall_start\",\"contentIndex\":1,\"id\":\"call_1\",\"toolName\":\"lookup\"}\n\n",
+    "data: {\"type\":\"toolcall_delta\",\"contentIndex\":1,\"delta\":\"{\\\"q\\\":\\\"x\\\"}\"}\n\n",
+    "data: {\"type\":\"toolcall_end\",\"contentIndex\":1,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call_1\",\"name\":\"lookup\",\"arguments\":{\"q\":\"x\"}}}\n\n",
+    "data: {\"type\":\"done\",\"reason\":\"toolUse\",\"usage\":{\"input\":10,\"output\":5,\"cacheRead\":2,\"cacheWrite\":1,\"totalTokens\":18},\"responseId\":\"resp_pi\"}\n\n",
+);
+
+pub(crate) async fn fake_pi(
+    State(rec): State<Recorder>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    rec.seen.lock().unwrap().push(body);
+    rec.headers.lock().unwrap().push(headers.clone());
+    rec.uris.lock().unwrap().push(uri.path().to_string());
+    let mode = headers
+        .get("x-test-mode")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("normal")
+        .to_string();
+    match mode.as_str() {
+        "pi-error" => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": {"message": "bad radius key", "code": "invalid_api_key"}})),
+        )
+            .into_response(),
+        "pi-nodone" => {
+            sse_response(split_pieces(
+                "data: {\"type\":\"text_delta\",\"delta\":\"hi\"}\n\n",
+                &[0.5],
+            ))
+            .await
+        }
+        _ => sse_response(split_pieces(PI_SSE, &[0.13, 0.37, 0.58, 0.81])).await,
+    }
+}
+
+pub(crate) async fn fake_pi_config() -> Json<Value> {
+    Json(json!({
+        "baseUrl": "http://radius.test/v1",
+        "models": [
+            {
+                "id": "glm-5.3",
+                "name": "GLM-5.3",
+                "type": "chat",
+                "reasoning": true,
+                "input": ["text", "image"],
+                "contextWindow": 1000000,
+                "maxTokens": 128000,
+                "enabled": true
+            },
+            {
+                "id": "image-only",
+                "name": "Image Model",
+                "type": "image",
+                "enabled": true
+            },
+            {
+                "id": "disabled-chat",
+                "name": "Disabled",
+                "type": "chat",
+                "enabled": false
+            }
+        ]
+    }))
+}
+
 /// The fake upstream serves both provider URL layouts:
 /// OpenDesign under `/v1/...` and DeepSeek under `/chat/completions`,
 /// `/responses`, `/anthropic/v1/messages`.
@@ -525,6 +600,8 @@ pub(crate) async fn start_upstream() -> (String, Recorder) {
             "/anthropic/v1/messages/count_tokens",
             post(fake_count_tokens),
         )
+        .route("/pi/v1/messages", post(fake_pi))
+        .route("/pi/v1/config", get(fake_pi_config))
         .with_state(rec.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -592,6 +669,41 @@ pub(crate) async fn ds_gateway(dir: &Path) -> (Router, Recorder) {
     let (upstream, rec) = start_upstream().await;
     let mut cfg = config(dir, upstream.clone(), 52_428_800);
     add_deepseek(&mut cfg, &upstream);
+    let state = AppState::new(cfg, env_file(dir)).unwrap();
+    (build_router(state), rec)
+}
+
+/// Gateway whose only provider is a Pi-native fake (Radius shape).
+pub(crate) async fn pi_gateway(dir: &Path) -> (Router, Recorder) {
+    let (upstream, rec) = start_upstream().await;
+    let mut cfg = config(dir, upstream.clone(), 52_428_800);
+    let base = format!("{}/pi/v1", upstream_root(&upstream));
+    cfg.providers = vec![Provider {
+        id: "radius".into(),
+        vendor: Some("radius".into()),
+        base_url: base,
+        anthropic_base_url: None,
+        api_key_env: "TEST_OD_KEY".into(),
+        auth: "api_key".into(),
+        protocols: vec!["pi".into()],
+        quirks: None,
+    }];
+    cfg.models = vec![Model {
+        id: "pi-model".into(),
+        backends: vec![Backend {
+            provider: "radius".into(),
+            upstream: "glm-5.3".into(),
+        }],
+        aliases: Vec::new(),
+        context_length: 1_000_000,
+        context_lengths: Vec::new(),
+        max_completion_tokens: 128_000,
+        capabilities: vec!["text".into(), "tools".into(), "reasoning".into()],
+        display_name: Some("Pi Model".into()),
+        created: 1_789_026_056,
+        description: None,
+    }];
+    cfg.clients[0].allowed_models = vec!["*".into()];
     let state = AppState::new(cfg, env_file(dir)).unwrap();
     (build_router(state), rec)
 }

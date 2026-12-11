@@ -51,6 +51,34 @@ these routes stay same-protocol passthrough.
 - **usage normalization**: both cache creation shapes are recognized for Messages (OD nested
   `cache_creation.ephemeral_*`, DS flat `cache_creation_input_tokens`).
 
+## Radius (`pi-messages`)
+
+`provider = "radius"`, `protocols = ["pi"]`. Radius is Pi-native: it has no OpenAI Chat or
+Anthropic Messages endpoint. `pi` is an **upstream-only** protocol — clients keep calling
+`/v1/chat/completions`, `/v1/responses` or `/v1/messages`, and the gateway translates both ways.
+
+| Item | Behavior |
+|---|---|
+| Endpoint | `POST https://radius.pi.dev/v1/messages` |
+| Request | `{model, context: {messages}, options}`; no `stream` flag (always SSE) |
+| Auth | `Authorization: Bearer $RADIUS_API_KEY` |
+| Catalog | `GET /v1/config` (ids, context/output limits, modalities, reasoning) |
+| Buffered clients | the whole SSE body is collected, aggregated and emitted as the client protocol |
+
+Request mapping: the system prompt and client tools become the leading Pi `system` message
+(`content` + `toolsAdded`); user turns carry text and `data:` images; assistant turns carry
+`text` and `toolCall` blocks; tool results become `toolResult` with the name recovered from the
+matching call. `max_tokens` → `options.maxTokens`; `reasoning_effort` / Responses `reasoning.effort`
+→ `options.reasoning` (Messages `thinking.budget_tokens` is mapped heuristically and noted as
+`derived_reasoning`). `top_p`, `stop`, `n`, `parallel_tool_calls` and `response_format` are dropped
+with notes.
+
+Response mapping: `text_*` → text deltas; `toolcall_start/delta/end` → tool calls (the authoritative
+arguments from `toolcall_end` are used to fill any missing suffix); `thinking_*` is dropped because
+the canonical stream has no thinking block; `done` carries usage and the stop reason (`stop`,
+`length`, `toolUse`). A Pi stream that ends without `done` or `error` is treated as an error, not a
+clean stop. Usage folds `cacheRead`/`cacheWrite` into prompt tokens and keeps them as cache details.
+
 ## Backend failover and circuit breaking
 
 - **backends**: `[[models]] backends = [{ provider, upstream }, ...]`. A request considers only

@@ -30,6 +30,7 @@ numa instância de provider independente: adicionar o mesmo fornecedor duas veze
     <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>Chave de API</td><td>Assinatura, sem API de quota</td></tr>
     <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>Chave de API</td><td>API Provider (GOAT ou superior)</td></tr>
     <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>Chave de API</td><td>Agregador</td></tr>
+    <tr><td><img src="docs/assets/radius.png" width="18" height="18" align="absmiddle" alt="Radius">&nbsp;Radius</td><td>Nativo do Pi</td><td>Chave de API</td><td>Gateway nativo do Pi (pi-messages)</td></tr>
   </tbody>
 </table>
 

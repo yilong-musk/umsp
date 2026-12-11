@@ -29,6 +29,7 @@ OAuth 会话。
     <tr><td><img src="docs/assets/opencode-go.png" width="18" height="18" align="absmiddle" alt="OpenCode Go">&nbsp;OpenCode&nbsp;Go</td><td>Chat · Responses · Messages</td><td>API 密钥</td><td>订阅，无额度接口</td></tr>
     <tr><td><img src="docs/assets/command-code.png" width="18" height="18" align="absmiddle" alt="Command Code">&nbsp;Command&nbsp;Code</td><td>Chat · Responses · Messages</td><td>API 密钥</td><td>Provider API（GOAT 及以上）</td></tr>
     <tr><td><img src="docs/assets/openrouter.png" width="18" height="18" align="absmiddle" alt="OpenRouter">&nbsp;OpenRouter</td><td>Chat · Responses · Messages</td><td>API 密钥</td><td>聚合器</td></tr>
+    <tr><td><img src="docs/assets/radius.png" width="18" height="18" align="absmiddle" alt="Radius">&nbsp;Radius</td><td>Pi 原生</td><td>API 密钥</td><td>Pi 原生网关（pi-messages）</td></tr>
   </tbody>
 </table>
 

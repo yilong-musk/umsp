@@ -15,6 +15,11 @@ pub(super) fn parse_request(
     canon: &mut CanonRequest,
 ) -> Result<(), String> {
     canon.max_tokens = obj.get("max_output_tokens").and_then(Value::as_u64);
+    canon.reasoning = obj
+        .get("reasoning")
+        .and_then(|reasoning| reasoning.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     canon.parallel_tool_calls = obj.get("parallel_tool_calls").and_then(Value::as_bool);
     if obj.get("n").is_some() {
         canon.notes.push("dropped_n".into());

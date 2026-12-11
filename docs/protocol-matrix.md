@@ -40,6 +40,20 @@ lossy decision in the request's ledger `quirks` list.
   `parallel_tool_calls` but records `dropped_n`; Messages records `dropped_n` and
   `dropped_parallel_tool_calls`.
 
+### Pi-native upstreams (`pi`)
+
+`pi` (`pi-messages`, used by Radius) is never a client protocol. All three entry points translate
+into it:
+
+- Request: system prompt + tools → leading `system` message (`toolsAdded`); user/assistant/tool
+  turns → `user` / `assistant` (`text` + `toolCall`) / `toolResult`; `max_tokens` →
+  `options.maxTokens`; reasoning effort → `options.reasoning`.
+- Response: `text_*` → text; `toolcall_*` → tool calls; `thinking_*` is dropped (no canonical
+  thinking block); `done` → finish reason + usage. A stream without `done`/`error` is an error.
+- Losses: `top_p`, `stop`, `n`, `parallel_tool_calls`, `response_format`, assistant images and
+  URL (non-`data:`) images are dropped with ledger notes. Anthropic `thinking.budget_tokens` is
+  mapped to a Pi level and noted `derived_reasoning`.
+
 
 ## DeepSeek highlights
 

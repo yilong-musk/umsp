@@ -71,6 +71,13 @@ pub trait ProviderAdapter: Send + Sync {
         Vec::new()
     }
 
+    /// Trailing path of the model-catalog endpoint. Radius publishes its
+    /// richer catalog at `/config` (context window, output cap, modalities,
+    /// reasoning), while its `/models` list carries ids only.
+    fn catalog_path(&self) -> &'static str {
+        "models"
+    }
+
     /// Whether a forwarded client header must be dropped because this adapter
     /// sets it directly.
     fn strips_client_header(&self, _name: &str) -> bool {
@@ -110,6 +117,7 @@ struct ChatGptAdapter;
 struct OpenCodeGoAdapter;
 struct OpenDesignAdapter;
 struct DeepSeekAdapter;
+struct RadiusAdapter;
 
 static DEFAULT: DefaultAdapter = DefaultAdapter;
 static GROK: GrokAdapter = GrokAdapter;
@@ -117,6 +125,7 @@ static CHATGPT: ChatGptAdapter = ChatGptAdapter;
 static OPENCODE_GO: OpenCodeGoAdapter = OpenCodeGoAdapter;
 static OPENDESIGN: OpenDesignAdapter = OpenDesignAdapter;
 static DEEPSEEK: DeepSeekAdapter = DeepSeekAdapter;
+static RADIUS: RadiusAdapter = RadiusAdapter;
 
 /// Resolve the static adapter for `provider`.
 ///
@@ -129,6 +138,7 @@ pub fn for_provider(provider: &Provider) -> &'static dyn ProviderAdapter {
         Some("grok") => &GROK,
         Some("chatgpt") => &CHATGPT,
         Some("opencode-go") => &OPENCODE_GO,
+        Some("radius") => &RADIUS,
         _ => match provider.quirks.as_deref() {
             Some("opendesign") => &OPENDESIGN,
             Some("deepseek") => &DEEPSEEK,
@@ -279,6 +289,18 @@ impl ProviderAdapter for OpenDesignAdapter {
         } else {
             Vec::new()
         }
+    }
+}
+
+impl ProviderAdapter for RadiusAdapter {
+    fn catalog_path(&self) -> &'static str {
+        "config"
+    }
+
+    fn strips_client_header(&self, name: &str) -> bool {
+        // The upstream always answers with SSE; a client `Accept:
+        // application/json` must not override the transport.
+        name.eq_ignore_ascii_case("accept")
     }
 }
 
