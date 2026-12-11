@@ -329,7 +329,13 @@ fn http_date_seconds_from_now(text: &str) -> Option<i64> {
 pub fn protocol_url(provider: &Provider, protocol: &str) -> Option<String> {
     match protocol {
         "chat" => Some(join_url(&provider.base_url, "chat/completions")),
-        "responses" => Some(join_url(&provider.base_url, "responses")),
+        "responses" => {
+            let base = provider
+                .responses_base_url
+                .as_deref()
+                .unwrap_or(&provider.base_url);
+            Some(join_url(base, "responses"))
+        }
         "messages" => {
             if let Some(base) = &provider.anthropic_base_url {
                 Some(join_url(base, "v1/messages"))
@@ -396,12 +402,40 @@ mod tests {
     }
 
     #[test]
+    fn responses_can_use_a_separate_base() {
+        let provider = Provider {
+            id: "zhipu".into(),
+            vendor: Some("zhipu".into()),
+            base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+            anthropic_base_url: Some("https://open.bigmodel.cn/api/anthropic".into()),
+            responses_base_url: Some("https://open.bigmodel.cn/api/v1".into()),
+            api_key_env: "K".into(),
+            auth: "api_key".into(),
+            protocols: vec!["chat".into(), "responses".into(), "messages".into()],
+            quirks: None,
+        };
+        assert_eq!(
+            protocol_url(&provider, "responses").unwrap(),
+            "https://open.bigmodel.cn/api/v1/responses"
+        );
+        assert_eq!(
+            protocol_url(&provider, "chat").unwrap(),
+            "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            protocol_url(&provider, "messages").unwrap(),
+            "https://open.bigmodel.cn/api/anthropic/v1/messages"
+        );
+    }
+
+    #[test]
     fn protocol_urls() {
         let provider = Provider {
             id: "od".into(),
             vendor: Some("open-design".into()),
             base_url: "https://od.test/v1".into(),
             anthropic_base_url: None,
+            responses_base_url: None,
             api_key_env: "K".into(),
             auth: "api_key".into(),
             protocols: vec!["chat".into(), "messages".into()],

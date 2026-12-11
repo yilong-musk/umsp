@@ -49,6 +49,7 @@ pub fn run_provider(path: &Path, cmd: ProviderCmd, json: bool, no_reload: bool) 
                         "vendor": p.vendor,
                         "base_url": p.base_url,
                         "anthropic_base_url": p.anthropic_base_url,
+                        "responses_base_url": p.responses_base_url,
                         "auth": p.auth,
                         "api_key_env": if p.uses_oauth() { Value::Null } else { json!(p.api_key_env) },
                         "key_present": key_present,
@@ -222,6 +223,7 @@ struct NewProvider {
     vendor_name: &'static str,
     base_url: String,
     anthropic_base_url: Option<String>,
+    responses_base_url: Option<String>,
     protocols: Vec<String>,
     quirks: Option<String>,
     oauth: bool,
@@ -248,6 +250,7 @@ fn resolve_provider_spec(args: &ProviderAddArgs) -> Result<NewProvider> {
                 vendor_name: vendor.name,
                 base_url: vendor.base_url.to_string(),
                 anthropic_base_url: vendor.anthropic_base_url.map(str::to_string),
+                responses_base_url: vendor.responses_base_url.map(str::to_string),
                 protocols: vendor.protocols.iter().map(|p| (*p).to_string()).collect(),
                 quirks: vendor.quirks.map(str::to_string),
                 oauth: vendor.auth == crate::config::AUTH_OAUTH,
@@ -269,6 +272,7 @@ fn resolve_provider_spec(args: &ProviderAddArgs) -> Result<NewProvider> {
                 vendor_name: "Custom",
                 base_url,
                 anthropic_base_url,
+                responses_base_url: None,
                 protocols: parse_protocols(args.protocols.as_deref())?,
                 quirks: parse_quirks(args.quirks.as_deref())?,
                 oauth: false,
@@ -413,6 +417,9 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
     if let Some(anthropic) = &spec.anthropic_base_url {
         table.insert("anthropic_base_url", config_edit::str_item(anthropic));
     }
+    if let Some(responses) = &spec.responses_base_url {
+        table.insert("responses_base_url", config_edit::str_item(responses));
+    }
     if oauth {
         table.insert("auth", config_edit::str_item(crate::config::AUTH_OAUTH));
     } else {
@@ -437,6 +444,7 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
             "vendor_name": spec.vendor_name,
             "base_url": spec.base_url,
             "anthropic_base_url": spec.anthropic_base_url,
+            "responses_base_url": spec.responses_base_url,
             "auth": if oauth { crate::config::AUTH_OAUTH } else { crate::config::AUTH_API_KEY },
             "api_key_env": if oauth { Value::Null } else { json!(api_key_env) },
             "protocols": protocols,
@@ -489,6 +497,7 @@ pub fn run_vendor(path: &Path, cmd: VendorCmd, json: bool) -> Result<i32> {
                         "name": vendor.name,
                         "base_url": vendor.base_url,
                         "anthropic_base_url": vendor.anthropic_base_url,
+                        "responses_base_url": vendor.responses_base_url,
                         "protocols": vendor.protocols,
                         "quirks": vendor.quirks,
                         "auth": vendor.auth,

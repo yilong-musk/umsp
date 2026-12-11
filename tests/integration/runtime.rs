@@ -117,6 +117,7 @@ async fn healthz_probe_runs_providers_in_parallel() {
         vendor: None,
         base_url: format!("http://{addr_b}/v1"),
         anthropic_base_url: None,
+        responses_base_url: None,
         api_key_env: "TEST_OD_KEY".into(),
         auth: "api_key".into(),
         protocols: vec!["chat".into()],

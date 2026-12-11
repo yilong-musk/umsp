@@ -30,6 +30,8 @@ pub enum HealthPoller {
     None,
     GrokBilling,
     DeepSeekBalance,
+    /// Coding-plan subscription quota read with the provider's API key.
+    SubscriptionQuota,
 }
 
 /// Circuit cooldown policy when an upstream answers HTTP 402.
@@ -78,6 +80,13 @@ pub trait ProviderAdapter: Send + Sync {
         "models"
     }
 
+    /// Whether the vendor exposes a model list at all. Step Plan has no
+    /// `/models` on its subscription host, so its models are configured
+    /// statically instead of polled.
+    fn has_catalog(&self) -> bool {
+        true
+    }
+
     /// Whether a forwarded client header must be dropped because this adapter
     /// sets it directly.
     fn strips_client_header(&self, _name: &str) -> bool {
@@ -118,6 +127,8 @@ struct OpenCodeGoAdapter;
 struct OpenDesignAdapter;
 struct DeepSeekAdapter;
 struct RadiusAdapter;
+struct SubscriptionAdapter;
+struct StepFunAdapter;
 
 static DEFAULT: DefaultAdapter = DefaultAdapter;
 static GROK: GrokAdapter = GrokAdapter;
@@ -126,6 +137,8 @@ static OPENCODE_GO: OpenCodeGoAdapter = OpenCodeGoAdapter;
 static OPENDESIGN: OpenDesignAdapter = OpenDesignAdapter;
 static DEEPSEEK: DeepSeekAdapter = DeepSeekAdapter;
 static RADIUS: RadiusAdapter = RadiusAdapter;
+static SUBSCRIPTION: SubscriptionAdapter = SubscriptionAdapter;
+static STEPFUN: StepFunAdapter = StepFunAdapter;
 
 /// Resolve the static adapter for `provider`.
 ///
@@ -139,6 +152,8 @@ pub fn for_provider(provider: &Provider) -> &'static dyn ProviderAdapter {
         Some("chatgpt") => &CHATGPT,
         Some("opencode-go") => &OPENCODE_GO,
         Some("radius") => &RADIUS,
+        Some("stepfun") => &STEPFUN,
+        Some("kimi-code" | "minimax" | "mimo" | "zhipu") => &SUBSCRIPTION,
         _ => match provider.quirks.as_deref() {
             Some("opendesign") => &OPENDESIGN,
             Some("deepseek") => &DEEPSEEK,
@@ -304,6 +319,22 @@ impl ProviderAdapter for RadiusAdapter {
     }
 }
 
+impl ProviderAdapter for SubscriptionAdapter {
+    fn health_poller(&self) -> HealthPoller {
+        HealthPoller::SubscriptionQuota
+    }
+}
+
+impl ProviderAdapter for StepFunAdapter {
+    fn health_poller(&self) -> HealthPoller {
+        HealthPoller::SubscriptionQuota
+    }
+
+    fn has_catalog(&self) -> bool {
+        false
+    }
+}
+
 impl ProviderAdapter for DeepSeekAdapter {
     fn health_poller(&self) -> HealthPoller {
         HealthPoller::DeepSeekBalance
@@ -338,6 +369,7 @@ mod tests {
             vendor: vendor.map(str::to_string),
             base_url: "https://example.test/v1".into(),
             anthropic_base_url: None,
+            responses_base_url: None,
             api_key_env: "K".into(),
             auth: "api_key".into(),
             protocols: vec!["chat".into(), "responses".into()],
@@ -402,6 +434,24 @@ mod tests {
                 .any(|(k, _)| k == reqwest::header::USER_AGENT)
         );
         assert!(headers.iter().any(|(k, _)| k == "x-opencode-session"));
+    }
+
+    #[test]
+    fn coding_plan_vendors_use_the_subscription_quota_poller() {
+        for vendor in ["kimi-code", "minimax", "mimo", "zhipu"] {
+            let p = provider(Some(vendor), None);
+            assert_eq!(
+                for_provider(&p).health_poller(),
+                HealthPoller::SubscriptionQuota,
+                "{vendor}"
+            );
+        }
+        let stepfun = provider(Some("stepfun"), None);
+        assert_eq!(
+            for_provider(&stepfun).health_poller(),
+            HealthPoller::SubscriptionQuota
+        );
+        assert!(!for_provider(&stepfun).has_catalog());
     }
 
     #[test]

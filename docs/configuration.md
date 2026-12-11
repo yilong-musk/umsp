@@ -142,7 +142,7 @@ api_key_env = "DEEPSEEK_API_KEY"
 protocols = ["chat", "responses", "messages"]
 quirks = "deepseek"                # also determines the count_tokens proxy
 
-# The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter, radius.
+# The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter, radius, kimi-code, minimax, stepfun, mimo, zhipu.
 # Instances added with `--base-url` carry vendor = "custom" and keep their own endpoint,
 # protocols, and quirks; a provider with neither a catalog vendor nor "custom" is rejected.
 # `command-code` is the Command Code Provider API (`https://api.commandcode.ai/provider/v1`).
@@ -173,6 +173,27 @@ quirks = "deepseek"                # also determines the count_tokens proxy
 # Messages: https://token-plan.maas.qianwenaiapi.com/apps/anthropic
 # The key variable is QWEN_TOKEN_PLAN_API_KEY. Protocols: chat, responses, messages.
 # token-plan.cn-beijing.maas.aliyuncs.com still answers, but it is not the console URL.
+# `kimi-code` is the Kimi Code membership host (`https://api.kimi.com/coding/v1`), not
+# the Moonshot pay-as-you-go platform. Chat and Responses share that base; Messages is
+# `https://api.kimi.com/coding`. The key variable is KIMI_CODE_API_KEY.
+# `minimax` is the China M Plan (`https://api.minimax.cn/v1`); Messages is `/anthropic`.
+# Models include `MiniMax-M4`. The key variable is MINIMAX_API_KEY.
+# `stepfun` is Step Plan (`https://api.stepfun.com/step_plan/v1`); Messages is
+# `https://api.stepfun.com/step_plan`. Models include `step-5`. The key variable is
+# STEPFUN_API_KEY. Step Plan has no model list on its subscription host, so add its
+# models statically: `umsp model add --id step-5 --backend stepfun:step-5` (repeat
+# for step-5-preview, step-3.7-flash, step-3.5-flash, and step-router-v1).
+# `mimo` is Xiaomi's China Token Plan host (`https://token-plan-cn.xiaomimimo.com/v1`).
+# Singapore and Europe use `token-plan-{sgp,ams}.xiaomimimo.com` and need a custom
+# provider. Chat and Responses share `/v1`; Messages is `/anthropic`. The key variable
+# is MIMO_API_KEY; `tp-` keys are plan keys and `sk-` keys are pay-as-you-go keys.
+# `zhipu` is the GLM Coding Plan: Chat `https://open.bigmodel.cn/api/coding/paas/v4`,
+# Messages `/api/anthropic`, Responses `/api/v1` (responses_base_url). The key variable
+# is ZHIPU_API_KEY. The plan quota is readable with that key; team plans may also need
+# the organization and project headers, which the quota poller does not send.
+# These five vendors expose their plan quota to the same key; the health loop polls it
+# every four minutes and feeds the usage class (see docs/model-routing.md).
+# `responses_base_url` is only needed when Responses has a different base from Chat.
 # Adding a vendor requires changing that one place and rebuilding; an unknown vendor in the config fails validation.
 # `auth = "oauth"` (grok) stores one session per provider id under sessions/<id>.json.
 # `auth = "api_key"` (the default) still reads api_key_env from the env file.

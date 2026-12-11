@@ -236,14 +236,20 @@ impl AppState {
             .usage_summary(provider, Instant::now())
     }
 
-    /// Record a fresh usage window for `provider`. Selection reads this on
+    /// Record fresh usage windows for `provider`. Selection reads them on
     /// the next request; a spent window makes the provider ineligible.
-    pub fn note_provider_usage(&self, provider: &str, window: UsageWindow) {
+    pub fn note_provider_usage_windows(&self, provider: &str, windows: Vec<UsageWindow>) {
         self.inner
             .routes
             .lock()
             .expect("route lock poisoned")
-            .note_usage(provider, vec![window]);
+            .note_usage(provider, windows);
+    }
+
+    /// Record a fresh usage window for `provider`. Selection reads this on
+    /// the next request; a spent window makes the provider ineligible.
+    pub fn note_provider_usage(&self, provider: &str, window: UsageWindow) {
+        self.note_provider_usage_windows(provider, vec![window]);
     }
 
     /// Remember `provider` for `model` when the model has no live pin.

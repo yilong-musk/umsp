@@ -14,6 +14,8 @@ pub struct Vendor {
     pub base_url: &'static str,
     /// Separate Messages endpoint, when the vendor documents one.
     pub anthropic_base_url: Option<&'static str>,
+    /// Separate OpenAI Responses endpoint, when the vendor documents one.
+    pub responses_base_url: Option<&'static str>,
     /// Protocols this vendor actually serves.
     pub protocols: &'static [&'static str],
     /// Request/response quirks preset (`opendesign`, `deepseek`, …).
@@ -32,6 +34,7 @@ pub const VENDORS: &[Vendor] = &[
         name: "OpenDesign",
         base_url: "https://amr-link.open-design.ai/v1",
         anthropic_base_url: None,
+        responses_base_url: None,
         protocols: &["chat", "responses", "messages"],
         quirks: Some("opendesign"),
         auth: "api_key",
@@ -42,6 +45,7 @@ pub const VENDORS: &[Vendor] = &[
         name: "DeepSeek",
         base_url: "https://api.deepseek.com",
         anthropic_base_url: Some("https://api.deepseek.com/anthropic"),
+        responses_base_url: None,
         protocols: &["chat", "responses", "messages"],
         quirks: Some("deepseek"),
         auth: "api_key",
@@ -52,6 +56,7 @@ pub const VENDORS: &[Vendor] = &[
         name: "Grok",
         base_url: "https://cli-chat-proxy.grok.com/v1",
         anthropic_base_url: None,
+        responses_base_url: None,
         protocols: &["responses"],
         quirks: None,
         auth: "oauth",
@@ -62,6 +67,7 @@ pub const VENDORS: &[Vendor] = &[
         name: "ChatGPT",
         base_url: "https://api.openai.com/v1",
         anthropic_base_url: None,
+        responses_base_url: None,
         protocols: &["responses"],
         quirks: None,
         auth: "oauth",
@@ -72,6 +78,7 @@ pub const VENDORS: &[Vendor] = &[
         name: "Qwen Token Plan",
         base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
         anthropic_base_url: Some("https://token-plan.maas.qianwenaiapi.com/apps/anthropic"),
+        responses_base_url: None,
         protocols: &["chat", "responses", "messages"],
         quirks: None,
         auth: "api_key",
@@ -82,6 +89,7 @@ pub const VENDORS: &[Vendor] = &[
         name: "OpenCode Go",
         base_url: "https://opencode.ai/inference/go/openai/v1",
         anthropic_base_url: Some("https://opencode.ai/inference/go/anthropic"),
+        responses_base_url: None,
         protocols: &["chat", "responses", "messages"],
         quirks: None,
         auth: "api_key",
@@ -92,6 +100,7 @@ pub const VENDORS: &[Vendor] = &[
         name: "Command Code",
         base_url: "https://api.commandcode.ai/provider/v1",
         anthropic_base_url: None,
+        responses_base_url: None,
         protocols: &["chat", "responses", "messages"],
         quirks: None,
         auth: "api_key",
@@ -102,6 +111,7 @@ pub const VENDORS: &[Vendor] = &[
         name: "OpenRouter",
         base_url: "https://openrouter.ai/api/v1",
         anthropic_base_url: Some("https://openrouter.ai/api"),
+        responses_base_url: None,
         protocols: &["chat", "responses", "messages"],
         quirks: None,
         auth: "api_key",
@@ -115,10 +125,68 @@ pub const VENDORS: &[Vendor] = &[
         // gateway translates every client protocol into it.
         base_url: "https://radius.pi.dev/v1",
         anthropic_base_url: None,
+        responses_base_url: None,
         protocols: &["pi"],
         quirks: None,
         auth: "api_key",
         docs_url: Some("https://radius.earendil.com/docs"),
+    },
+    Vendor {
+        id: "kimi-code",
+        name: "Kimi Code",
+        base_url: "https://api.kimi.com/coding/v1",
+        anthropic_base_url: Some("https://api.kimi.com/coding"),
+        responses_base_url: None,
+        protocols: &["chat", "responses", "messages"],
+        quirks: None,
+        auth: "api_key",
+        docs_url: Some("https://www.kimi.com/code/docs/en/"),
+    },
+    Vendor {
+        id: "minimax",
+        name: "MiniMax",
+        base_url: "https://api.minimax.cn/v1",
+        anthropic_base_url: Some("https://api.minimax.cn/anthropic"),
+        responses_base_url: None,
+        protocols: &["chat", "messages"],
+        quirks: None,
+        auth: "api_key",
+        docs_url: Some("https://platform.minimax.cn/docs/m-plan/intro"),
+    },
+    Vendor {
+        id: "stepfun",
+        name: "StepFun",
+        base_url: "https://api.stepfun.com/step_plan/v1",
+        anthropic_base_url: Some("https://api.stepfun.com/step_plan"),
+        responses_base_url: None,
+        protocols: &["chat", "messages"],
+        quirks: None,
+        auth: "api_key",
+        docs_url: Some("https://platform.stepfun.com/docs/zh/step-plan/overview"),
+    },
+    Vendor {
+        id: "mimo",
+        name: "Xiaomi MiMo",
+        base_url: "https://token-plan-cn.xiaomimimo.com/v1",
+        anthropic_base_url: Some("https://token-plan-cn.xiaomimimo.com/anthropic"),
+        responses_base_url: None,
+        protocols: &["chat", "responses", "messages"],
+        quirks: None,
+        auth: "api_key",
+        docs_url: Some("https://mimo.mi.com/docs/zh-CN/tokenplan/Token%20Plan/quick-access"),
+    },
+    Vendor {
+        id: "zhipu",
+        name: "Zhipu GLM",
+        // Chat and Messages live on different coding-plan bases; Responses is
+        // served from the platform's generic /api/v1 prefix.
+        base_url: "https://open.bigmodel.cn/api/coding/paas/v4",
+        anthropic_base_url: Some("https://open.bigmodel.cn/api/anthropic"),
+        responses_base_url: Some("https://open.bigmodel.cn/api/v1"),
+        protocols: &["chat", "responses", "messages"],
+        quirks: None,
+        auth: "api_key",
+        docs_url: Some("https://docs.bigmodel.cn/cn/coding-plan/quick-start"),
     },
 ];
 
@@ -214,5 +282,52 @@ mod tests {
         assert!(vendor.anthropic_base_url.is_none());
         assert_eq!(vendor.protocols, &["chat", "responses", "messages"]);
         assert_eq!(vendor.auth, "api_key");
+    }
+
+    #[test]
+    fn coding_plan_vendors_use_their_console_hosts() {
+        let kimi = find("kimi-code").expect("catalog entry");
+        assert_eq!(kimi.base_url, "https://api.kimi.com/coding/v1");
+        assert_eq!(kimi.anthropic_base_url, Some("https://api.kimi.com/coding"));
+        assert_eq!(kimi.protocols, &["chat", "responses", "messages"]);
+
+        let minimax = find("minimax").expect("catalog entry");
+        assert_eq!(minimax.base_url, "https://api.minimax.cn/v1");
+        assert_eq!(
+            minimax.anthropic_base_url,
+            Some("https://api.minimax.cn/anthropic")
+        );
+        assert_eq!(minimax.protocols, &["chat", "messages"]);
+
+        let stepfun = find("stepfun").expect("catalog entry");
+        assert_eq!(stepfun.base_url, "https://api.stepfun.com/step_plan/v1");
+        assert_eq!(
+            stepfun.anthropic_base_url,
+            Some("https://api.stepfun.com/step_plan")
+        );
+        assert_eq!(stepfun.protocols, &["chat", "messages"]);
+
+        let mimo = find("mimo").expect("catalog entry");
+        assert_eq!(mimo.base_url, "https://token-plan-cn.xiaomimimo.com/v1");
+        assert_eq!(
+            mimo.anthropic_base_url,
+            Some("https://token-plan-cn.xiaomimimo.com/anthropic")
+        );
+        assert_eq!(mimo.protocols, &["chat", "responses", "messages"]);
+
+        let zhipu = find("zhipu").expect("catalog entry");
+        assert_eq!(
+            zhipu.base_url,
+            "https://open.bigmodel.cn/api/coding/paas/v4"
+        );
+        assert_eq!(
+            zhipu.anthropic_base_url,
+            Some("https://open.bigmodel.cn/api/anthropic")
+        );
+        assert_eq!(
+            zhipu.responses_base_url,
+            Some("https://open.bigmodel.cn/api/v1")
+        );
+        assert_eq!(zhipu.protocols, &["chat", "responses", "messages"]);
     }
 }

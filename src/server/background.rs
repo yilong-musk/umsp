@@ -160,6 +160,8 @@ pub(super) const BALANCE_INTERVAL: Duration = Duration::from_secs(300);
 pub(super) const CATALOG_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Grok billing is free; poll it often enough to keep the 5-minute snapshot fresh.
 pub(super) const GROK_USAGE_INTERVAL: Duration = Duration::from_secs(240);
+/// Coding-plan quota endpoints are free; keep them inside the 5-minute TTL.
+pub(super) const SUBSCRIPTION_USAGE_INTERVAL: Duration = Duration::from_secs(240);
 /// How often the health task looks at the circuits at all.
 pub(super) const HEALTH_TICK: Duration = Duration::from_secs(60);
 /// Per-provider bound for inference health probes (`/healthz?probe=1` and
@@ -198,6 +200,10 @@ pub(super) async fn refresh_catalog(state: &AppState) -> Vec<Value> {
         let state = state.clone();
         let provider = provider.clone();
         async move {
+            if !adapter::for_provider(&provider).has_catalog() {
+                plog_health("catalog_skipped", &provider.id, "", "no_model_list");
+                return json!({"id": provider.id, "models": 0, "skipped": "no_model_list"});
+            }
             match fetch_model_ids(&state, &provider).await {
                 Ok(models) => {
                     let count = models.len();
@@ -258,6 +264,14 @@ pub(super) async fn fetch_model_ids(
     crate::catalog::parse_models(&body).ok_or_else(|| "unrecognized model list".to_string())
 }
 
+/// Which free upstream checks are due this tick.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct DuePolls {
+    pub grok: bool,
+    pub balance: bool,
+    pub quota: bool,
+}
+
 /// Run one health-tick pass for a single provider (usage poll, balance check,
 /// and circuit recovery probe). Executed concurrently across providers so one
 /// slow or hung upstream cannot delay the rest.
@@ -265,8 +279,7 @@ pub(super) async fn health_tick_provider(
     state: AppState,
     cfg: Arc<Config>,
     provider: Provider,
-    due_grok: bool,
-    due_balance: bool,
+    due: DuePolls,
     grok_user_id: Option<String>,
     probe_timeout: Duration,
 ) -> Option<(String, String)> {
@@ -274,7 +287,7 @@ pub(super) async fn health_tick_provider(
     let view = circuits.view(&provider.id);
     let mut updated_grok_user_id = None;
 
-    if due_grok {
+    if due.grok {
         let upstream = balance_upstream(&cfg, &provider.id);
         let rt = state.runtime();
         match grok_billing::fetch_usage(
@@ -310,9 +323,41 @@ pub(super) async fn health_tick_provider(
         }
     }
 
+    // Coding-plan quotas are free. A failed read keeps the provider in X
+    // rather than dropping it; the next tick retries.
+    if due.quota {
+        let upstream = balance_upstream(&cfg, &provider.id);
+        let rt = state.runtime();
+        match rt.env.get(&provider.api_key_env) {
+            Some(key) => match crate::quota::fetch_usage(&rt.http, &provider, &key).await {
+                Ok(windows) => {
+                    let tightest = windows
+                        .iter()
+                        .map(|window| window.remaining_fraction)
+                        .fold(1.0_f64, f64::min);
+                    let count = windows.len();
+                    state.note_provider_usage_windows(&provider.id, windows);
+                    plog_health(
+                        "quota_usage",
+                        &provider.id,
+                        &upstream,
+                        &format!("remaining_{:.0}pct_windows_{count}", tightest * 100.0),
+                    );
+                }
+                Err(err) => plog_health("quota_usage_failed", &provider.id, &upstream, &err),
+            },
+            None => plog_health(
+                "quota_usage_failed",
+                &provider.id,
+                &upstream,
+                &format!("missing {}", provider.api_key_env),
+            ),
+        }
+    }
+
     // DeepSeek balance is free. Refresh it for healthy providers too, so
     // selection can skip an exhausted account without waiting for a failure.
-    if due_balance {
+    if due.balance {
         match deepseek_balance(&state, &provider).await {
             Ok(balance) => {
                 state.note_provider_balance(&provider.id, &balance);
@@ -431,6 +476,7 @@ pub(super) async fn health_loop(state: AppState) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_balance: HashMap<String, Instant> = HashMap::new();
     let mut last_grok_usage: HashMap<String, Instant> = HashMap::new();
+    let mut last_quota_usage: HashMap<String, Instant> = HashMap::new();
     let mut grok_user_ids: HashMap<String, String> = HashMap::new();
     let mut catalog_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let mut archive_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
@@ -467,6 +513,14 @@ pub(super) async fn health_loop(state: AppState) {
             if due_grok {
                 last_grok_usage.insert(provider.id.clone(), Instant::now());
             }
+            let due_quota = poller == HealthPoller::SubscriptionQuota
+                && last_quota_usage
+                    .get(&provider.id)
+                    .map(|at| at.elapsed() >= SUBSCRIPTION_USAGE_INTERVAL)
+                    .unwrap_or(true);
+            if due_quota {
+                last_quota_usage.insert(provider.id.clone(), Instant::now());
+            }
             let due_balance = poller == HealthPoller::DeepSeekBalance
                 && last_balance
                     .get(&provider.id)
@@ -480,8 +534,11 @@ pub(super) async fn health_loop(state: AppState) {
                 state.clone(),
                 Arc::clone(&cfg),
                 provider.clone(),
-                due_grok,
-                due_balance,
+                DuePolls {
+                    grok: due_grok,
+                    balance: due_balance,
+                    quota: due_quota,
+                },
                 user_id,
                 PROBE_TIMEOUT,
             ));
