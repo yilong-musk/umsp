@@ -96,6 +96,16 @@ impl AttemptResult {
         }
     }
 
+    pub(super) fn is_success(&self) -> bool {
+        match self {
+            AttemptResult::Response(outcome) | AttemptResult::Failure(outcome) => {
+                (200..300).contains(&outcome.status)
+            }
+            AttemptResult::Stream(stream) => (200..300).contains(&stream.status),
+            _ => false,
+        }
+    }
+
     /// Ledger-style code for an upstream fault on this attempt, if any.
     ///
     /// `umsp_upstream_errors_total` counts every failed attempt — including the
@@ -421,6 +431,9 @@ pub(super) struct AttemptCursor {
     pub(super) exhausted: bool,
     /// Completions read and write the model pin. `count_tokens` does not.
     pub(super) use_pin: bool,
+    /// Stable conversation prefix; `None` for requests that must not steer
+    /// routing (for example `count_tokens`).
+    pub(super) conversation: Option<String>,
 }
 
 impl AttemptCursor {
@@ -437,6 +450,7 @@ impl AttemptCursor {
                 &self.excluded_providers,
                 &self.skipped,
                 self.use_pin,
+                self.conversation.as_deref(),
             );
             self.exhausted = self.planned.is_empty() && !candidates.is_empty();
             self.loaded = true;
@@ -523,7 +537,12 @@ pub(super) fn advance_route(
     let clears_pin = !matches!(result, AttemptResult::Untranslatable { .. });
     if provider_wide {
         if cursor.use_pin {
-            note_route_failure(state, model, &target.provider.id);
+            note_route_failure(
+                state,
+                model,
+                &target.provider.id,
+                cursor.conversation.as_deref(),
+            );
         }
         cursor.skip_provider(&target.provider.id);
         return true;
@@ -533,7 +552,12 @@ pub(super) fn advance_route(
         && clears_pin
         && !backend_remains(candidates, &target.provider.id, &cursor.skipped)
     {
-        note_route_failure(state, model, &target.provider.id);
+        note_route_failure(
+            state,
+            model,
+            &target.provider.id,
+            cursor.conversation.as_deref(),
+        );
     }
     true
 }
@@ -544,7 +568,15 @@ pub(super) fn note_route_success(state: &AppState, model: &str, provider: &str) 
     }
 }
 
-pub(super) fn note_route_failure(state: &AppState, model: &str, provider: &str) {
+pub(super) fn note_route_failure(
+    state: &AppState,
+    model: &str,
+    provider: &str,
+    conversation: Option<&str>,
+) {
+    if let Some(conversation) = conversation {
+        state.forget_conversation(conversation, provider);
+    }
     if state.forget_route(model, provider) {
         plog_route(
             "route_unpin",
@@ -600,6 +632,8 @@ where
     Fut: Future<Output = AttemptResult>,
 {
     let protocol_name = ctx.protocol.as_str();
+    let conversation =
+        crate::reasoning::conversation_key(ctx.client_name, ctx.model_id, ctx.payload);
     let mut cursor = AttemptCursor {
         excluded_providers: HashSet::new(),
         skipped: HashSet::new(),
@@ -608,14 +642,13 @@ where
         loaded: false,
         exhausted: false,
         use_pin: ctx.use_pin,
+        conversation: ctx.use_pin.then(|| conversation.clone()),
     };
     let mut fallbacks_used = 0u32;
     let mut previous_reason: Option<String> = None;
     let mut previous: Option<AttemptTarget> = None;
     let mut first_provider: Option<String> = None;
     let mut translation_error: Option<String> = None;
-    let conversation =
-        crate::reasoning::conversation_key(ctx.client_name, ctx.model_id, ctx.payload);
     let mut last: Option<(
         AttemptResult,
         AttemptTarget,
@@ -755,6 +788,14 @@ where
                     }
                 }
             }
+        }
+        if ctx.use_pin
+            && translation_error.is_none()
+            && result.is_success()
+            && !matches!(result, AttemptResult::Stream(_))
+        {
+            ctx.state
+                .note_conversation(&conversation, &target.provider.id);
         }
         previous_reason = Some(result.reason());
         let proceed = advance_route(

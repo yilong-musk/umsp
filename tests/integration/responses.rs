@@ -1,11 +1,136 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
 use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tower::ServiceExt;
 
+use umsp::config::{Backend, PROTOCOLS, Provider};
 use umsp::server::{AppState, build_router};
+use umsp::vendors::Billing;
 
 use crate::common::*;
+
+async fn start_failing_responses() -> (String, Arc<AtomicU64>) {
+    let hits = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": {"message": "boom"}})),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}/v1"), hits)
+}
+
+async fn affinity_gateway(dir: &std::path::Path) -> (Router, Recorder, Arc<AtomicU64>) {
+    let (upstream_a, rec_a) = start_upstream().await;
+    let (upstream_b, b_hits) = start_failing_responses().await;
+    let mut cfg = config(dir, upstream_a, 50 * 1024 * 1024);
+    cfg.providers[0].id = "a".into();
+    cfg.providers[0].billing = Some(Billing::Metered);
+    cfg.providers.push(Provider {
+        id: "b".into(),
+        vendor: Some("open-design".into()),
+        base_url: upstream_b,
+        anthropic_base_url: None,
+        responses_base_url: None,
+        api_key_env: "TEST_OD_KEY".into(),
+        auth: "api_key".into(),
+        billing: Some(Billing::Subscription),
+        protocols: PROTOCOLS
+            .iter()
+            .map(|protocol| (*protocol).to_string())
+            .collect(),
+        quirks: Some("opendesign".into()),
+    });
+    cfg.models[0].backends = vec![
+        Backend {
+            provider: "a".into(),
+            upstream: "upstream-model".into(),
+        },
+        Backend {
+            provider: "b".into(),
+            upstream: "upstream-model".into(),
+        },
+    ];
+    let state = AppState::new(cfg, env_file(dir)).unwrap();
+    (build_router(state), rec_a, b_hits)
+}
+
+#[tokio::test]
+async fn a_conversation_stays_on_the_provider_that_served_it() {
+    let dir = temp_dir("resp-conversation-affinity");
+    let (app, rec_a, b_hits) = affinity_gateway(&dir).await;
+
+    let mut body = responses_body(false);
+    body["instructions"] = json!("conversation affinity");
+    let first = app
+        .clone()
+        .oneshot(responses_post(body.clone(), "normal"))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = app.oneshot(responses_post(body, "normal")).await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+
+    assert_eq!(
+        b_hits.load(Ordering::SeqCst),
+        1,
+        "the second request must stay on A instead of trying the subscription B first"
+    );
+    assert_eq!(
+        rec_a.seen.lock().unwrap().len(),
+        2,
+        "both requests should reach A"
+    );
+}
+
+#[tokio::test]
+async fn a_clean_stream_records_conversation_affinity() {
+    let dir = temp_dir("resp-conversation-affinity-stream");
+    let (app, rec_a, b_hits) = affinity_gateway(&dir).await;
+
+    let mut stream_body = responses_body(true);
+    stream_body["instructions"] = json!("conversation affinity stream");
+    let first = app
+        .clone()
+        .oneshot(responses_post(stream_body.clone(), "sse"))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let _ = body_bytes(first).await;
+
+    let mut second_body = responses_body(false);
+    second_body["instructions"] = json!("conversation affinity stream");
+    let second = app
+        .oneshot(responses_post(second_body, "normal"))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+
+    assert_eq!(
+        b_hits.load(Ordering::SeqCst),
+        1,
+        "a clean stream must pin the conversation before the next request"
+    );
+    assert_eq!(rec_a.seen.lock().unwrap().len(), 2);
+}
 
 fn seal_body(stream: bool, instructions: &str) -> serde_json::Value {
     let mut body = responses_body(stream);
