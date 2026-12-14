@@ -218,6 +218,65 @@ async fn a_remembered_seal_is_stripped_before_the_next_request() {
     );
 }
 
+#[tokio::test]
+async fn a_claude_thinking_envelope_round_trips_through_a_responses_client() {
+    let dir = temp_dir("resp-claude-envelope");
+    let (upstream, rec) = start_upstream().await;
+    let mut cfg = config(&dir, upstream, 50 * 1024 * 1024);
+    cfg.providers[0].protocols = vec!["messages".into()];
+    let state = AppState::new(cfg, env_file(&dir)).unwrap();
+    let app = build_router(state);
+
+    let first = app
+        .clone()
+        .oneshot(responses_post(responses_body(false), "normal"))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let value = body_json(first).await;
+    let reasoning = value["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "reasoning")
+        .expect("the Messages thinking must become a Responses reasoning item")
+        .clone();
+    let envelope = reasoning["encrypted_content"].as_str().unwrap();
+    assert!(envelope.starts_with("umsp-claude1:"), "{envelope}");
+    assert_eq!(reasoning["summary"][0]["text"], "ponder");
+
+    let second = json!({
+        "model": "upstream-model",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+            reasoning,
+            {"type": "function_call", "call_id": "toolu_1", "name": "Bash", "arguments": "{\"command\":\"date\"}"},
+            {"type": "function_call_output", "call_id": "toolu_1", "output": "done"}
+        ]
+    });
+    let response = app.oneshot(responses_post(second, "normal")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let seen = rec.seen.lock().unwrap();
+    let messages = seen[1]["messages"].as_array().unwrap();
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    let blocks = assistant["content"].as_array().unwrap();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| { block["type"] == "thinking" && block["signature"] == "sig" })
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|block| { block["type"] == "redacted_thinking" && block["data"] == "opaque" })
+    );
+    assert!(blocks.iter().any(|block| block["type"] == "tool_use"));
+}
+
 // Responses
 #[tokio::test]
 async fn responses_non_stream_relays_body_verbatim_and_records_usage() {

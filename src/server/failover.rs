@@ -183,9 +183,28 @@ pub(super) fn prepare_attempt(
     target: &AttemptTarget,
     client_protocol: &str,
     client_name: &str,
+    conversation: Option<&str>,
 ) -> std::result::Result<(Value, Vec<String>), String> {
+    let hydrated = conversation.and_then(|conversation| {
+        if !crate::reasoning::has_carry(conversation, &target.provider.id) {
+            return None;
+        }
+        let mut body = base.clone();
+        crate::reasoning::hydrate_request(
+            &mut body,
+            client_protocol,
+            conversation,
+            &target.provider.id,
+        )
+        .then_some(body)
+    });
+    let carried = hydrated.is_some();
+    let base = hydrated.as_ref().unwrap_or(base);
     if target.upstream_protocol == client_protocol {
         let (mut payload, mut notes) = attempt_payload(base, target, client_protocol, client_name);
+        if carried {
+            notes.push("carried_reasoning".to_string());
+        }
         notes.extend(crate::reasoning::normalize(
             &mut payload,
             &target.provider,
@@ -209,6 +228,9 @@ pub(super) fn prepare_attempt(
         "translated:{client_protocol}->{}",
         target.upstream_protocol
     )];
+    if carried {
+        notes.push("carried_reasoning".to_string());
+    }
     notes.extend(translated.notes);
     let mut body = translated.body;
     if let Some(obj) = body.as_object_mut() {
@@ -672,91 +694,99 @@ where
         on_attempt(&target, fallbacks_used);
         first_provider.get_or_insert_with(|| target.provider.id.clone());
 
-        let (mut result, inflight, attempt_quirks) =
-            match prepare_attempt(ctx.payload, &target, protocol_name, ctx.client_name) {
-                Err(message) => (AttemptResult::Untranslatable { message }, None, Vec::new()),
-                Ok((mut attempt_body, mut attempt_quirks)) => {
-                    attempt_quirks.splice(0..0, ctx.request_quirks.iter().cloned());
-                    attempt_quirks.extend(crate::reasoning::strip_refused(
-                        &mut attempt_body,
-                        &conversation,
-                        &target.provider.id,
-                    ));
-                    if target.upstream_protocol == "pi" {
-                        // `stream_options` is a Chat-only request field; the Pi
-                        // translation drops it, so do not claim it was injected.
-                        attempt_quirks.retain(|quirk| {
-                            !matches!(
-                                quirk.as_str(),
-                                "injected_include_usage" | "forced_include_usage"
-                            )
-                        });
-                    }
-                    let attempt_headers = headers_for_attempt(
-                        ctx.client_headers,
-                        protocol_name,
-                        &target.upstream_protocol,
-                    );
-                    let admission = ctx.state.circuits().admit(&target.provider.id);
-                    // A granted half-open probe owns the single probe slot until
-                    // this attempt records a result; a cancelled request
-                    // releases it on drop so the circuit stays half_open.
-                    let _probe = match &admission {
-                        Admission::Probe(guard) => Some(guard),
-                        _ => None,
-                    };
-                    // In-flight gauge: travels with a live stream into the pump,
-                    // or drops when replaced / when the buffered call returns.
-                    let inflight = ctx.state.metrics().inflight(&target.provider.id);
-                    let probe_gen = _probe.map(|guard| guard.generation());
-                    let mut result = match &admission {
-                        Admission::Reject => AttemptResult::CircuitOpen {
-                            reason: ctx.state.circuits().view(&target.provider.id).reason,
-                        },
-                        Admission::Allow | Admission::Probe(_) => {
-                            send(
-                                target.clone(),
-                                attempt_body,
-                                attempt_headers.clone(),
-                                probe_gen,
-                            )
-                            .await
-                        }
-                    };
-                    // A Responses provider may reject another vendor's opaque
-                    // seal before any byte reaches the client. Retry this same
-                    // target once without those seals, then remember which
-                    // seals it refused for the rest of the conversation.
-                    let refused = result
-                        .client_error_body()
-                        .is_some_and(crate::reasoning::is_foreign_seal_error);
-                    if refused {
-                        if let Some(code) = result.upstream_fault() {
-                            ctx.state
-                                .metrics()
-                                .note_upstream_error(&target.provider.id, &code);
-                        }
-                        if let Ok((mut retry_body, mut retry_notes)) =
-                            prepare_attempt(ctx.payload, &target, protocol_name, ctx.client_name)
-                        {
-                            let seals = crate::reasoning::collect_seals(&retry_body);
-                            if crate::reasoning::strip_seals(&mut retry_body, &seals) {
-                                crate::reasoning::remember_refused(
-                                    &conversation,
-                                    &target.provider.id,
-                                    &seals,
-                                );
-                                retry_notes.push("reasoning_retry:foreign_seal".to_string());
-                                result =
-                                    send(target.clone(), retry_body, attempt_headers, probe_gen)
-                                        .await;
-                                attempt_quirks.extend(retry_notes);
-                            }
-                        }
-                    }
-                    (result, Some(inflight), attempt_quirks)
+        let (mut result, inflight, attempt_quirks) = match prepare_attempt(
+            ctx.payload,
+            &target,
+            protocol_name,
+            ctx.client_name,
+            cursor.conversation.as_deref(),
+        ) {
+            Err(message) => (AttemptResult::Untranslatable { message }, None, Vec::new()),
+            Ok((mut attempt_body, mut attempt_quirks)) => {
+                attempt_quirks.splice(0..0, ctx.request_quirks.iter().cloned());
+                attempt_quirks.extend(crate::reasoning::strip_refused(
+                    &mut attempt_body,
+                    &conversation,
+                    &target.provider.id,
+                ));
+                if target.upstream_protocol == "pi" {
+                    // `stream_options` is a Chat-only request field; the Pi
+                    // translation drops it, so do not claim it was injected.
+                    attempt_quirks.retain(|quirk| {
+                        !matches!(
+                            quirk.as_str(),
+                            "injected_include_usage" | "forced_include_usage"
+                        )
+                    });
                 }
-            };
+                let attempt_headers = headers_for_attempt(
+                    ctx.client_headers,
+                    protocol_name,
+                    &target.upstream_protocol,
+                );
+                let admission = ctx.state.circuits().admit(&target.provider.id);
+                // A granted half-open probe owns the single probe slot until
+                // this attempt records a result; a cancelled request
+                // releases it on drop so the circuit stays half_open.
+                let _probe = match &admission {
+                    Admission::Probe(guard) => Some(guard),
+                    _ => None,
+                };
+                // In-flight gauge: travels with a live stream into the pump,
+                // or drops when replaced / when the buffered call returns.
+                let inflight = ctx.state.metrics().inflight(&target.provider.id);
+                let probe_gen = _probe.map(|guard| guard.generation());
+                let mut result = match &admission {
+                    Admission::Reject => AttemptResult::CircuitOpen {
+                        reason: ctx.state.circuits().view(&target.provider.id).reason,
+                    },
+                    Admission::Allow | Admission::Probe(_) => {
+                        send(
+                            target.clone(),
+                            attempt_body,
+                            attempt_headers.clone(),
+                            probe_gen,
+                        )
+                        .await
+                    }
+                };
+                // A Responses provider may reject another vendor's opaque
+                // seal before any byte reaches the client. Retry this same
+                // target once without those seals, then remember which
+                // seals it refused for the rest of the conversation.
+                let refused = result
+                    .client_error_body()
+                    .is_some_and(crate::reasoning::is_foreign_seal_error);
+                if refused {
+                    if let Some(code) = result.upstream_fault() {
+                        ctx.state
+                            .metrics()
+                            .note_upstream_error(&target.provider.id, &code);
+                    }
+                    if let Ok((mut retry_body, mut retry_notes)) = prepare_attempt(
+                        ctx.payload,
+                        &target,
+                        protocol_name,
+                        ctx.client_name,
+                        cursor.conversation.as_deref(),
+                    ) {
+                        let seals = crate::reasoning::collect_seals(&retry_body);
+                        if crate::reasoning::strip_seals(&mut retry_body, &seals) {
+                            crate::reasoning::remember_refused(
+                                &conversation,
+                                &target.provider.id,
+                                &seals,
+                            );
+                            retry_notes.push("reasoning_retry:foreign_seal".to_string());
+                            result =
+                                send(target.clone(), retry_body, attempt_headers, probe_gen).await;
+                            attempt_quirks.extend(retry_notes);
+                        }
+                    }
+                }
+                (result, Some(inflight), attempt_quirks)
+            }
+        };
 
         if let Some(code) = result.upstream_fault() {
             ctx.state
@@ -927,6 +957,7 @@ mod tests {
             &target(provider("deepseek", "deepseek", Some("deepseek"))),
             "responses",
             "tester",
+            None,
         )
         .unwrap();
         assert!(
@@ -961,6 +992,7 @@ mod tests {
             &target(provider("open-design", "open-design", Some("opendesign"))),
             "responses",
             "tester",
+            None,
         )
         .unwrap();
         assert!(!notes.iter().any(|note| note.starts_with("reasoning_")));

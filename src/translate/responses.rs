@@ -6,8 +6,8 @@ use crate::usage::Usage;
 
 use super::Proto;
 use super::canon::{
-    CanonRequest, CanonResponse, Part, ToolCall, ToolChoice, ToolDef, Turn, json_string,
-    map_finish, named_choice, normalize_schema, parts_of, push_text, text_of,
+    CanonRequest, CanonResponse, Part, ThinkingBlock, ToolCall, ToolChoice, ToolDef, Turn,
+    json_string, map_finish, named_choice, normalize_schema, parts_of, push_text, text_of,
 };
 
 pub(super) fn parse_request(
@@ -94,6 +94,7 @@ pub(super) fn emit_request(
         obj.insert("tool_choice".into(), responses_tool_choice(choice));
     }
     let mut input = Vec::new();
+    let mut reasoning_index = 0usize;
     for turn in &canon.turns {
         match turn {
             Turn::User { parts } => input.push(json!({
@@ -102,6 +103,26 @@ pub(super) fn emit_request(
                 "content": responses_content(parts, true),
             })),
             Turn::Assistant { parts, calls } => {
+                for part in parts {
+                    match part {
+                        Part::Thinking {
+                            text,
+                            signature: _,
+                            redacted: false,
+                        } if !text.is_empty() => {
+                            input.push(json!({
+                                "type": "reasoning",
+                                "id": format!("rs_translated_{reasoning_index}"),
+                                "summary": [{"type": "summary_text", "text": text}],
+                            }));
+                            reasoning_index += 1;
+                        }
+                        Part::Thinking { .. } => {
+                            notes.push("dropped_thinking".into());
+                        }
+                        _ => {}
+                    }
+                }
                 let content = responses_content(parts, false);
                 let has_blocks = content.as_array().is_some_and(|blocks| !blocks.is_empty());
                 if has_blocks {
@@ -112,12 +133,6 @@ pub(super) fn emit_request(
                     }));
                 } else if parts.iter().any(|part| matches!(part, Part::ImageUrl(_))) {
                     notes.push("dropped_assistant_image".into());
-                }
-                if parts
-                    .iter()
-                    .any(|part| matches!(part, Part::Thinking { .. }))
-                {
-                    notes.push("dropped_thinking".into());
                 }
                 for call in calls {
                     input.push(json!({
@@ -158,10 +173,9 @@ pub(super) fn emit_request(
     obj.insert("input".into(), Value::Array(input));
 }
 
-pub(super) fn parse_response(
-    obj: &Map<String, Value>,
-) -> Result<(String, Vec<ToolCall>, &'static str), String> {
+pub(super) fn parse_response(obj: &Map<String, Value>) -> Result<super::ParsedResponse, String> {
     let mut text = String::new();
+    let mut thinking = Vec::new();
     let mut calls = Vec::new();
     if let Some(items) = obj.get("output").and_then(Value::as_array) {
         for item in items {
@@ -185,6 +199,22 @@ pub(super) fn parse_response(
                     thought_signature: None,
                     namespace: None,
                 }),
+                Some("reasoning") => {
+                    if let Some(envelope) = item.get("encrypted_content").and_then(Value::as_str) {
+                        if let Some(blocks) = super::decode_claude_envelope(envelope) {
+                            thinking.extend(blocks);
+                            continue;
+                        }
+                    }
+                    let summary = text_of(item.get("summary"));
+                    if !summary.is_empty() {
+                        thinking.push(ThinkingBlock {
+                            text: summary,
+                            signature: None,
+                            redacted: false,
+                        });
+                    }
+                }
                 Some("message") | Some("output_text") | None => {
                     let piece = text_of(item.get("content").or_else(|| item.get("text")));
                     if !piece.is_empty() {
@@ -213,10 +243,14 @@ pub(super) fn parse_response(
         },
         _ => map_finish("stop", !calls.is_empty()),
     };
-    Ok((text, calls, finish))
+    Ok((text, thinking, calls, finish))
 }
 
-pub(super) fn emit_response(canon: &CanonResponse, model_id: &str) -> Value {
+pub(super) fn emit_response(
+    canon: &CanonResponse,
+    model_id: &str,
+    allow_claude_envelope: bool,
+) -> Value {
     let mut output = Vec::new();
     let reasoning = canon
         .thinking
@@ -225,12 +259,24 @@ pub(super) fn emit_response(canon: &CanonResponse, model_id: &str) -> Value {
         .map(|block| block.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    if !reasoning.is_empty() {
-        output.push(json!({
+    let envelope = allow_claude_envelope
+        .then(|| super::claude_envelope(&canon.thinking))
+        .flatten();
+    if !reasoning.is_empty() || envelope.is_some() {
+        let summary = if reasoning.is_empty() {
+            Vec::new()
+        } else {
+            vec![json!({"type": "summary_text", "text": reasoning})]
+        };
+        let mut item = json!({
             "type": "reasoning",
             "id": format!("rs_{}", canon.id),
-            "summary": [{"type": "summary_text", "text": reasoning}],
-        }));
+            "summary": summary,
+        });
+        if let Some(envelope) = envelope {
+            item["encrypted_content"] = json!(envelope);
+        }
+        output.push(item);
     }
     if !canon.text.is_empty() || canon.calls.is_empty() {
         output.push(json!({
@@ -338,6 +384,23 @@ fn parse_responses_item(item: &Value, canon: &mut CanonRequest) {
             is_error: obj.get("is_error").and_then(Value::as_bool) == Some(true),
             images: Vec::new(),
         }),
+        Some("reasoning") => {
+            let parts = reasoning_parts(obj);
+            if parts.is_empty() {
+                return;
+            }
+            if let Some(Turn::Assistant {
+                parts: assistant, ..
+            }) = canon.turns.last_mut()
+            {
+                assistant.splice(0..0, parts);
+            } else {
+                canon.turns.push(Turn::Assistant {
+                    parts,
+                    calls: Vec::new(),
+                });
+            }
+        }
         Some("message") | None => {
             let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
             match role {
@@ -354,6 +417,31 @@ fn parse_responses_item(item: &Value, canon: &mut CanonRequest) {
             }
         }
         _ => {}
+    }
+}
+
+fn reasoning_parts(obj: &Map<String, Value>) -> Vec<Part> {
+    if let Some(envelope) = obj.get("encrypted_content").and_then(Value::as_str) {
+        if let Some(blocks) = super::decode_claude_envelope(envelope) {
+            return blocks
+                .into_iter()
+                .map(|block| Part::Thinking {
+                    text: block.text,
+                    signature: block.signature,
+                    redacted: block.redacted,
+                })
+                .collect();
+        }
+    }
+    let summary = text_of(obj.get("summary"));
+    if summary.is_empty() {
+        Vec::new()
+    } else {
+        vec![Part::Thinking {
+            text: summary,
+            signature: None,
+            redacted: false,
+        }]
     }
 }
 

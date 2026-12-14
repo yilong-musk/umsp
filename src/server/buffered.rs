@@ -332,6 +332,17 @@ pub(super) async fn proxy_non_stream(
             }
             state.finish_request(&record);
 
+            if outcome.status < 400 && !count_tokens {
+                let conversation =
+                    crate::reasoning::conversation_key(&client.name, &model.id, &payload);
+                crate::reasoning::remember_carry_from_response(
+                    protocol,
+                    &outcome.body,
+                    &conversation,
+                    &target.provider.id,
+                );
+            }
+
             if outcome.status >= 400 {
                 return upstream_failure_response(
                     protocol,
