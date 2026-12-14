@@ -9,6 +9,121 @@ use umsp::server::{AppState, build_router};
 
 use crate::common::*;
 
+#[tokio::test]
+async fn chat_reasoning_is_carried_across_a_tool_call_when_the_client_drops_it() {
+    let dir = temp_dir("chat-reasoning-carry");
+    let (upstream, rec) = start_upstream().await;
+    let mut cfg = config(&dir, upstream, 50 * 1024 * 1024);
+    cfg.providers[0].protocols = vec!["responses".into()];
+    let state = AppState::new(cfg, env_file(&dir)).unwrap();
+    let app = build_router(state);
+
+    let first = json!({
+        "model": "upstream-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "max_tokens": 20
+    });
+    let response = app
+        .clone()
+        .oneshot(post_body(first, "reasoning_tool"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = body_json(response).await;
+    let message = &value["choices"][0]["message"];
+    assert_eq!(message["reasoning_content"], "think");
+    assert_eq!(message["tool_calls"][0]["id"], "call_rt");
+
+    // The client drops reasoning_content and only echoes the tool call id.
+    let second = json!({
+        "model": "upstream-model",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_rt", "type": "function",
+                "function": {"name": "f", "arguments": "{}"}
+            }]},
+            {"role": "tool", "tool_call_id": "call_rt", "content": "ok"}
+        ],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "max_tokens": 20
+    });
+    let response = app.oneshot(post_body(second, "normal")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let seen = rec.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let input = seen[1]["input"].as_array().unwrap();
+    let reasoning = input
+        .iter()
+        .find(|item| item["type"] == "reasoning")
+        .expect("the carried reasoning must be emitted before the function call");
+    assert_eq!(reasoning["summary"][0]["text"], "think");
+    assert!(
+        input
+            .iter()
+            .any(|item| item["type"] == "function_call" && item["call_id"] == "call_rt")
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_reasoning_is_carried_across_a_tool_call() {
+    let dir = temp_dir("chat-reasoning-carry-stream");
+    let (upstream, rec) = start_upstream().await;
+    let mut cfg = config(&dir, upstream, 50 * 1024 * 1024);
+    cfg.providers[0].protocols = vec!["responses".into()];
+    let state = AppState::new(cfg, env_file(&dir)).unwrap();
+    let app = build_router(state);
+
+    let first = json!({
+        "model": "upstream-model",
+        "messages": [
+            {"role": "system", "content": "stream carry"},
+            {"role": "user", "content": "hi"}
+        ],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "max_tokens": 20,
+        "stream": true
+    });
+    let response = app
+        .clone()
+        .oneshot(post_body(first, "reasoning_tool_sse"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(body.contains("reasoning_content"), "{body}");
+    assert!(body.contains("call_rt"), "{body}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let second = json!({
+        "model": "upstream-model",
+        "messages": [
+            {"role": "system", "content": "stream carry"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_rt", "type": "function",
+                "function": {"name": "f", "arguments": "{}"}
+            }]},
+            {"role": "tool", "tool_call_id": "call_rt", "content": "ok"}
+        ],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "max_tokens": 20
+    });
+    let response = app.oneshot(post_body(second, "normal")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let seen = rec.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let input = seen[1]["input"].as_array().unwrap();
+    let reasoning = input
+        .iter()
+        .find(|item| item["type"] == "reasoning")
+        .expect("the streamed reasoning must be carried into the next request");
+    assert_eq!(reasoning["summary"][0]["text"], "think");
+}
+
 // Tests
 #[tokio::test]
 async fn chat_proxy_applies_od_quirks_and_counts_usage() {

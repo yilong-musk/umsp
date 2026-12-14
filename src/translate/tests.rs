@@ -1398,6 +1398,80 @@ fn chat_reasoning_becomes_pi_thinking() {
 }
 
 #[test]
+fn messages_thinking_round_trips_through_a_responses_client() {
+    let raw = serde_json::to_vec(&json!({
+        "id": "msg_claude",
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "plan the tool call", "signature": "sig-claude"},
+            {"type": "text", "text": "done"}
+        ],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 2}
+    }))
+    .unwrap();
+    let responses = translate_response(&raw, "messages", "responses", "logical").unwrap();
+    let value: Value = serde_json::from_slice(&responses).unwrap();
+    let reasoning = value["output"][0].clone();
+    assert_eq!(reasoning["type"], "reasoning");
+    assert_eq!(reasoning["summary"][0]["text"], "plan the tool call");
+    let envelope = reasoning["encrypted_content"].as_str().unwrap();
+    assert!(envelope.starts_with(CLAUDE_ENVELOPE_PREFIX), "{envelope}");
+
+    let request = json!({
+        "model": "logical",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+            reasoning,
+            {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+        ]
+    });
+    let translated = translate_request(&request, "responses", "messages").unwrap();
+    let blocks = translated.body["messages"][1]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(blocks[0]["type"], "thinking");
+    assert_eq!(blocks[0]["thinking"], "plan the tool call");
+    assert_eq!(blocks[0]["signature"], "sig-claude");
+    assert_eq!(blocks[1]["type"], "tool_use");
+}
+
+#[test]
+fn messages_stream_thinking_carries_a_claude_envelope() {
+    let raw = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_claude\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-claude\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let mut bridge = StreamBridge::new("messages", "responses", "logical", true).unwrap();
+    let mut out = Vec::new();
+    bridge.push(raw.as_bytes(), &mut out);
+    bridge.finish(&mut out);
+    let body = String::from_utf8(out).unwrap();
+    assert!(body.contains(CLAUDE_ENVELOPE_PREFIX), "{body}");
+    assert!(body.contains("\"encrypted_content\""), "{body}");
+}
+
+#[test]
 fn pi_response_to_messages_keeps_thinking() {
     let raw = concat!(
         "data: {\"type\":\"thinking_start\",\"contentIndex\":0}\n\n",

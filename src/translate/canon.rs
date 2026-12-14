@@ -149,7 +149,7 @@ pub(super) fn text_of(value: Option<&Value>) -> String {
             .filter_map(|part| match part {
                 Value::String(text) => Some(text.clone()),
                 Value::Object(obj) => match obj.get("type").and_then(Value::as_str) {
-                    Some("text" | "output_text" | "input_text") => {
+                    Some("text" | "output_text" | "input_text" | "summary_text") => {
                         obj.get("text").and_then(Value::as_str).map(str::to_string)
                     }
                     _ => None,

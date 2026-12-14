@@ -634,6 +634,74 @@ impl PumpObserver {
     }
 }
 
+/// Collect enough of a Chat SSE stream to remember the assistant reasoning by
+/// tool call id. The client may drop `reasoning_content`, so the next request
+/// only carries the ids.
+#[derive(Default)]
+struct ChatCarry {
+    line: String,
+    text: String,
+    calls: Vec<String>,
+}
+
+impl ChatCarry {
+    fn push(&mut self, bytes: &[u8]) {
+        self.line.push_str(&String::from_utf8_lossy(bytes));
+        while let Some(index) = self.line.find('\n') {
+            let mut line = self.line[..index].to_string();
+            self.line.drain(..=index);
+            if line.ends_with('\r') {
+                line.pop();
+            }
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+                continue;
+            };
+            let Some(choice) = value
+                .get("choices")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|choices| choices.first())
+            else {
+                continue;
+            };
+            for key in ["delta", "message"] {
+                let Some(message) = choice.get(key) else {
+                    continue;
+                };
+                if let Some(text) = message
+                    .get("reasoning_content")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    self.text.push_str(text);
+                }
+                for call in message
+                    .get("tool_calls")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(id) = call.get("id").and_then(serde_json::Value::as_str) {
+                        if !self.calls.iter().any(|known| known == id) {
+                            self.calls.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn remember(self, conversation: &str, provider: &str) {
+        if !self.text.is_empty() && !self.calls.is_empty() {
+            crate::reasoning::remember_carry_text(conversation, provider, &self.calls, &self.text);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn pump_stream(
     state: AppState,
@@ -658,6 +726,7 @@ pub(super) async fn pump_stream(
         None => PumpObserver::Native(protocol.observer()),
     };
     let keepalive_frame = observer.keepalive();
+    let mut carry = matches!(protocol, StreamProtocol::Chat).then(ChatCarry::default);
     let mut bytes_out: u64 = 0;
     let mut upstream_error: Option<&'static str> = None;
     let mut disconnected = false;
@@ -700,6 +769,9 @@ pub(super) async fn pump_stream(
                         }
                         let finished = observer.done();
                         let len = out.len() as u64;
+                        if let Some(carry) = &mut carry {
+                            carry.push(&out);
+                        }
                         if !out.is_empty() && tx.send(Ok(Bytes::from(out))).await.is_err() {
                             disconnected = true;
                             break;
@@ -726,6 +798,9 @@ pub(super) async fn pump_stream(
         observer.finish(&mut tail);
         if !tail.is_empty() {
             let len = tail.len() as u64;
+            if let Some(carry) = &mut carry {
+                carry.push(&tail);
+            }
             match tokio::time::timeout(Duration::from_secs(5), tx.send(Ok(Bytes::from(tail)))).await
             {
                 Ok(Ok(())) => bytes_out += len,
@@ -807,6 +882,9 @@ pub(super) async fn pump_stream(
                     );
                 }
                 state.note_conversation(&conversation, &provider_id);
+                if let Some(carry) = carry.take() {
+                    carry.remember(&conversation, &provider_id);
+                }
             }
         }
     }

@@ -7,9 +7,27 @@ use crate::usage::Usage;
 
 use super::Proto;
 use super::canon::{
-    CanonRequest, CanonResponse, Part, ToolCall, ToolChoice, ToolDef, Turn, json_string,
-    map_finish, named_choice, normalize_schema, parts_of, push_text, stop_list, text_of,
+    CanonRequest, CanonResponse, Part, ThinkingBlock, ToolCall, ToolChoice, ToolDef, Turn,
+    json_string, map_finish, named_choice, normalize_schema, parts_of, push_text, stop_list,
+    text_of,
 };
+
+fn chat_assistant_parts(message: &Map<String, Value>) -> Vec<Part> {
+    let mut parts = Vec::new();
+    if let Some(text) = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        parts.push(Part::Thinking {
+            text: text.to_string(),
+            signature: None,
+            redacted: false,
+        });
+    }
+    parts.extend(parts_of(message.get("content"), Proto::Chat));
+    parts
+}
 
 pub(super) fn parse_request(
     obj: &Map<String, Value>,
@@ -51,7 +69,7 @@ pub(super) fn parse_request(
                 parts: parts_of(message.get("content"), Proto::Chat),
             }),
             "assistant" => canon.turns.push(Turn::Assistant {
-                parts: parts_of(message.get("content"), Proto::Chat),
+                parts: chat_assistant_parts(message),
                 calls: parse_chat_calls(message.get("tool_calls")),
             }),
             "tool" => {
@@ -127,15 +145,29 @@ pub(super) fn emit_request(
                 if parts.iter().any(|part| matches!(part, Part::ImageUrl(_))) {
                     notes.push("dropped_assistant_image".into());
                 }
-                if parts
+                let reasoning = parts
                     .iter()
-                    .any(|part| matches!(part, Part::Thinking { .. }))
-                {
-                    notes.push("dropped_thinking".into());
-                }
+                    .filter_map(|part| match part {
+                        Part::Thinking {
+                            text,
+                            signature,
+                            redacted,
+                        } if !redacted && !text.is_empty() => {
+                            if signature.is_some() {
+                                notes.push("dropped_thinking_signature".into());
+                            }
+                            Some(text.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 let mut message = Map::new();
                 message.insert("role".into(), json!("assistant"));
                 message.insert("content".into(), chat_assistant_content(parts));
+                if !reasoning.is_empty() {
+                    message.insert("reasoning_content".into(), json!(reasoning));
+                }
                 if !calls.is_empty() {
                     message.insert(
                         "tool_calls".into(),
@@ -174,18 +206,30 @@ pub(super) fn emit_request(
     obj.insert("messages".into(), Value::Array(messages));
 }
 
-pub(super) fn parse_response(obj: &Map<String, Value>) -> (String, Vec<ToolCall>, &'static str) {
+pub(super) fn parse_response(obj: &Map<String, Value>) -> super::ParsedResponse {
     let choice = obj
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|choices| choices.first())
         .and_then(Value::as_object);
     let Some(choice) = choice else {
-        return (String::new(), Vec::new(), "stop");
+        return (String::new(), Vec::new(), Vec::new(), "stop");
     };
     let message = choice.get("message").and_then(Value::as_object);
     let text = message
         .map(|message| text_of(message.get("content")))
+        .unwrap_or_default();
+    let thinking = message
+        .and_then(|message| message.get("reasoning_content"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            vec![ThinkingBlock {
+                text: text.to_string(),
+                signature: None,
+                redacted: false,
+            }]
+        })
         .unwrap_or_default();
     let calls = message
         .map(|message| parse_chat_calls(message.get("tool_calls")))
@@ -197,7 +241,7 @@ pub(super) fn parse_response(obj: &Map<String, Value>) -> (String, Vec<ToolCall>
             .unwrap_or("stop"),
         !calls.is_empty(),
     );
-    (text, calls, finish)
+    (text, thinking, calls, finish)
 }
 
 pub(super) fn emit_response(canon: &CanonResponse, model_id: &str) -> Value {

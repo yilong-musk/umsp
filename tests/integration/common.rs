@@ -383,6 +383,16 @@ pub(crate) const RESPONSES_SSE_WITH_EVENTS: &str = concat!(
     "data: [DONE]\n\n",
 );
 
+pub(crate) const RESPONSES_SSE_REASONING_TOOL: &str = concat!(
+    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_rt\"}}\n\n",
+    "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"think\"}\n\n",
+    "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_rt\",\"name\":\"f\",\"arguments\":\"\"}}\n\n",
+    "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n",
+    "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_rt\",\"name\":\"f\",\"arguments\":\"{}\"}}\n\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\n\n",
+    "data: [DONE]\n\n",
+);
+
 pub(crate) async fn sse_responses_error_response() -> axum::response::Response {
     // One good event, then the upstream connection dies.
     let stream = futures_util::stream::unfold(0u8, |i| async move {
@@ -452,6 +462,29 @@ pub(crate) async fn fake_responses(
     }
     if mode == "seal400" && body.get("stream").and_then(Value::as_bool) == Some(true) {
         return sse_response(split_pieces(RESPONSES_SSE_DATA_ONLY, &[0.5])).await;
+    }
+    if mode == "reasoning_tool_sse" {
+        return sse_response(split_pieces(RESPONSES_SSE_REASONING_TOOL, &[0.42])).await;
+    }
+    if mode == "reasoning_tool" {
+        return Json(json!({
+            "id": "resp_reasoning_tool",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rs_1",
+                 "summary": [{"type": "summary_text", "text": "think"}]},
+                {"type": "function_call", "id": "fc_1", "call_id": "call_rt",
+                 "name": "f", "arguments": "{}"}
+            ],
+            "usage": {
+                "input_tokens": 3,
+                "output_tokens": 4,
+                "total_tokens": 7,
+                "output_tokens_details": {"reasoning_tokens": 2}
+            }
+        }))
+        .into_response();
     }
     match mode.as_str() {
         "sse" => {

@@ -68,7 +68,7 @@ impl StreamBridge {
         Ok(Self {
             framer: EventFramer::new(MAX_EVENT_BYTES),
             decoder: StreamDecoder::new(from),
-            encoder: StreamEncoder::new(to, model_id, emit_event_lines),
+            encoder: StreamEncoder::new(from, to, model_id, emit_event_lines),
         })
     }
 
@@ -194,6 +194,8 @@ struct StreamDecoder {
     /// Tracks whether Responses already emitted text deltas so `.done`
     /// fallbacks do not duplicate streamed text.
     responses_text_seen: bool,
+    /// Tracks whether a Responses reasoning summary streamed any delta.
+    responses_thinking_seen: bool,
     /// Active Responses function call `(call_id, streamed_arguments)` used to
     /// emit only the missing suffix on `response.output_item.done`.
     responses_open_tool: Option<(String, String)>,
@@ -222,6 +224,7 @@ impl StreamDecoder {
             pending_tools: BTreeMap::new(),
             next_tool_seq: 0,
             responses_text_seen: false,
+            responses_thinking_seen: false,
             responses_open_tool: None,
             messages_open_tool_index: None,
             messages_thinking_index: None,
@@ -434,6 +437,7 @@ impl StreamDecoder {
                     .and_then(Value::as_str)
                     .filter(|d| !d.is_empty())
                 {
+                    self.responses_thinking_seen = true;
                     out.push(StreamEvent::ThinkingDelta(delta.to_string()));
                 }
             }
@@ -556,6 +560,24 @@ impl StreamDecoder {
                     }
                     out.push(StreamEvent::ToolEnd);
                 }
+            }
+            Some("reasoning") => {
+                if !self.responses_thinking_seen {
+                    let summary = text_of(item.get("summary"));
+                    if !summary.is_empty() {
+                        out.push(StreamEvent::ThinkingDelta(summary));
+                    }
+                }
+                let signature = item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .and_then(super::decode_claude_envelope)
+                    .and_then(|blocks| blocks.into_iter().find_map(|block| block.signature));
+                out.push(StreamEvent::ThinkingEnd {
+                    content: String::new(),
+                    signature,
+                });
+                self.responses_thinking_seen = false;
             }
             _ => {}
         }
@@ -931,10 +953,13 @@ enum TargetEncoder {
 }
 
 impl StreamEncoder {
-    fn new(to: Proto, model_id: &str, emit_event_lines: bool) -> Self {
+    fn new(from: Proto, to: Proto, model_id: &str, emit_event_lines: bool) -> Self {
         let target = match to {
             Proto::Chat => TargetEncoder::Chat(ChatEncoder::default()),
-            Proto::Responses => TargetEncoder::Responses(ResponsesEncoder::new(emit_event_lines)),
+            Proto::Responses => TargetEncoder::Responses(ResponsesEncoder::new(
+                emit_event_lines,
+                from == Proto::Messages,
+            )),
             Proto::Messages => TargetEncoder::Messages(MessagesEncoder::default()),
             Proto::Pi => TargetEncoder::Pi(PiEncoder::default()),
         };
@@ -995,7 +1020,9 @@ impl StreamEncoder {
                     TargetEncoder::Messages(enc) => {
                         enc.end_thinking(&self.common, &content, &signature, out)
                     }
-                    TargetEncoder::Responses(enc) => enc.close_reasoning(&content, out),
+                    TargetEncoder::Responses(enc) => {
+                        enc.close_reasoning(&content, signature.as_deref(), out)
+                    }
                     TargetEncoder::Chat(_) => {}
                 }
                 self.common.saw_output = true;
@@ -1867,6 +1894,7 @@ impl MessagesEncoder {
 // Responses target encoder
 struct ResponsesEncoder {
     emit_event_lines: bool,
+    allow_claude_envelope: bool,
     started: bool,
     seq: u64,
     reasoning_open: bool,
@@ -1955,7 +1983,7 @@ impl ResponsesEncoder {
         );
     }
 
-    fn close_reasoning(&mut self, content: &str, out: &mut Vec<u8>) {
+    fn close_reasoning(&mut self, content: &str, signature: Option<&str>, out: &mut Vec<u8>) {
         if !self.reasoning_open {
             return;
         }
@@ -1977,11 +2005,21 @@ impl ResponsesEncoder {
             }),
             out,
         );
-        let item = json!({
+        let mut item = json!({
             "type": "reasoning",
             "id": self.reasoning_item_id,
             "summary": [{"type": "summary_text", "text": text}],
         });
+        if let Some(signature) = signature.filter(|_| self.allow_claude_envelope) {
+            let blocks = [crate::translate::canon::ThinkingBlock {
+                text: text.clone(),
+                signature: Some(signature.to_string()),
+                redacted: false,
+            }];
+            if let Some(envelope) = super::claude_envelope(&blocks) {
+                item["encrypted_content"] = json!(envelope);
+            }
+        }
         self.write_value_event(
             "response.output_item.done",
             json!({
@@ -1995,9 +2033,10 @@ impl ResponsesEncoder {
         self.output_index += 1;
     }
 
-    fn new(emit_event_lines: bool) -> Self {
+    fn new(emit_event_lines: bool, allow_claude_envelope: bool) -> Self {
         Self {
             emit_event_lines,
+            allow_claude_envelope,
             started: false,
             seq: 0,
             reasoning_open: false,
@@ -2033,7 +2072,7 @@ impl ResponsesEncoder {
 
     fn emit_text(&mut self, common: &EncoderCommon, text: &str, out: &mut Vec<u8>) {
         self.ensure_started(common, out);
-        self.close_reasoning("", out);
+        self.close_reasoning("", None, out);
         self.close_tool(out);
         if !self.text_open {
             self.text_open = true;
@@ -2089,7 +2128,7 @@ impl ResponsesEncoder {
 
     fn begin_tool(&mut self, common: &EncoderCommon, id: &str, name: &str, out: &mut Vec<u8>) {
         self.ensure_started(common, out);
-        self.close_reasoning("", out);
+        self.close_reasoning("", None, out);
         self.close_text(out);
         self.close_tool(out);
         self.tool_id = id.to_string();
@@ -2217,7 +2256,7 @@ impl ResponsesEncoder {
 
     fn emit_terminal(&mut self, common: &EncoderCommon, out: &mut Vec<u8>) {
         self.ensure_started(common, out);
-        self.close_reasoning("", out);
+        self.close_reasoning("", None, out);
         self.close_text(out);
         self.close_tool(out);
         let finish = common.resolved_finish();

@@ -90,6 +90,12 @@ every field the target cannot carry in the ledger `quirks` list, including `top_
 `dropped_timestamps`, `flattened_system_sections`, `dropped_option:<name>`,
 `dropped_context:<name>` and `dropped_top_level:<name>`. Nothing is dropped silently.
 
+### Reasoning across protocols
+
+- **Anthropic thinking envelope** — when a Messages upstream returns signed `thinking` / `redacted_thinking` blocks to a Responses client, they are packed into the reasoning item's `encrypted_content` with the `umsp-claude1:` prefix. A later Responses request that returns to a Messages target is unwrapped into the original blocks; any other target treats it as a foreign seal.
+- **Chat reasoning carry** — Chat responses expose reasoning text as `reasoning_content`. If the client drops it, the gateway remembers the text under the conversation, provider and tool call id for 24 hours and adds it back before translation; the attempt records `carried_reasoning`. This covers buffered responses and clean Chat streams.
+- **Unsigned thinking** is never sent to a Messages target; it would not have a valid signature. The translation records `dropped_unsigned_thinking` instead.
+
 ## Backend failover and circuit breaking
 
 - **backends**: `[[models]] backends = [{ provider, upstream }, ...]`. A request considers only

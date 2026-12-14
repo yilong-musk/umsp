@@ -2,9 +2,12 @@
 //! protocol the client called.
 //!
 //! Same-protocol attempts never enter this module: the gateway still forwards
-//! those bodies and streams unchanged. Translation covers text and ordinary
-//! tool calls. Thinking signatures, cache breakpoints, `previous_response_id`,
-//! and `count_tokens` are not represented.
+//! those bodies and streams unchanged. Translation covers text, ordinary tool
+//! calls, and reasoning text. Signed Anthropic thinking blocks are carried in a
+//! Responses `encrypted_content` envelope (`umsp-claude1:`) and unwrapped when
+//! the target speaks Messages; Chat clients get plain `reasoning_content`, and
+//! the request path can recover it from a tool call id. Cache breakpoints,
+//! `previous_response_id`, and `count_tokens` are still not represented.
 
 mod canon;
 mod chat;
@@ -17,11 +20,99 @@ mod tests;
 
 use serde_json::{Map, Value, json};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
 use crate::usage::Usage;
 
-use canon::{CanonRequest, CanonResponse, ToolChoice, number_field};
+use canon::{CanonRequest, CanonResponse, ThinkingBlock, ToolCall, ToolChoice, number_field};
 
 pub use stream_bridge::StreamBridge;
+
+/// Prefix for a Responses `encrypted_content` that carries Anthropic thinking
+/// blocks. A Responses client cannot store `thinking` / `signature` blocks, so
+/// the translation layer packs them into an opaque string it will round-trip;
+/// any other provider treats it as a foreign seal and strips it on rejection.
+pub(in crate::translate) const CLAUDE_ENVELOPE_PREFIX: &str = "umsp-claude1:";
+
+pub(in crate::translate) type ParsedResponse =
+    (String, Vec<ThinkingBlock>, Vec<ToolCall>, &'static str);
+
+pub(in crate::translate) fn claude_envelope(blocks: &[ThinkingBlock]) -> Option<String> {
+    if !blocks
+        .iter()
+        .any(|block| block.redacted || block.signature.is_some())
+    {
+        return None;
+    }
+    let blocks = blocks
+        .iter()
+        .map(|block| {
+            if block.redacted {
+                json!({
+                    "type": "redacted_thinking",
+                    "data": block.signature.clone().unwrap_or_default(),
+                })
+            } else {
+                json!({
+                    "type": "thinking",
+                    "thinking": block.text,
+                    "signature": block.signature,
+                })
+            }
+        })
+        .collect::<Vec<_>>();
+    let payload = serde_json::to_vec(&json!({"v": 1, "blocks": blocks})).ok()?;
+    Some(format!(
+        "{CLAUDE_ENVELOPE_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(payload)
+    ))
+}
+
+pub(in crate::translate) fn decode_claude_envelope(value: &str) -> Option<Vec<ThinkingBlock>> {
+    let encoded = value.strip_prefix(CLAUDE_ENVELOPE_PREFIX)?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    let payload: Value = serde_json::from_slice(&bytes).ok()?;
+    if payload.get("v").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    for block in payload.get("blocks")?.as_array()? {
+        match block.get("type").and_then(Value::as_str) {
+            Some("thinking") => {
+                let text = block
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let signature = block
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|signature| !signature.is_empty())
+                    .map(str::to_string);
+                blocks.push(ThinkingBlock {
+                    text,
+                    signature,
+                    redacted: false,
+                });
+            }
+            Some("redacted_thinking") => {
+                let signature = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .filter(|data| !data.is_empty())
+                    .map(str::to_string);
+                blocks.push(ThinkingBlock {
+                    text: String::new(),
+                    signature,
+                    redacted: true,
+                });
+            }
+            _ => {}
+        }
+    }
+    (!blocks.is_empty()).then_some(blocks)
+}
 
 pub(super) const DEFAULT_MESSAGES_MAX_TOKENS: u64 = 8192;
 
@@ -129,14 +220,14 @@ pub fn translate_response(
     // client request collects that stream and aggregates it here.
     if from == Proto::Pi {
         let canon = pi::parse_sse_response(bytes)?;
-        let emitted = emit_response(&canon, to, model_id);
+        let emitted = emit_response(&canon, to, model_id, from);
         return serde_json::to_vec(&emitted)
             .map_err(|err| format!("cannot serialize translated response: {err}"));
     }
     let value: Value =
         serde_json::from_slice(bytes).map_err(|_| "upstream response is not JSON".to_string())?;
     let canon = parse_response(&value, from)?;
-    let emitted = emit_response(&canon, to, model_id);
+    let emitted = emit_response(&canon, to, model_id, from);
     serde_json::to_vec(&emitted)
         .map_err(|err| format!("cannot serialize translated response: {err}"))
 }
@@ -263,7 +354,7 @@ fn parse_response(body: &Value, from: Proto) -> Result<CanonResponse, String> {
         Proto::Messages => Usage::from_messages(body),
         Proto::Pi => None,
     };
-    let (text, calls, finish) = match from {
+    let (text, thinking, calls, finish) = match from {
         Proto::Chat => chat::parse_response(obj),
         Proto::Responses => responses::parse_response(obj)?,
         Proto::Messages => messages::parse_response(obj),
@@ -272,17 +363,17 @@ fn parse_response(body: &Value, from: Proto) -> Result<CanonResponse, String> {
     Ok(CanonResponse {
         id,
         text,
-        thinking: Vec::new(),
+        thinking,
         calls,
         finish,
         usage,
     })
 }
 
-fn emit_response(canon: &CanonResponse, to: Proto, model_id: &str) -> Value {
+fn emit_response(canon: &CanonResponse, to: Proto, model_id: &str, from: Proto) -> Value {
     match to {
         Proto::Chat => chat::emit_response(canon, model_id),
-        Proto::Responses => responses::emit_response(canon, model_id),
+        Proto::Responses => responses::emit_response(canon, model_id, from == Proto::Messages),
         Proto::Messages => messages::emit_response(canon, model_id),
         // Never a target: `pi` is upstream-only.
         Proto::Pi => Value::Null,

@@ -5,9 +5,9 @@ use serde_json::{Map, Value, json};
 use crate::usage::Usage;
 
 use super::canon::{
-    CanonRequest, CanonResponse, Part, ToolCall, ToolChoice, ToolDef, Turn, json_string,
-    map_finish, normalize_schema, parse_args, part_of, parts_of, push_text, stop_list, text_of,
-    tool_result_text,
+    CanonRequest, CanonResponse, Part, ThinkingBlock, ToolCall, ToolChoice, ToolDef, Turn,
+    json_string, map_finish, normalize_schema, parse_args, part_of, parts_of, push_text, stop_list,
+    text_of, tool_result_text,
 };
 use super::{DEFAULT_MESSAGES_MAX_TOKENS, Proto};
 
@@ -141,6 +141,18 @@ pub(super) fn emit_request(
                 if parts.iter().any(|part| matches!(part, Part::ImageUrl(_))) {
                     notes.push("dropped_assistant_image".into());
                 }
+                if parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        Part::Thinking {
+                            signature: None,
+                            redacted: false,
+                            ..
+                        }
+                    )
+                }) {
+                    notes.push("dropped_unsigned_thinking".into());
+                }
                 let mut blocks = messages_assistant_text(parts);
                 for call in calls {
                     blocks.push(json!({
@@ -188,23 +200,32 @@ pub(super) fn emit_request(
     obj.insert("messages".into(), Value::Array(messages));
 }
 
-pub(super) fn parse_response(obj: &Map<String, Value>) -> (String, Vec<ToolCall>, &'static str) {
+pub(super) fn parse_response(obj: &Map<String, Value>) -> super::ParsedResponse {
     let (parts, calls) = split_assistant_blocks(obj.get("content"));
-    let text = parts
-        .into_iter()
-        .filter_map(|part| match part {
-            Part::Text(text) => Some(text),
-            Part::ImageUrl(_) | Part::Thinking { .. } => None,
-        })
-        .collect::<Vec<_>>()
-        .join("");
+    let mut text = String::new();
+    let mut thinking = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text(piece) => text.push_str(&piece),
+            Part::Thinking {
+                text,
+                signature,
+                redacted,
+            } => thinking.push(ThinkingBlock {
+                text,
+                signature,
+                redacted,
+            }),
+            Part::ImageUrl(_) => {}
+        }
+    }
     let finish = map_finish(
         obj.get("stop_reason")
             .and_then(Value::as_str)
             .unwrap_or("end_turn"),
         !calls.is_empty(),
     );
-    (text, calls, finish)
+    (text, thinking, calls, finish)
 }
 
 pub(super) fn emit_response(canon: &CanonResponse, model_id: &str) -> Value {
@@ -215,7 +236,7 @@ pub(super) fn emit_response(canon: &CanonResponse, model_id: &str) -> Value {
                 "type": "redacted_thinking",
                 "data": block.signature.clone().unwrap_or_default(),
             }));
-        } else {
+        } else if block.signature.is_some() {
             let mut value = json!({"type": "thinking", "thinking": block.text});
             if let Some(signature) = &block.signature {
                 value["signature"] = json!(signature);
@@ -473,12 +494,14 @@ fn messages_assistant_text(parts: &[Part]) -> Vec<Value> {
                 if *redacted {
                     let data = signature.clone().unwrap_or_default();
                     Some(json!({"type": "redacted_thinking", "data": data}))
-                } else {
+                } else if signature.is_some() {
                     let mut block = json!({"type": "thinking", "thinking": text});
                     if let Some(signature) = signature {
                         block["signature"] = json!(signature);
                     }
                     Some(block)
+                } else {
+                    None
                 }
             }
             Part::ImageUrl(_) => None,
