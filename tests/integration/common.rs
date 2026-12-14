@@ -100,6 +100,7 @@ pub(crate) struct Recorder {
     pub(crate) seen: Arc<Mutex<Vec<Value>>>,
     pub(crate) headers: Arc<Mutex<Vec<axum::http::HeaderMap>>>,
     pub(crate) uris: Arc<Mutex<Vec<String>>>,
+    pub(crate) attempts: Arc<AtomicU64>,
 }
 
 impl Recorder {
@@ -431,11 +432,27 @@ pub(crate) async fn fake_responses(
     use axum::response::IntoResponse;
     rec.seen.lock().unwrap().push(body.clone());
     rec.headers.lock().unwrap().push(headers.clone());
+    let attempt = rec.attempts.fetch_add(1, Ordering::SeqCst);
     let mode = headers
         .get("x-test-mode")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("normal")
         .to_string();
+    if mode == "seal400" && attempt == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": "invalid_encrypted_content: the sealed reasoning was produced by another provider",
+                    "type": "invalid_request_error"
+                }
+            })),
+        )
+            .into_response();
+    }
+    if mode == "seal400" && body.get("stream").and_then(Value::as_bool) == Some(true) {
+        return sse_response(split_pieces(RESPONSES_SSE_DATA_ONLY, &[0.5])).await;
+    }
     match mode.as_str() {
         "sse" => {
             return sse_response(split_pieces(

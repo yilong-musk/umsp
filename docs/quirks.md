@@ -36,6 +36,14 @@ This file records the behavior of OpenDesign (provider id `open-design`, called 
 
 Other Responses targets are left byte-for-byte unchanged. The Chat path's `reasoning_content` fill is the existing DeepSeek quirk above.
 
+## Foreign reasoning seals (Responses)
+
+| Symptom | Trigger | Gateway handling | Status |
+|---|---|---|---|
+| 400 `invalid_encrypted_content`, `encrypted content could not be verified/decrypted`, or an equivalent sealed-blob error | A Responses history carries a reasoning seal produced by another provider, and the target only accepts its own seals | Before any byte reaches the client, read the error body; if it matches the foreign-seal patterns, prepare the attempt again, remove the refused `encrypted_content`, and retry the **same provider** once. Remember the refused seal hashes per conversation + provider for 24h; later attempts strip them before sending. Ledger notes: `reasoning_retry:foreign_seal`, `reasoning_stripped:refused` | Implemented |
+
+The matcher is narrow: only 4xx bodies with an explicit seal error are retried, never a generic 400. The refusal table holds at most 1024 conversation+provider entries and is in memory only; a restart forgets it and the next rejection teaches it again.
+
 ## General request-side rules
 
 - Only `model` (canonical/alias → upstream id) and quirk fields are changed; all other bytes are preserved (`system` arrays, `cache_control`, tool schemas, and unknown fields are left untouched).

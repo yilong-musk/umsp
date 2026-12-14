@@ -34,6 +34,10 @@ pub(super) struct AttemptTarget {
 /// Outcome of one attempt, before anything reaches the client.
 pub(super) enum AttemptResult {
     Response(ChatOutcome),
+    /// A buffered upstream failure read by the streaming path so the body can
+    /// be inspected and, when it is a foreign-seal rejection, retried before
+    /// anything reaches the client.
+    Failure(ChatOutcome),
     Stream(ChatStream),
     Error(ProxyError),
     CircuitOpen {
@@ -52,7 +56,9 @@ impl AttemptResult {
     /// fallback* — the fallback itself is never attempted twice.
     pub(super) fn retryable(&self) -> bool {
         match self {
-            AttemptResult::Response(outcome) => upstream::status_is_retryable(outcome.status),
+            AttemptResult::Response(outcome) | AttemptResult::Failure(outcome) => {
+                upstream::status_is_retryable(outcome.status)
+            }
             AttemptResult::Stream(stream) => upstream::status_is_retryable(stream.status),
             AttemptResult::Error(_)
             | AttemptResult::CircuitOpen { .. }
@@ -62,7 +68,9 @@ impl AttemptResult {
 
     pub(super) fn reason(&self) -> String {
         match self {
-            AttemptResult::Response(outcome) => format!("http_{}", outcome.status),
+            AttemptResult::Response(outcome) | AttemptResult::Failure(outcome) => {
+                format!("http_{}", outcome.status)
+            }
             AttemptResult::Stream(stream) => format!("http_{}", stream.status),
             AttemptResult::Error(err) => err.code().to_string(),
             AttemptResult::CircuitOpen { reason } => format!(
@@ -73,6 +81,21 @@ impl AttemptResult {
         }
     }
 
+    /// Body of a client-error response, if this attempt produced one. Used to
+    /// recognise a foreign-seal rejection before the response reaches the
+    /// client.
+    pub(super) fn client_error_body(&self) -> Option<&[u8]> {
+        match self {
+            AttemptResult::Response(outcome) | AttemptResult::Failure(outcome)
+                if (400..500).contains(&outcome.status)
+                    && !matches!(outcome.status, 401..=403 | 429) =>
+            {
+                Some(&outcome.body)
+            }
+            _ => None,
+        }
+    }
+
     /// Ledger-style code for an upstream fault on this attempt, if any.
     ///
     /// `umsp_upstream_errors_total` counts every failed attempt — including the
@@ -80,7 +103,9 @@ impl AttemptResult {
     /// one finished request under its final provider/model.
     pub(super) fn upstream_fault(&self) -> Option<String> {
         match self {
-            AttemptResult::Response(outcome) if outcome.status >= 400 => {
+            AttemptResult::Response(outcome) | AttemptResult::Failure(outcome)
+                if outcome.status >= 400 =>
+            {
                 Some(format!("upstream_{}", outcome.status))
             }
             AttemptResult::Stream(stream) if stream.status >= 400 => {
@@ -589,6 +614,8 @@ where
     let mut previous: Option<AttemptTarget> = None;
     let mut first_provider: Option<String> = None;
     let mut translation_error: Option<String> = None;
+    let conversation =
+        crate::reasoning::conversation_key(ctx.client_name, ctx.model_id, ctx.payload);
     let mut last: Option<(
         AttemptResult,
         AttemptTarget,
@@ -615,8 +642,13 @@ where
         let (mut result, inflight, attempt_quirks) =
             match prepare_attempt(ctx.payload, &target, protocol_name, ctx.client_name) {
                 Err(message) => (AttemptResult::Untranslatable { message }, None, Vec::new()),
-                Ok((attempt_body, mut attempt_quirks)) => {
+                Ok((mut attempt_body, mut attempt_quirks)) => {
                     attempt_quirks.splice(0..0, ctx.request_quirks.iter().cloned());
+                    attempt_quirks.extend(crate::reasoning::strip_refused(
+                        &mut attempt_body,
+                        &conversation,
+                        &target.provider.id,
+                    ));
                     if target.upstream_protocol == "pi" {
                         // `stream_options` is a Chat-only request field; the Pi
                         // translation drops it, so do not claim it was injected.
@@ -643,7 +675,8 @@ where
                     // In-flight gauge: travels with a live stream into the pump,
                     // or drops when replaced / when the buffered call returns.
                     let inflight = ctx.state.metrics().inflight(&target.provider.id);
-                    let result = match &admission {
+                    let probe_gen = _probe.map(|guard| guard.generation());
+                    let mut result = match &admission {
                         Admission::Reject => AttemptResult::CircuitOpen {
                             reason: ctx.state.circuits().view(&target.provider.id).reason,
                         },
@@ -651,12 +684,43 @@ where
                             send(
                                 target.clone(),
                                 attempt_body,
-                                attempt_headers,
-                                _probe.map(|guard| guard.generation()),
+                                attempt_headers.clone(),
+                                probe_gen,
                             )
                             .await
                         }
                     };
+                    // A Responses provider may reject another vendor's opaque
+                    // seal before any byte reaches the client. Retry this same
+                    // target once without those seals, then remember which
+                    // seals it refused for the rest of the conversation.
+                    let refused = result
+                        .client_error_body()
+                        .is_some_and(crate::reasoning::is_foreign_seal_error);
+                    if refused {
+                        if let Some(code) = result.upstream_fault() {
+                            ctx.state
+                                .metrics()
+                                .note_upstream_error(&target.provider.id, &code);
+                        }
+                        if let Ok((mut retry_body, mut retry_notes)) =
+                            prepare_attempt(ctx.payload, &target, protocol_name, ctx.client_name)
+                        {
+                            let seals = crate::reasoning::collect_seals(&retry_body);
+                            if crate::reasoning::strip_seals(&mut retry_body, &seals) {
+                                crate::reasoning::remember_refused(
+                                    &conversation,
+                                    &target.provider.id,
+                                    &seals,
+                                );
+                                retry_notes.push("reasoning_retry:foreign_seal".to_string());
+                                result =
+                                    send(target.clone(), retry_body, attempt_headers, probe_gen)
+                                        .await;
+                                attempt_quirks.extend(retry_notes);
+                            }
+                        }
+                    }
                     (result, Some(inflight), attempt_quirks)
                 }
             };
