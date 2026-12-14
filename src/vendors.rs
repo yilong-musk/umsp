@@ -215,6 +215,7 @@ pub const VENDORS: &[Vendor] = &[
 /// exactly one of `SUBSCRIPTION_VENDORS` / `METERED_VENDORS`; the consistency
 /// test below enforces that when a vendor is added.
 const SUBSCRIPTION_VENDORS: &[&str] = &[
+    "open-design",
     "grok",
     "chatgpt",
     "qwen-token-plan",
@@ -230,7 +231,7 @@ const SUBSCRIPTION_VENDORS: &[&str] = &[
 
 /// Vendors billed per call. Custom endpoints also default here.
 #[cfg(test)]
-const METERED_VENDORS: &[&str] = &["open-design", "deepseek", "openrouter"];
+const METERED_VENDORS: &[&str] = &["deepseek", "openrouter"];
 
 /// Billing class for a catalogue vendor. Unknown ids (including the `custom`
 /// pseudo-vendor) default to metered.
@@ -302,10 +303,11 @@ mod tests {
 
     #[test]
     fn billing_lookup_defaults_custom_endpoints_to_metered() {
+        assert_eq!(billing("open-design"), Billing::Subscription);
         assert_eq!(billing("grok"), Billing::Subscription);
         assert_eq!(billing("qwen-token-plan"), Billing::Subscription);
-        assert_eq!(billing("open-design"), Billing::Metered);
         assert_eq!(billing("deepseek"), Billing::Metered);
+        assert_eq!(billing("openrouter"), Billing::Metered);
         assert_eq!(billing(CUSTOM), Billing::Metered);
         assert_eq!(billing("not-a-vendor"), Billing::Metered);
     }

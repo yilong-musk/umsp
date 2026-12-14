@@ -4,10 +4,10 @@
 //! a missing or expired snapshot counts as "no data". Subscription plans are
 //! always tried before metered accounts: subscriptions are ordered by their
 //! tightest remaining fraction (no usage data counts as 0%), while metered
-//! providers are shuffled among the healthy ones. A successful subscription
-//! provider sticks for a duration that grows with each consecutive
-//! re-selection (see [`PIN_TTLS`]). Metered providers are never pinned. The
-//! operator-facing rules are in `docs/model-routing.md` ("Provider selection").
+//! providers are shuffled among the healthy ones. The provider that serves a
+//! model sticks for a duration that grows with each consecutive re-selection
+//! (see [`PIN_TTLS`]). The operator-facing rules are in
+//! `docs/model-routing.md` ("Provider selection").
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
@@ -219,16 +219,7 @@ impl RouteTable {
         let mut drop = None;
         if use_pin {
             if let Some(pin) = self.pins.get(model) {
-                let reason = if billing
-                    .get(&pin.provider_id)
-                    .copied()
-                    .unwrap_or(Billing::Metered)
-                    != Billing::Subscription
-                {
-                    // Metered providers are never sticky, including a pin left
-                    // over from before a config reload.
-                    Some(PinDrop::Ineligible)
-                } else if now.saturating_duration_since(pin.recorded_at) > pin.ttl {
+                let reason = if now.saturating_duration_since(pin.recorded_at) > pin.ttl {
                     Some(PinDrop::Expired)
                 } else if excluded.contains(&pin.provider_id) {
                     Some(PinDrop::Unreachable)
@@ -851,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn a_metered_pin_is_ignored() {
+    fn a_metered_pin_is_honored() {
         let now = now();
         let mut table = RouteTable::default();
         table.remember("m", "od", now);
@@ -864,8 +855,9 @@ mod tests {
             now,
             true,
         );
-        assert_eq!(plan.kind, PlanKind::Ranked);
-        assert_eq!(plan.drop, Some(("od".into(), PinDrop::Ineligible)));
+        assert_eq!(plan.kind, PlanKind::Pinned);
+        assert_eq!(plan.provider_ids, ids(&["od"]));
+        assert!(plan.drop.is_none());
     }
 
     #[test]
