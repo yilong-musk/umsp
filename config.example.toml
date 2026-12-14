@@ -45,7 +45,9 @@ quirks = "deepseek"
 
 # A model is one logical entry for clients. `backends` lists the upstreams that
 # can serve it. Providers with an open circuit or an exhausted balance are
-# skipped; otherwise this list is the order. Later backends cover retryable
+# skipped. Subscription plans are tried before metered accounts: subscriptions
+# are ordered by remaining quota (no usage data counts as 0%), while metered
+# accounts are shuffled among the healthy ones. Later backends cover retryable
 # failures (same protocol, one hop each, never a loop).
 # Providers and upstream ids stay internal; clients only see `id`/aliases.
 [[models]]

@@ -14,7 +14,7 @@ config path globally.
 | `umsp config path\|show [--redact]\|validate` | Inspect/validate configuration |
 | `umsp check [--json]` | Validate config + keys + state directory; exit code 10 on failure |
 | `umsp doctor [--online] [--json]` | More detailed diagnostics; `--online` actually probes upstreams |
-| `umsp vendor list` | List built-in vendors (id, endpoint, protocols, quirks, auth, number of configured instances) |
+| `umsp vendor list` | List built-in vendors (id, endpoint, protocols, quirks, auth, billing class, number of configured instances) |
 | `umsp provider list\|add\|remove\|test` | Manage upstream providers; `add --vendor ID` takes the vendor id + key (endpoint/protocol come from the built-in catalog), `add --base-url URL --protocols …` adds an endpoint outside the catalog (`vendor = "custom"`), and every add gets a unique id; `list` merges circuit-breaker/recent status from `/healthz` |
 | `umsp login <provider>` | Device-code sign-in for one Grok subscription provider. Each id has its own session file |
 | `umsp logout <provider>` | Delete that provider's session file |
@@ -127,6 +127,7 @@ log_retention_days = 30            # default retention for umsp usage prune
 [[providers]]
 id = "open-design"
 vendor = "open-design"             # built-in vendor: endpoints and quirks come from the catalog
+billing = "metered"                # optional override; built-in vendors inherit their class
 base_url = "https://amr-link.open-design.ai/v1"
 anthropic_base_url = ""            # optional; Messages / count_tokens use it
 api_key_env = "OPEN_DESIGN_API_KEY" # variable name only; the value lives in the env file
@@ -143,6 +144,11 @@ protocols = ["chat", "responses", "messages"]
 quirks = "deepseek"                # also determines the count_tokens proxy
 
 # The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter, radius, kimi-code, minimax, stepfun, mimo, zhipu.
+# Each vendor also carries a billing class: subscription plans (grok, chatgpt,
+# qwen-token-plan, opencode-go, command-code, radius, kimi-code, minimax,
+# stepfun, mimo, zhipu) are preferred over metered accounts (open-design,
+# deepseek, openrouter). The optional per-provider `billing` field overrides
+# the inherited class; custom endpoints default to metered.
 # Instances added with `--base-url` carry vendor = "custom" and keep their own endpoint,
 # protocols, and quirks; a provider with neither a catalog vendor nor "custom" is rejected.
 # `command-code` is the Command Code Provider API (`https://api.commandcode.ai/provider/v1`).

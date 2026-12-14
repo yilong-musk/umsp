@@ -495,6 +495,7 @@ pub fn run_vendor(path: &Path, cmd: VendorCmd, json: bool) -> Result<i32> {
                     json!({
                         "id": vendor.id,
                         "name": vendor.name,
+                        "billing": crate::vendors::billing(vendor.id).as_str(),
                         "base_url": vendor.base_url,
                         "anthropic_base_url": vendor.anthropic_base_url,
                         "responses_base_url": vendor.responses_base_url,
@@ -511,9 +512,10 @@ pub fn run_vendor(path: &Path, cmd: VendorCmd, json: bool) -> Result<i32> {
             } else {
                 for row in &rows {
                     println!(
-                        "{:<14} {:<12} {:<38} protocols:{:<24} quirks:{:<12} configured:{}",
+                        "{:<14} {:<12} billing:{:<12} {:<38} protocols:{:<24} quirks:{:<12} configured:{}",
                         row["id"].as_str().unwrap_or("-"),
                         row["name"].as_str().unwrap_or("-"),
+                        row["billing"].as_str().unwrap_or("-"),
                         row["base_url"].as_str().unwrap_or("-"),
                         row["protocols"]
                             .as_array()

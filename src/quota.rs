@@ -4,7 +4,7 @@
 //! no tokens. Each parser returns clock-relative windows; selection compares
 //! remaining fractions only, because requests, tokens and credits are not
 //! interchangeable units. The operator-facing rules are in
-//! `docs/model-routing.md` ("Capacity-aware selection").
+//! `docs/model-routing.md` ("Provider selection").
 
 use std::time::{Duration, Instant};
 
@@ -422,6 +422,7 @@ mod tests {
             responses_base_url: None,
             api_key_env: "K".into(),
             auth: "api_key".into(),
+            billing: None,
             protocols: vec!["chat".into()],
             quirks: None,
         };

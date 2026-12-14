@@ -17,6 +17,7 @@ use umsp::envfile::EnvFile;
 use umsp::keys;
 use umsp::server::{AppState, build_router};
 use umsp::usage::{LogStore, RequestRecord};
+use umsp::vendors::Billing;
 
 pub(crate) const TEST_KEY: &str = "umsp_testkey_0123456789";
 
@@ -62,6 +63,7 @@ pub(crate) fn config(dir: &Path, upstream_url: String, max_body: usize) -> Confi
             responses_base_url: None,
             api_key_env: "TEST_OD_KEY".into(),
             auth: "api_key".into(),
+            billing: Some(Billing::Subscription),
             protocols: PROTOCOLS.iter().map(|s| s.to_string()).collect(),
             quirks: Some("opendesign".into()),
         }],
@@ -657,6 +659,7 @@ pub(crate) fn add_deepseek(cfg: &mut Config, v1_url: &str) {
         responses_base_url: None,
         api_key_env: "TEST_DS_KEY".into(),
         auth: "api_key".into(),
+        billing: Some(Billing::Metered),
         protocols: PROTOCOLS.iter().map(|s| s.to_string()).collect(),
         quirks: Some("deepseek".into()),
     });
@@ -700,6 +703,7 @@ pub(crate) async fn pi_gateway(dir: &Path) -> (Router, Recorder) {
         responses_base_url: None,
         api_key_env: "TEST_OD_KEY".into(),
         auth: "api_key".into(),
+        billing: None,
         protocols: vec!["pi".into()],
         quirks: None,
     }];
@@ -749,6 +753,7 @@ pub(crate) async fn pi_client_messages_gateway(dir: &Path) -> (Router, Recorder)
         responses_base_url: None,
         api_key_env: "TEST_OD_KEY".into(),
         auth: "api_key".into(),
+        billing: None,
         protocols: vec!["messages".into()],
         quirks: None,
     }];
@@ -1317,6 +1322,7 @@ pub(crate) fn m4b_config(
         responses_base_url: None,
         api_key_env: "TEST_DS_KEY".into(),
         auth: "api_key".into(),
+        billing: Some(Billing::Subscription),
         protocols: PROTOCOLS.iter().map(|s| s.to_string()).collect(),
         quirks: Some("deepseek".into()),
     });

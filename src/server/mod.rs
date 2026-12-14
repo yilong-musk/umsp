@@ -390,6 +390,7 @@ mod tests {
                 responses_base_url: None,
                 api_key_env: "PROBE_KEY".into(),
                 auth: "api_key".into(),
+                billing: None,
                 protocols: vec!["chat".into()],
                 quirks: None,
             }],

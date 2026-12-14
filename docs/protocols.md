@@ -94,14 +94,14 @@ every field the target cannot carry in the ledger `quirks` list, including `top_
 
 - **backends**: `[[models]] backends = [{ provider, upstream }, ...]`. A request considers only
   those backends. A provider is skipped when its circuit is open or a fresh usage window is
-  exhausted. Providers with fresh usage (U) are tried before providers with neither usage nor a
-  usable balance (X), which are tried before balance-only providers (B). U is ranked by the
-  tightest remaining fraction; only fractions are compared, never request/token/currency
-  absolutes. The provider that serves a model is pinned for 5 minutes, then 30 minutes, 1 hour and 6
-  hours (cap) on consecutive re-selections; a provider failure resets the ladder. The record is
-  reused until its window expires or the provider cannot take a request. Failover happens only **before any
-  response bytes have been sent to the client** (once SSE has returned 200, it no longer switches),
-  and each backend is tried at most once.
+  exhausted. Subscription plans are always tried before metered accounts. Subscriptions are ranked
+  by the tightest remaining fraction (a plan with no usage snapshot counts as 0%); only fractions
+  are compared, never request/token/currency absolutes. Healthy metered providers are shuffled on
+  every request. A successful subscription provider is pinned for 5 minutes, then 30 minutes and 1
+  hour (cap) on consecutive re-selections; a provider failure resets the ladder. Metered providers
+  are never pinned. The record is reused until its window expires or the subscription cannot take a
+  request. Failover happens only **before any response bytes have been sent to the client** (once
+  SSE has returned 200, it no longer switches), and each backend is tried at most once.
 - **Retryable**: connection errors, timeouts, 429, 5xx, 402; **not retried**: 400/401/403/404/422
   (401 is an upstream key misconfiguration; switching backends would only burn through every vendor).
   When all backends fail, the client gets a neutral gateway error (`upstream_error`, 502); the raw

@@ -411,6 +411,7 @@ mod tests {
             responses_base_url: Some("https://open.bigmodel.cn/api/v1".into()),
             api_key_env: "K".into(),
             auth: "api_key".into(),
+            billing: None,
             protocols: vec!["chat".into(), "responses".into(), "messages".into()],
             quirks: None,
         };
@@ -438,6 +439,7 @@ mod tests {
             responses_base_url: None,
             api_key_env: "K".into(),
             auth: "api_key".into(),
+            billing: None,
             protocols: vec!["chat".into(), "messages".into()],
             quirks: None,
         };
