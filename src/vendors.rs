@@ -5,6 +5,27 @@
 //! same vendor is added several times. Only vendors listed here can be added;
 //! supporting a new one is a code change in this file.
 
+use serde::{Deserialize, Serialize};
+
+/// How an account is billed. Subscription plans are preferred over metered
+/// accounts; within the metered group selection is random among healthy
+/// providers, while subscriptions are ordered by remaining quota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    Subscription,
+    Metered,
+}
+
+impl Billing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Billing::Subscription => "subscription",
+            Billing::Metered => "metered",
+        }
+    }
+}
+
 pub struct Vendor {
     /// Stable id used by `umsp provider add --vendor` and stored on the entry.
     pub id: &'static str,
@@ -190,6 +211,37 @@ pub const VENDORS: &[Vendor] = &[
     },
 ];
 
+/// Vendors sold as subscription plans. Every catalogue entry must appear in
+/// exactly one of `SUBSCRIPTION_VENDORS` / `METERED_VENDORS`; the consistency
+/// test below enforces that when a vendor is added.
+const SUBSCRIPTION_VENDORS: &[&str] = &[
+    "grok",
+    "chatgpt",
+    "qwen-token-plan",
+    "opencode-go",
+    "command-code",
+    "radius",
+    "kimi-code",
+    "minimax",
+    "stepfun",
+    "mimo",
+    "zhipu",
+];
+
+/// Vendors billed per call. Custom endpoints also default here.
+#[cfg(test)]
+const METERED_VENDORS: &[&str] = &["open-design", "deepseek", "openrouter"];
+
+/// Billing class for a catalogue vendor. Unknown ids (including the `custom`
+/// pseudo-vendor) default to metered.
+pub fn billing(id: &str) -> Billing {
+    if SUBSCRIPTION_VENDORS.contains(&id) {
+        Billing::Subscription
+    } else {
+        Billing::Metered
+    }
+}
+
 /// Vendor id stored on an instance whose endpoint is not from this catalogue
 /// (`umsp provider add --base-url`). The instance's own `base_url`, protocols,
 /// and quirks apply; only `auth = "api_key"` is allowed.
@@ -228,6 +280,34 @@ mod tests {
             }
             assert!(["api_key", "oauth"].contains(&vendor.auth));
         }
+    }
+
+    #[test]
+    fn every_vendor_has_exactly_one_billing_class() {
+        let mut classified: Vec<&str> = SUBSCRIPTION_VENDORS
+            .iter()
+            .chain(METERED_VENDORS)
+            .copied()
+            .collect();
+        classified.sort_unstable();
+        let mut catalogue: Vec<&str> = VENDORS.iter().map(|vendor| vendor.id).collect();
+        catalogue.sort_unstable();
+        assert_eq!(classified, catalogue, "classify every catalogue vendor");
+        assert_eq!(
+            SUBSCRIPTION_VENDORS.len() + METERED_VENDORS.len(),
+            catalogue.len(),
+            "a vendor must not appear in both billing lists"
+        );
+    }
+
+    #[test]
+    fn billing_lookup_defaults_custom_endpoints_to_metered() {
+        assert_eq!(billing("grok"), Billing::Subscription);
+        assert_eq!(billing("qwen-token-plan"), Billing::Subscription);
+        assert_eq!(billing("open-design"), Billing::Metered);
+        assert_eq!(billing("deepseek"), Billing::Metered);
+        assert_eq!(billing(CUSTOM), Billing::Metered);
+        assert_eq!(billing("not-a-vendor"), Billing::Metered);
     }
 
     #[test]

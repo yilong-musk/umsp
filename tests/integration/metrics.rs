@@ -9,6 +9,7 @@ use tower::ServiceExt;
 
 use umsp::config::{Backend, Model, Provider};
 use umsp::server::{AppState, build_router};
+use umsp::vendors::Billing;
 
 use crate::common::*;
 
@@ -156,6 +157,7 @@ async fn oauth_accounts_send_independent_session_headers() {
             responses_base_url: None,
             api_key_env: String::new(),
             auth: "oauth".into(),
+            billing: None,
             protocols: vec!["responses".into()],
             quirks: None,
         });
@@ -333,7 +335,7 @@ async fn registered_model_accepts_every_protocol_against_responses_only() {
 }
 
 #[tokio::test]
-async fn higher_priority_responses_provider_is_tried_before_a_native_chat_backend() {
+async fn subscription_backends_keep_configuration_order_for_translation() {
     let dir = temp_dir("translate-priority");
     let (root, fake) = start_scripted().await;
     let mut cfg = config(&dir, format!("{root}/v1"), 50 * 1024 * 1024);
@@ -346,6 +348,7 @@ async fn higher_priority_responses_provider_is_tried_before_a_native_chat_backen
         responses_base_url: None,
         api_key_env: "TEST_OD_KEY".into(),
         auth: "api_key".into(),
+        billing: Some(Billing::Subscription),
         protocols: vec!["responses".into()],
         quirks: None,
     });
@@ -488,6 +491,7 @@ async fn grok_billing_reads_the_weekly_pool_and_user_id() {
         responses_base_url: None,
         api_key_env: String::new(),
         auth: "oauth".into(),
+        billing: None,
         protocols: vec!["responses".into()],
         quirks: None,
     };

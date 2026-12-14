@@ -120,6 +120,7 @@ async fn healthz_probe_runs_providers_in_parallel() {
         responses_base_url: None,
         api_key_env: "TEST_OD_KEY".into(),
         auth: "api_key".into(),
+        billing: None,
         protocols: vec!["chat".into()],
         quirks: None,
     });

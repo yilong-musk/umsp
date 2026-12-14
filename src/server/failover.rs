@@ -470,7 +470,9 @@ pub(super) fn advance_route(
     result: &AttemptResult,
 ) -> bool {
     if attempt_succeeded(result) {
-        if cursor.use_pin {
+        // Metered accounts are spread randomly on every selection; only a
+        // subscription plan is sticky.
+        if cursor.use_pin && target.provider.billing() == crate::vendors::Billing::Subscription {
             note_route_success(state, model, &target.provider.id);
         }
         return false;

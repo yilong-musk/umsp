@@ -283,12 +283,16 @@ impl AppState {
         use_pin: bool,
     ) -> Vec<AttemptTarget> {
         let mut ids = Vec::new();
+        let mut billing = HashMap::new();
         let mut closed = HashMap::new();
         let mut backends = Vec::new();
         for candidate in candidates {
             if !ids.contains(&candidate.provider.id) {
                 ids.push(candidate.provider.id.clone());
             }
+            billing
+                .entry(candidate.provider.id.clone())
+                .or_insert_with(|| candidate.provider.billing());
             let state = self.circuits().view(&candidate.provider.id).state;
             closed.insert(candidate.provider.id.clone(), state == CircuitState::Closed);
             backends.push((candidate.provider.id.clone(), candidate.upstream.clone()));
@@ -296,14 +300,14 @@ impl AppState {
         let (order, drop) = {
             let routes = self.inner.routes.lock().expect("route lock poisoned");
             let now = Instant::now();
-            let plan = routes.plan(model, &ids, excluded, &closed, now, use_pin);
+            let plan = routes.plan(model, &ids, &billing, excluded, &closed, now, use_pin);
             let mut order = plan.provider_ids.clone();
             if plan.kind == PlanKind::Pinned {
                 let mut tail_excluded = excluded.clone();
                 if let Some(pin_id) = order.first() {
                     tail_excluded.insert(pin_id.clone());
                 }
-                let tail = routes.plan(model, &ids, &tail_excluded, &closed, now, false);
+                let tail = routes.plan(model, &ids, &billing, &tail_excluded, &closed, now, false);
                 order.extend(tail.provider_ids);
             }
             (order, plan.drop)

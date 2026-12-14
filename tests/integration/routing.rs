@@ -7,8 +7,49 @@ use tower::ServiceExt;
 use umsp::config::Backend;
 use umsp::route::UsageWindow;
 use umsp::server::{AppState, build_router};
+use umsp::vendors::Billing;
 
 use crate::common::*;
+
+#[tokio::test]
+async fn subscription_is_preferred_over_metered_in_both_config_orders() {
+    for (od_billing, ds_billing, expected_model, expected_provider) in [
+        (
+            Billing::Subscription,
+            Billing::Metered,
+            "upstream-model",
+            "od",
+        ),
+        (
+            Billing::Metered,
+            Billing::Subscription,
+            "fallback-model",
+            "deepseek",
+        ),
+    ] {
+        let dir = temp_dir(&format!("billing-order-{expected_provider}"));
+        let (root, fake) = start_scripted().await;
+        let mut cfg = m4b_config(&dir, format!("{root}/v1"), root.clone(), true);
+        cfg.providers[0].billing = Some(od_billing);
+        cfg.providers[1].billing = Some(ds_billing);
+        fake.queue(expected_model, &[200]);
+        let state = AppState::new(cfg, env_file(&dir)).unwrap();
+        let app = build_router(state);
+
+        let response = app
+            .oneshot(chat_model("upstream-model", false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            fake.hits(),
+            vec![expected_model.to_string()],
+            "the subscription backend must serve first regardless of config order"
+        );
+        let records = wait_records(&dir, 1).await;
+        assert_eq!(records[0].provider, expected_provider);
+    }
+}
 
 #[tokio::test]
 async fn fallback_triggers_on_retryable_statuses() {

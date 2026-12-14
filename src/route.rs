@@ -1,17 +1,20 @@
 //! Provider selection and per-model stickiness.
 //!
 //! Selection reads in-memory capacity snapshots and never calls upstreams;
-//! a missing or expired snapshot counts as "no data". Healthy providers are
-//! ordered U (fresh usage) > X (no data) > B (balance only), with U ranked by
-//! remaining fraction and configuration order as the final tie-break. The
-//! provider that serves a model sticks for a duration that grows with each
-//! consecutive re-selection (see [`PIN_TTLS`]). The operator-facing rules are
-//! in `docs/model-routing.md` ("Capacity-aware selection").
+//! a missing or expired snapshot counts as "no data". Subscription plans are
+//! always tried before metered accounts: subscriptions are ordered by their
+//! tightest remaining fraction (no usage data counts as 0%), while metered
+//! providers are shuffled among the healthy ones. A successful subscription
+//! provider sticks for a duration that grows with each consecutive
+//! re-selection (see [`PIN_TTLS`]). Metered providers are never pinned. The
+//! operator-facing rules are in `docs/model-routing.md` ("Provider selection").
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::time::{Duration, Instant};
 
 pub use crate::capacity::{BalanceSample, Capacity, UsageWindow};
+use crate::vendors::Billing;
 
 /// Stickiness ladder. The first successful selection holds for five minutes,
 /// and each later selection of the same provider (after the previous window
@@ -197,14 +200,17 @@ impl RouteTable {
     }
 
     /// `candidates` is config order, already limited to providers that can
-    /// serve this request. `closed` is true when that provider's circuit is
-    /// `closed`. `excluded` are providers this request has already failed.
+    /// serve this request. `billing` maps every candidate to its billing
+    /// class. `closed` is true when that provider's circuit is `closed`.
+    /// `excluded` are providers this request has already failed.
     ///
     /// When `use_pin` is false the stored pin is neither consulted nor dropped.
+    #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &self,
         model: &str,
         candidates: &[String],
+        billing: &HashMap<String, Billing>,
         excluded: &HashSet<String>,
         closed: &HashMap<String, bool>,
         now: Instant,
@@ -213,7 +219,16 @@ impl RouteTable {
         let mut drop = None;
         if use_pin {
             if let Some(pin) = self.pins.get(model) {
-                let reason = if now.saturating_duration_since(pin.recorded_at) > pin.ttl {
+                let reason = if billing
+                    .get(&pin.provider_id)
+                    .copied()
+                    .unwrap_or(Billing::Metered)
+                    != Billing::Subscription
+                {
+                    // Metered providers are never sticky, including a pin left
+                    // over from before a config reload.
+                    Some(PinDrop::Ineligible)
+                } else if now.saturating_duration_since(pin.recorded_at) > pin.ttl {
                     Some(PinDrop::Expired)
                 } else if excluded.contains(&pin.provider_id) {
                     Some(PinDrop::Unreachable)
@@ -246,7 +261,7 @@ impl RouteTable {
             .filter(|(_, id)| !excluded.contains(id.as_str()) && !self.usage_exhausted(id, now))
             .map(|(index, id)| (index, id.as_str()))
             .collect();
-        let mut healthy: Vec<(usize, &str)> = eligible
+        let healthy: Vec<(usize, &str)> = eligible
             .iter()
             .copied()
             .filter(|(_, id)| self.healthy(id, closed.get(*id).copied().unwrap_or(false), now))
@@ -258,14 +273,26 @@ impl RouteTable {
                 drop,
             };
         }
-        healthy.sort_by(|left, right| {
-            self.class(left.1, now)
-                .cmp(&self.class(right.1, now))
-                .then_with(|| self.cmp_usage(left.1, right.1, now))
+        let mut subscriptions = Vec::new();
+        let mut metered = Vec::new();
+        for (index, id) in healthy {
+            match billing.get(id).copied().unwrap_or(Billing::Metered) {
+                Billing::Subscription => subscriptions.push((index, id)),
+                Billing::Metered => metered.push((index, id)),
+            }
+        }
+        subscriptions.sort_by(|left, right| {
+            self.cmp_subscription(left.1, right.1, now)
                 .then_with(|| left.0.cmp(&right.0))
         });
+        shuffle(&mut metered);
+        let provider_ids = subscriptions
+            .into_iter()
+            .chain(metered)
+            .map(|(_, id)| id.to_string())
+            .collect();
         Plan {
-            provider_ids: healthy.iter().map(|(_, id)| (*id).to_string()).collect(),
+            provider_ids,
             kind: PlanKind::Ranked,
             drop,
         }
@@ -301,47 +328,19 @@ impl RouteTable {
         true
     }
 
-    /// 0 = usage, 1 = neither, 2 = balance only.
-    fn class(&self, provider: &str, now: Instant) -> u8 {
-        let Some(capacity) = self.capacity.get(provider) else {
-            return 1;
-        };
-        if !fresh_windows(capacity, now).is_empty() {
-            return 0;
+    /// Subscription order: the tightest remaining fraction first. A provider
+    /// with no fresh usage data has no measured quota and counts as 0%, so it
+    /// sorts ahead of every measured subscription. A later window breaks a
+    /// tie, then configuration order (added by the caller).
+    fn cmp_subscription(&self, left: &str, right: &str, now: Instant) -> std::cmp::Ordering {
+        let mut left_ratios = self.fresh_fractions(left, now);
+        let mut right_ratios = self.fresh_fractions(right, now);
+        if left_ratios.is_empty() {
+            left_ratios.push(0.0);
         }
-        let has_balance = fresh_balance(capacity, now).is_some_and(|balance| {
-            balance.is_available && balance.total.is_none_or(|total| total > 0.0)
-        });
-        if has_balance {
-            return 2;
+        if right_ratios.is_empty() {
+            right_ratios.push(0.0);
         }
-        1
-    }
-
-    /// Compare the sorted remaining fractions lexicographically. A provider
-    /// without a given window counts as `INFINITY` there, so any real data
-    /// sorts ahead of missing data at the same position.
-    fn cmp_usage(&self, left: &str, right: &str, now: Instant) -> std::cmp::Ordering {
-        let mut left_ratios = self
-            .capacity
-            .get(left)
-            .map(|capacity| {
-                fresh_windows(capacity, now)
-                    .into_iter()
-                    .map(|window| window.remaining_fraction)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut right_ratios = self
-            .capacity
-            .get(right)
-            .map(|capacity| {
-                fresh_windows(capacity, now)
-                    .into_iter()
-                    .map(|window| window.remaining_fraction)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
         left_ratios.sort_by(f64::total_cmp);
         right_ratios.sort_by(f64::total_cmp);
         for index in 0..left_ratios.len().max(right_ratios.len()) {
@@ -353,6 +352,37 @@ impl RouteTable {
             }
         }
         std::cmp::Ordering::Equal
+    }
+
+    fn fresh_fractions(&self, provider: &str, now: Instant) -> Vec<f64> {
+        self.capacity
+            .get(provider)
+            .map(|capacity| {
+                fresh_windows(capacity, now)
+                    .into_iter()
+                    .map(|window| window.remaining_fraction)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Fisher-Yates shuffle seeded from the standard library's random hasher.
+/// Metered providers do not carry a pin, so every selection can spread load.
+fn shuffle<T>(items: &mut [T]) {
+    if items.len() < 2 {
+        return;
+    }
+    let mut state = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+        | 1;
+    for index in (1..items.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let swap = (state as usize) % (index + 1);
+        items.swap(index, swap);
     }
 }
 
@@ -433,51 +463,81 @@ mod tests {
             .collect()
     }
 
+    fn subs(names: &[&str]) -> HashMap<String, Billing> {
+        names
+            .iter()
+            .map(|name| ((*name).to_string(), Billing::Subscription))
+            .collect()
+    }
+
+    fn billed(names: &[(&str, Billing)]) -> HashMap<String, Billing> {
+        names
+            .iter()
+            .map(|(name, class)| ((*name).to_string(), *class))
+            .collect()
+    }
+
     #[test]
-    fn usage_beats_unknown_and_unknown_beats_balance() {
+    fn subscription_precedes_metered_and_unknown_subscription_counts_as_zero() {
         let now = now();
         let mut table = RouteTable::default();
-        table.note_usage(
-            "od-go",
-            vec![window(now, 5 * 3600, 0.8), window(now, 7 * 86400, 0.2)],
-        );
-        table.note_usage("od-plus", vec![window(now, 7 * 86400, 0.5)]);
-        table.note_balance("deepseek", true, Some(20.0), now);
+        table.note_usage("metered-a", vec![window(now, 7 * 86400, 0.9)]);
+        table.note_usage("metered-b", vec![window(now, 7 * 86400, 0.1)]);
+        table.note_usage("sub-known", vec![window(now, 7 * 86400, 0.5)]);
+        let candidates = ids(&["metered-a", "sub-known", "metered-b", "sub-unknown"]);
         let plan = table.plan(
             "m",
-            &ids(&["deepseek", "grok", "od-plus", "od-go"]),
+            &candidates,
+            &billed(&[
+                ("metered-a", Billing::Metered),
+                ("metered-b", Billing::Metered),
+                ("sub-known", Billing::Subscription),
+                ("sub-unknown", Billing::Subscription),
+            ]),
             &HashSet::new(),
-            &all_closed(&["deepseek", "grok", "od-plus", "od-go"]),
+            &all_closed(&["metered-a", "sub-known", "metered-b", "sub-unknown"]),
             now,
             true,
         );
         assert_eq!(plan.kind, PlanKind::Ranked);
         assert_eq!(
-            plan.provider_ids,
-            ids(&["od-go", "od-plus", "grok", "deepseek"])
+            &plan.provider_ids[..2],
+            &ids(&["sub-unknown", "sub-known"]),
+            "unknown subscription (0%) sorts first, then the measured one"
+        );
+        let mut tail = plan.provider_ids[2..].to_vec();
+        tail.sort();
+        assert_eq!(
+            tail,
+            ids(&["metered-a", "metered-b"]),
+            "metered providers keep their whole set in random order"
         );
     }
 
     #[test]
-    fn an_unmeasured_provider_sorts_as_neither_usage_nor_balance() {
-        // Qwen Token Plan has no usage producer and no balance producer, so it
-        // stays in X without a vendor special case.
+    fn unknown_subscription_sorts_before_measured_subscription() {
         let now = now();
         let mut table = RouteTable::default();
         table.note_usage("measured", vec![window(now, 7 * 86400, 0.4)]);
         table.note_balance("funded", true, Some(3.0), now);
         let plan = table.plan(
             "m",
-            &ids(&["funded", "qwen-token-plan", "measured"]),
+            &ids(&["funded", "unknown", "measured"]),
+            &billed(&[
+                ("funded", Billing::Metered),
+                ("unknown", Billing::Subscription),
+                ("measured", Billing::Subscription),
+            ]),
             &HashSet::new(),
-            &all_closed(&["funded", "qwen-token-plan", "measured"]),
+            &all_closed(&["funded", "unknown", "measured"]),
             now,
             true,
         );
         assert_eq!(plan.kind, PlanKind::Ranked);
         assert_eq!(
             plan.provider_ids,
-            ids(&["measured", "qwen-token-plan", "funded"])
+            ids(&["unknown", "measured", "funded"]),
+            "unknown subscription counts as 0%; metered comes last"
         );
     }
 
@@ -496,6 +556,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["a", "b"]),
+            &subs(&["a", "b"]),
             &HashSet::new(),
             &all_closed(&["a", "b"]),
             now,
@@ -519,6 +580,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["a", "b"]),
+            &subs(&["a", "b"]),
             &HashSet::new(),
             &all_closed(&["a", "b"]),
             now,
@@ -539,6 +601,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["spent", "left"]),
+            &subs(&["spent", "left"]),
             &HashSet::new(),
             &all_closed(&["spent", "left"]),
             now,
@@ -556,6 +619,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["spent"]),
+            &subs(&["spent"]),
             &HashSet::new(),
             &all_closed(&["spent"]),
             now,
@@ -575,6 +639,10 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["deepseek", "other"]),
+            &billed(&[
+                ("deepseek", Billing::Metered),
+                ("other", Billing::Subscription),
+            ]),
             &HashSet::new(),
             &closed,
             now,
@@ -592,6 +660,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["od", "deepseek"]),
+            &subs(&["od", "deepseek"]),
             &HashSet::new(),
             &closed,
             now,
@@ -604,6 +673,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["od", "deepseek"]),
+            &subs(&["od", "deepseek"]),
             &HashSet::new(),
             &closed,
             now,
@@ -630,6 +700,10 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["od", "deepseek"]),
+            &billed(&[
+                ("od", Billing::Subscription),
+                ("deepseek", Billing::Metered),
+            ]),
             &HashSet::new(),
             &all_closed(&["od", "deepseek"]),
             now,
@@ -654,6 +728,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["od", "plain"]),
+            &billed(&[("od", Billing::Subscription), ("plain", Billing::Metered)]),
             &HashSet::new(),
             &all_closed(&["od", "plain"]),
             now,
@@ -689,6 +764,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["od", "other"]),
+            &subs(&["od", "other"]),
             &HashSet::new(),
             &all_closed(&["od", "other"]),
             now,
@@ -707,6 +783,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["od", "other"]),
+            &subs(&["od", "other"]),
             &HashSet::new(),
             &all_closed(&["od", "other"]),
             now,
@@ -720,7 +797,8 @@ mod tests {
     fn an_expired_pin_is_reported_and_selection_runs() {
         let now = now();
         let mut table = RouteTable::default();
-        table.note_usage("fresh", vec![window(now, 5 * 3600, 1.0)]);
+        table.note_usage("stale", vec![window(now, 5 * 3600, 1.0)]);
+        table.note_usage("fresh", vec![window(now, 5 * 3600, 0.5)]);
         table.remember(
             "m",
             "stale",
@@ -729,6 +807,10 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["stale", "fresh"]),
+            &billed(&[
+                ("stale", Billing::Subscription),
+                ("fresh", Billing::Subscription),
+            ]),
             &HashSet::new(),
             &all_closed(&["stale", "fresh"]),
             now,
@@ -769,6 +851,24 @@ mod tests {
     }
 
     #[test]
+    fn a_metered_pin_is_ignored() {
+        let now = now();
+        let mut table = RouteTable::default();
+        table.remember("m", "od", now);
+        let plan = table.plan(
+            "m",
+            &ids(&["od", "other"]),
+            &billed(&[("od", Billing::Metered), ("other", Billing::Metered)]),
+            &HashSet::new(),
+            &all_closed(&["od", "other"]),
+            now,
+            true,
+        );
+        assert_eq!(plan.kind, PlanKind::Ranked);
+        assert_eq!(plan.drop, Some(("od".into(), PinDrop::Ineligible)));
+    }
+
+    #[test]
     fn forgetting_the_pin_restarts_the_ladder() {
         let start = now();
         let mut table = RouteTable::default();
@@ -791,6 +891,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["od", "other"]),
+            &subs(&["od", "other"]),
             &HashSet::new(),
             &closed,
             now,
@@ -808,6 +909,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["od"]),
+            &subs(&["od"]),
             &HashSet::new(),
             &all_closed(&["od"]),
             now,
@@ -842,12 +944,13 @@ mod tests {
     }
 
     #[test]
-    fn config_order_breaks_ties_inside_a_class() {
+    fn config_order_breaks_ties_inside_subscriptions() {
         let now = now();
         let table = RouteTable::default();
         let plan = table.plan(
             "m",
             &ids(&["second", "first"]),
+            &subs(&["second", "first"]),
             &HashSet::new(),
             &all_closed(&["second", "first"]),
             now,
@@ -864,6 +967,7 @@ mod tests {
         let plan = table.plan(
             "m",
             &ids(&["deepseek"]),
+            &subs(&["deepseek"]),
             &HashSet::new(),
             &all_closed(&["deepseek"]),
             now,
@@ -872,6 +976,39 @@ mod tests {
         assert!(plan.drop.is_none());
         assert_eq!(plan.provider_ids, ids(&["deepseek"]));
         assert_eq!(table.pin("m").unwrap().provider_id, "od");
+    }
+
+    #[test]
+    fn metered_order_is_shuffled_but_keeps_every_provider() {
+        let now = now();
+        let table = RouteTable::default();
+        let candidates = ids(&["a", "b", "c"]);
+        let classes = billed(&[
+            ("a", Billing::Metered),
+            ("b", Billing::Metered),
+            ("c", Billing::Metered),
+        ]);
+        let mut observed = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let plan = table.plan(
+                "m",
+                &candidates,
+                &classes,
+                &HashSet::new(),
+                &all_closed(&["a", "b", "c"]),
+                now,
+                true,
+            );
+            assert_eq!(plan.kind, PlanKind::Ranked);
+            let mut sorted = plan.provider_ids.clone();
+            sorted.sort();
+            assert_eq!(sorted, candidates, "a shuffle must keep the whole set");
+            observed.insert(plan.provider_ids.join(","));
+        }
+        assert!(
+            observed.len() > 1,
+            "metered selection should vary between requests: {observed:?}"
+        );
     }
 
     #[test]

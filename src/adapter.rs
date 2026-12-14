@@ -372,6 +372,7 @@ mod tests {
             responses_base_url: None,
             api_key_env: "K".into(),
             auth: "api_key".into(),
+            billing: None,
             protocols: vec!["chat".into(), "responses".into()],
             quirks: quirks.map(str::to_string),
         }

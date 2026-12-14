@@ -183,6 +183,10 @@ pub struct Provider {
     /// `api_key` (env file) or `oauth` (one Grok subscription session per provider).
     #[serde(default = "default_auth")]
     pub auth: String,
+    /// Optional billing-class override. `None` inherits the built-in vendor's
+    /// class; custom endpoints default to metered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<crate::vendors::Billing>,
     #[serde(default = "default_all_protocols")]
     pub protocols: Vec<String>,
     #[serde(default)]
@@ -208,6 +212,18 @@ impl Provider {
     /// Grok subscription session, stored per provider id. Not an env API key.
     pub fn uses_oauth(&self) -> bool {
         self.auth == AUTH_OAUTH
+    }
+
+    /// Billing class used by the routing policy. An explicit override wins;
+    /// otherwise the built-in vendor decides. Custom and unknown vendors are
+    /// metered.
+    pub fn billing(&self) -> crate::vendors::Billing {
+        self.billing.unwrap_or_else(|| {
+            self.vendor
+                .as_deref()
+                .map(crate::vendors::billing)
+                .unwrap_or(crate::vendors::Billing::Metered)
+        })
     }
 
     /// Whether `POST /v1/messages/count_tokens` can be proxied to this provider.
@@ -837,8 +853,10 @@ quirks = "deepseek"
 # protocols = ["responses"]
 
 # A model is one logical entry for clients. `backends` lists the upstreams that
-# can serve it. Healthy providers are ordered by usage, then unknown capacity,
-# then balance; this list is only the tie-break. Later backends cover retryable
+# can serve it. Providers with an open circuit or an exhausted balance are
+# skipped. Subscription plans are tried before metered accounts: subscriptions
+# are ordered by remaining quota (no usage data counts as 0%), while metered
+# accounts are shuffled among the healthy ones. Later backends cover retryable
 # failures (same protocol, one hop each, never a loop).
 # Providers and upstream ids stay internal; clients only see `id`/aliases.
 [[models]]
@@ -899,6 +917,7 @@ mod tests {
                 responses_base_url: None,
                 api_key_env: "OD_KEY".into(),
                 auth: AUTH_API_KEY.into(),
+                billing: None,
                 protocols: default_all_protocols(),
                 quirks: Some("opendesign".into()),
             }],
@@ -1120,6 +1139,7 @@ mod tests {
             responses_base_url: None,
             api_key_env: "DS_KEY".into(),
             auth: AUTH_API_KEY.into(),
+            billing: None,
             protocols: protocols.iter().map(|p| (*p).to_string()).collect(),
             quirks: Some("deepseek".into()),
         });
@@ -1196,6 +1216,7 @@ mod tests {
             responses_base_url: None,
             api_key_env: String::new(),
             auth: AUTH_OAUTH.into(),
+            billing: None,
             protocols: vec!["responses".into()],
             quirks: None,
         });
@@ -1207,6 +1228,7 @@ mod tests {
             responses_base_url: None,
             api_key_env: String::new(),
             auth: AUTH_OAUTH.into(),
+            billing: None,
             protocols: vec!["responses".into()],
             quirks: None,
         });
@@ -1231,6 +1253,7 @@ mod tests {
             responses_base_url: None,
             api_key_env: "XAI_API_KEY".into(),
             auth: AUTH_API_KEY.into(),
+            billing: None,
             protocols: vec!["responses".into()],
             quirks: None,
         });
@@ -1252,6 +1275,7 @@ mod tests {
             responses_base_url: None,
             api_key_env: String::new(),
             auth: AUTH_OAUTH.into(),
+            billing: None,
             protocols: vec!["chat".into()],
             quirks: None,
         });
