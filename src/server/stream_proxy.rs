@@ -7,14 +7,14 @@ use axum::response::Response;
 use crate::stream;
 use crate::usage::{RequestRecord, Usage};
 
-use super::client::Upstream;
+use super::client::{ChatOutcome, ChatStream, ProxyError, Upstream};
 use super::error::{
     Protocol, circuit_open_response, gateway_error, mapped_upstream_status, no_backend_response,
     protocol_gateway_error, truncate_body, upstream_failure_response,
 };
 use super::failover::{
-    AttemptLoop, AttemptResult, AttemptsOutcome, attempt_candidates, note_circuit_error,
-    note_circuit_result, request_record, run_attempts,
+    AttemptLoop, AttemptResult, AttemptTarget, AttemptsOutcome, attempt_candidates,
+    note_circuit_error, note_circuit_result, request_record, run_attempts,
 };
 use super::log::{plog, plog_health, plog_route};
 use super::prepare::Prepared;
@@ -64,6 +64,50 @@ impl Drop for StreamGuard {
             self.state.finish_request(&record);
         }
     }
+}
+
+/// Record and render an upstream failure that arrived before a stream.
+#[allow(clippy::too_many_arguments)]
+fn stream_upstream_failure(
+    guard: &mut StreamGuard,
+    state: &AppState,
+    target: &AttemptTarget,
+    protocol_name: &str,
+    request_id: &str,
+    started: Instant,
+    status: u16,
+    body: &[u8],
+    upstream_request_id: Option<String>,
+) -> Response {
+    {
+        let record = guard.record_mut();
+        record.status = mapped_upstream_status(status);
+        record.upstream_status = Some(status);
+        record.bytes_out = body.len() as u64;
+        record.upstream_request_id = upstream_request_id;
+        record.error_code = Some(format!("upstream_{status}"));
+        record.duration_ms = started.elapsed().as_millis() as u64;
+        if !body.is_empty() {
+            record.upstream_body = Some(truncate_body(body));
+        }
+    }
+    let duration_ms = guard.record_mut().duration_ms;
+    state.note_health(
+        &target.provider.id,
+        status,
+        duration_ms,
+        Some(format!("http_{status}")),
+    );
+    guard.commit();
+    upstream_failure_response(
+        protocol_name,
+        status,
+        body,
+        &target.model.id,
+        target,
+        request_id,
+        target.upstream_protocol != protocol_name,
+    )
 }
 
 /// Which protocol a streaming proxy is carrying, and how its bytes are shaped.
@@ -253,7 +297,40 @@ pub(super) async fn proxy_stream(
                         if stream.status >= 400 || probe_gen.is_some() {
                             note_circuit_result(state, &target, stream.status, probe_gen);
                         }
-                        AttemptResult::Stream(stream)
+                        if stream.status < 400 {
+                            return AttemptResult::Stream(stream);
+                        }
+                        let ChatStream {
+                            status,
+                            headers,
+                            upstream_request_id,
+                            response,
+                        } = stream;
+                        let body =
+                            match tokio::time::timeout(Duration::from_secs(10), response.bytes())
+                                .await
+                            {
+                                Ok(Ok(body)) => body,
+                                Ok(Err(err)) => {
+                                    return AttemptResult::Error(ProxyError::Network(format!(
+                                        "cannot read upstream error body: {err}"
+                                    )));
+                                }
+                                Err(_) => {
+                                    return AttemptResult::Error(ProxyError::Timeout(
+                                        "upstream error body timed out".to_string(),
+                                    ));
+                                }
+                            };
+                        AttemptResult::Failure(ChatOutcome {
+                            status,
+                            headers,
+                            body: body.to_vec(),
+                            usage: None,
+                            quirks: Vec::new(),
+                            upstream_request_id,
+                            duration_ms: attempt_started.elapsed().as_millis() as u64,
+                        })
                     }
                     Err(err) => {
                         state.note_health(
@@ -346,6 +423,19 @@ pub(super) async fn proxy_stream(
                 "translation_failed",
                 &message,
                 &request_id,
+            );
+        }
+        AttemptResult::Failure(outcome) => {
+            return stream_upstream_failure(
+                &mut guard,
+                &state,
+                &target,
+                protocol_name,
+                &request_id,
+                started,
+                outcome.status,
+                &outcome.body,
+                outcome.upstream_request_id,
             );
         }
         AttemptResult::Response(_) => {

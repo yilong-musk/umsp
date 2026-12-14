@@ -7,6 +7,92 @@ use umsp::server::{AppState, build_router};
 
 use crate::common::*;
 
+fn seal_body(stream: bool, instructions: &str) -> serde_json::Value {
+    let mut body = responses_body(stream);
+    body["instructions"] = json!(instructions);
+    body["input"] = json!([
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        {"type": "reasoning", "id": "rs_1",
+         "summary": [{"type": "summary_text", "text": "keep this summary"}],
+         "encrypted_content": "foreign-seal"},
+        {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+    ]);
+    body
+}
+
+#[tokio::test]
+async fn a_foreign_seal_400_is_retried_without_the_seal() {
+    let dir = temp_dir("resp-seal-retry");
+    let (app, _, rec) = gateway(&dir, 50 * 1024 * 1024).await;
+    let response = app
+        .oneshot(responses_post(
+            seal_body(false, "seal retry buffered"),
+            "seal400",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let seen = rec.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "the first 400 must be retried once");
+    assert_eq!(seen[0]["input"][1]["encrypted_content"], "foreign-seal");
+    assert!(seen[1]["input"][1].get("encrypted_content").is_none());
+    assert_eq!(
+        seen[1]["input"][1]["summary"][0]["text"],
+        "keep this summary"
+    );
+}
+
+#[tokio::test]
+async fn a_foreign_seal_400_on_a_stream_is_retried_without_the_seal() {
+    let dir = temp_dir("resp-seal-retry-stream");
+    let (app, _, rec) = gateway(&dir, 50 * 1024 * 1024).await;
+    let response = app
+        .oneshot(responses_post(
+            seal_body(true, "seal retry stream"),
+            "seal400",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_bytes(response).await;
+    assert!(String::from_utf8_lossy(&body).contains("response.output_text.delta"));
+
+    let seen = rec.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "the first streamed 400 must be retried once");
+    assert!(seen[1]["input"][1].get("encrypted_content").is_none());
+    assert_eq!(
+        seen[1]["input"][1]["summary"][0]["text"],
+        "keep this summary"
+    );
+}
+
+#[tokio::test]
+async fn a_remembered_seal_is_stripped_before_the_next_request() {
+    let dir = temp_dir("resp-seal-memory");
+    let (app, _, rec) = gateway(&dir, 50 * 1024 * 1024).await;
+    let body = seal_body(false, "seal memory");
+
+    let first = app
+        .clone()
+        .oneshot(responses_post(body.clone(), "seal400"))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = app.oneshot(responses_post(body, "seal400")).await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+
+    let seen = rec.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "first request + retry + second request");
+    assert!(seen[2]["input"][1].get("encrypted_content").is_none());
+    assert_eq!(
+        seen[2]["input"][1]["summary"][0]["text"],
+        "keep this summary"
+    );
+}
+
 // Responses
 #[tokio::test]
 async fn responses_non_stream_relays_body_verbatim_and_records_usage() {

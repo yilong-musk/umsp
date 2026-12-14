@@ -294,7 +294,7 @@ pub(super) async fn proxy_non_stream(
     }
 
     match result {
-        AttemptResult::Response(outcome) => {
+        AttemptResult::Response(outcome) | AttemptResult::Failure(outcome) => {
             if let Some(message) = translation_error {
                 record.status = StatusCode::BAD_GATEWAY.as_u16();
                 record.upstream_status = Some(outcome.status);
