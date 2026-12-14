@@ -271,9 +271,27 @@ impl AppState {
             .forget_if(model, provider)
     }
 
-    /// Backends to try, in selection order. A live pin's provider is first, and
-    /// every backend of a provider is kept in configuration order. `use_pin`
-    /// false leaves the stored pin untouched.
+    /// Remember which provider served this conversation. The key is a hash of
+    /// the stable conversation prefix, not the whole request.
+    pub(super) fn note_conversation(&self, conversation: &str, provider: &str) {
+        self.inner
+            .routes
+            .lock()
+            .expect("route lock poisoned")
+            .note_conversation(conversation, provider, Instant::now());
+    }
+
+    /// Drop a conversation preference only when it still names `provider`.
+    pub(super) fn forget_conversation(&self, conversation: &str, provider: &str) -> bool {
+        self.inner
+            .routes
+            .lock()
+            .expect("route lock poisoned")
+            .forget_conversation(conversation, provider)
+    }
+
+    /// Backends to try, in selection order. A live conversation preference is
+    /// first, then a live model pin; `use_pin` false leaves both untouched.
     pub(super) fn route_targets(
         &self,
         model: &str,
@@ -281,6 +299,7 @@ impl AppState {
         excluded: &HashSet<String>,
         skipped: &HashSet<(String, String)>,
         use_pin: bool,
+        conversation: Option<&str>,
     ) -> Vec<AttemptTarget> {
         let mut ids = Vec::new();
         let mut billing = HashMap::new();
@@ -300,7 +319,10 @@ impl AppState {
         let (order, drop) = {
             let routes = self.inner.routes.lock().expect("route lock poisoned");
             let now = Instant::now();
-            let plan = routes.plan(model, &ids, &billing, excluded, &closed, now, use_pin);
+            let preferred = conversation.and_then(|key| routes.conversation_provider(key, now));
+            let plan = routes.plan_with_preference(
+                model, &ids, &billing, excluded, &closed, now, use_pin, preferred,
+            );
             let mut order = plan.provider_ids.clone();
             if plan.kind == PlanKind::Pinned {
                 let mut tail_excluded = excluded.clone();

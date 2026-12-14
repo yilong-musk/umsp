@@ -538,10 +538,15 @@ pub(super) async fn proxy_stream(
         )
     };
     let inflight = inflight.expect("a live stream holds the in-flight gauge");
+    // A stream only counts as a routing success when the pump reaches its
+    // clean end; recording it here would let a 200 that dies mid-stream steer
+    // the next request to the same provider.
+    let conversation = crate::reasoning::conversation_key(&client.name, &model.id, &payload);
     // From here on the pump owns the record and writes it when the stream ends.
     tokio::spawn(pump_stream(
         state.clone(),
         target.provider.id.clone(),
+        conversation,
         stream.response,
         tx,
         guard.take(),
@@ -633,6 +638,7 @@ impl PumpObserver {
 pub(super) async fn pump_stream(
     state: AppState,
     provider_id: String,
+    conversation: String,
     resp: reqwest::Response,
     tx: tokio::sync::mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
     mut record: RequestRecord,
@@ -789,6 +795,7 @@ pub(super) async fn pump_stream(
                 if state.forget_route(&record.requested_model, &provider_id) {
                     plog_route("route_unpin", &record.requested_model, &provider_id, &code);
                 }
+                state.forget_conversation(&conversation, &provider_id);
             }
             None => {
                 if state.circuits().record_success(&provider_id).is_some() {
@@ -799,6 +806,7 @@ pub(super) async fn pump_stream(
                         "success",
                     );
                 }
+                state.note_conversation(&conversation, &provider_id);
             }
         }
     }

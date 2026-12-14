@@ -36,6 +36,10 @@ pub fn pin_ttl(streak: u8) -> Duration {
 pub const USAGE_SNAPSHOT_TTL: Duration = Duration::from_secs(5 * 60);
 /// Balance is refreshed on a five-minute poll, so the snapshot outlives one miss.
 pub const BALANCE_SNAPSHOT_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long a conversation keeps preferring the provider that last served it.
+pub const CONVERSATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How many conversation preferences are kept.
+pub const CONVERSATION_MAX: usize = 1024;
 
 /// Read-only snapshot for admin surfaces.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +105,13 @@ pub struct Plan {
 pub struct RouteTable {
     capacity: HashMap<String, Capacity>,
     pins: HashMap<String, Pin>,
+    conversations: HashMap<String, ConversationAffinity>,
+}
+
+#[derive(Debug, Clone)]
+struct ConversationAffinity {
+    provider_id: String,
+    recorded_at: Instant,
 }
 
 impl RouteTable {
@@ -174,6 +185,51 @@ impl RouteTable {
         matches
     }
 
+    /// Record the provider that served a conversation. This is deliberately
+    /// separate from the model pin: it is scoped to one conversation and only
+    /// a hint, so health, exclusions and capacity still win.
+    pub fn note_conversation(&mut self, key: &str, provider: &str, now: Instant) {
+        self.conversations
+            .retain(|_, entry| now.saturating_duration_since(entry.recorded_at) < CONVERSATION_TTL);
+        if self.conversations.len() >= CONVERSATION_MAX && !self.conversations.contains_key(key) {
+            if let Some(oldest) = self
+                .conversations
+                .iter()
+                .min_by_key(|(_, entry)| entry.recorded_at)
+                .map(|(key, _)| key.clone())
+            {
+                self.conversations.remove(&oldest);
+            }
+        }
+        self.conversations.insert(
+            key.to_string(),
+            ConversationAffinity {
+                provider_id: provider.to_string(),
+                recorded_at: now,
+            },
+        );
+    }
+
+    /// The provider that last served this conversation, if the record is fresh.
+    pub fn conversation_provider(&self, key: &str, now: Instant) -> Option<&str> {
+        self.conversations.get(key).and_then(|entry| {
+            (now.saturating_duration_since(entry.recorded_at) < CONVERSATION_TTL)
+                .then_some(entry.provider_id.as_str())
+        })
+    }
+
+    /// Drop a conversation preference only when it still names `provider`.
+    pub fn forget_conversation(&mut self, key: &str, provider: &str) -> bool {
+        let matches = self
+            .conversations
+            .get(key)
+            .is_some_and(|entry| entry.provider_id == provider);
+        if matches {
+            self.conversations.remove(key);
+        }
+        matches
+    }
+
     pub fn pin(&self, model: &str) -> Option<&Pin> {
         self.pins.get(model)
     }
@@ -216,7 +272,33 @@ impl RouteTable {
         now: Instant,
         use_pin: bool,
     ) -> Plan {
+        self.plan_with_preference(
+            model, candidates, billing, excluded, closed, now, use_pin, None,
+        )
+    }
+
+    /// Like [`plan`](Self::plan), with an optional conversation preference.
+    ///
+    /// A healthy preferred provider leads the ranked list even when it is
+    /// metered and a subscription is available: staying on one provider is
+    /// what keeps prompt cache and reasoning state valid. The preference never
+    /// overrides an exclusion, an open circuit, an exhausted quota, or a
+    /// provider that cannot serve the model; the model pin and the normal
+    /// billing order still apply when it is unusable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_with_preference(
+        &self,
+        model: &str,
+        candidates: &[String],
+        billing: &HashMap<String, Billing>,
+        excluded: &HashSet<String>,
+        closed: &HashMap<String, bool>,
+        now: Instant,
+        use_pin: bool,
+        preferred: Option<&str>,
+    ) -> Plan {
         let mut drop = None;
+        let mut live_pin = None;
         if use_pin {
             if let Some(pin) = self.pins.get(model) {
                 let reason = if now.saturating_duration_since(pin.recorded_at) > pin.ttl {
@@ -237,15 +319,59 @@ impl RouteTable {
                 if let Some(reason) = reason {
                     drop = Some((pin.provider_id.clone(), reason));
                 } else {
-                    return Plan {
-                        provider_ids: vec![pin.provider_id.clone()],
-                        kind: PlanKind::Pinned,
-                        drop: None,
-                    };
+                    live_pin = Some(pin.provider_id.clone());
                 }
             }
         }
 
+        if let Some(preferred) = preferred {
+            if self.selectable(preferred, candidates, excluded, closed, now) {
+                let mut plan = self.ranked(candidates, billing, excluded, closed, now, drop);
+                if let Some(position) = plan.provider_ids.iter().position(|id| id == preferred) {
+                    let id = plan.provider_ids.remove(position);
+                    plan.provider_ids.insert(0, id);
+                }
+                return plan;
+            }
+        }
+
+        if let Some(pin) = live_pin {
+            return Plan {
+                provider_ids: vec![pin],
+                kind: PlanKind::Pinned,
+                drop: None,
+            };
+        }
+        self.ranked(candidates, billing, excluded, closed, now, drop)
+    }
+
+    fn selectable(
+        &self,
+        provider: &str,
+        candidates: &[String],
+        excluded: &HashSet<String>,
+        closed: &HashMap<String, bool>,
+        now: Instant,
+    ) -> bool {
+        !excluded.contains(provider)
+            && candidates.iter().any(|id| id == provider)
+            && !self.usage_exhausted(provider, now)
+            && self.healthy(
+                provider,
+                closed.get(provider).copied().unwrap_or(false),
+                now,
+            )
+    }
+
+    fn ranked(
+        &self,
+        candidates: &[String],
+        billing: &HashMap<String, Billing>,
+        excluded: &HashSet<String>,
+        closed: &HashMap<String, bool>,
+        now: Instant,
+        drop: Option<(String, PinDrop)>,
+    ) -> Plan {
         let eligible: Vec<(usize, &str)> = candidates
             .iter()
             .enumerate()
@@ -1000,6 +1126,120 @@ mod tests {
         assert!(
             observed.len() > 1,
             "metered selection should vary between requests: {observed:?}"
+        );
+    }
+
+    #[test]
+    fn a_conversation_preference_leads_even_a_metered_provider() {
+        let now = now();
+        let table = RouteTable::default();
+        let candidates = ids(&["sub", "metered"]);
+        let classes = billed(&[
+            ("sub", Billing::Subscription),
+            ("metered", Billing::Metered),
+        ]);
+        let plan = table.plan_with_preference(
+            "m",
+            &candidates,
+            &classes,
+            &HashSet::new(),
+            &all_closed(&["sub", "metered"]),
+            now,
+            true,
+            Some("metered"),
+        );
+        assert_eq!(plan.kind, PlanKind::Ranked);
+        assert_eq!(plan.provider_ids, ids(&["metered", "sub"]));
+    }
+
+    #[test]
+    fn a_conversation_preference_yields_to_an_open_circuit() {
+        let now = now();
+        let table = RouteTable::default();
+        let candidates = ids(&["sub", "metered"]);
+        let classes = billed(&[
+            ("sub", Billing::Subscription),
+            ("metered", Billing::Metered),
+        ]);
+        let mut closed = all_closed(&["sub", "metered"]);
+        closed.insert("metered".to_string(), false);
+        let plan = table.plan_with_preference(
+            "m",
+            &candidates,
+            &classes,
+            &HashSet::new(),
+            &closed,
+            now,
+            true,
+            Some("metered"),
+        );
+        assert_eq!(plan.provider_ids, ids(&["sub"]));
+        assert_eq!(plan.kind, PlanKind::Ranked);
+    }
+
+    #[test]
+    fn a_conversation_preference_yields_to_an_exhausted_quota() {
+        let now = now();
+        let mut table = RouteTable::default();
+        table.note_usage("metered", vec![window(now, 7 * 86400, 0.0)]);
+        let candidates = ids(&["metered", "sub"]);
+        let classes = billed(&[
+            ("metered", Billing::Metered),
+            ("sub", Billing::Subscription),
+        ]);
+        let plan = table.plan_with_preference(
+            "m",
+            &candidates,
+            &classes,
+            &HashSet::new(),
+            &all_closed(&["metered", "sub"]),
+            now,
+            true,
+            Some("metered"),
+        );
+        assert_eq!(plan.provider_ids, ids(&["sub"]));
+    }
+
+    #[test]
+    fn a_live_model_pin_is_ignored_when_the_conversation_preference_differs() {
+        let now = now();
+        let mut table = RouteTable::default();
+        assert!(table.remember("m", "sub", now));
+        let candidates = ids(&["sub", "metered"]);
+        let classes = billed(&[
+            ("sub", Billing::Subscription),
+            ("metered", Billing::Metered),
+        ]);
+        let plan = table.plan_with_preference(
+            "m",
+            &candidates,
+            &classes,
+            &HashSet::new(),
+            &all_closed(&["sub", "metered"]),
+            now,
+            true,
+            Some("metered"),
+        );
+        assert_eq!(plan.kind, PlanKind::Ranked);
+        assert_eq!(plan.provider_ids, ids(&["metered", "sub"]));
+        assert!(plan.drop.is_none());
+        assert_eq!(table.pin("m").unwrap().provider_id, "sub");
+    }
+
+    #[test]
+    fn conversation_memory_expires_after_a_day() {
+        let now = now();
+        let mut table = RouteTable::default();
+        table.note_conversation("conversation", "od", now);
+        assert_eq!(table.conversation_provider("conversation", now), Some("od"));
+        assert_eq!(
+            table.conversation_provider("conversation", now + CONVERSATION_TTL),
+            None
+        );
+        table.note_conversation("conversation", "deepseek", now + CONVERSATION_TTL);
+        assert_eq!(
+            table.conversation_provider("conversation", now + CONVERSATION_TTL),
+            Some("deepseek")
         );
     }
 
