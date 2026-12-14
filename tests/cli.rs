@@ -318,7 +318,7 @@ fn provider_add_needs_a_known_vendor() {
     assert!(text.contains("unknown vendor 'not-a-vendor'"), "{text}");
     assert!(
         text.contains(
-            "open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter"
+            "open-design, deepseek, grok, chatgpt, openai, anthropic, qwen-token-plan, opencode-go, command-code, openrouter"
         ),
         "{text}"
     );
@@ -346,6 +346,31 @@ fn provider_add_qwen_token_plan_writes_the_plan_endpoints() {
     assert!(
         cfg.contains("protocols = [\"chat\", \"responses\", \"messages\"]"),
         "{cfg}"
+    );
+}
+
+#[test]
+fn provider_add_openai_and_anthropic_use_direct_api_endpoints() {
+    let sb = Sandbox::new("direct-api-vendors");
+    sb.ok(&["provider", "add", "--vendor", "openai", "--no-key"], None);
+    sb.ok(
+        &["provider", "add", "--vendor", "anthropic", "--no-key"],
+        None,
+    );
+    let cfg = sb.read_config();
+    assert!(cfg.contains("vendor = \"openai\""), "{cfg}");
+    assert!(cfg.contains("https://api.openai.com/v1"), "{cfg}");
+    assert!(cfg.contains("OPENAI_API_KEY"), "{cfg}");
+    assert!(cfg.contains("vendor = \"anthropic\""), "{cfg}");
+    assert!(cfg.contains("https://api.anthropic.com/v1"), "{cfg}");
+    assert!(cfg.contains("ANTHROPIC_API_KEY"), "{cfg}");
+    assert!(
+        cfg.contains("protocols = [\"messages\"]"),
+        "Anthropic keeps the native Messages API only: {cfg}"
+    );
+    assert!(
+        !cfg.lines().any(|line| line.trim() == "auth = \"oauth\""),
+        "API-key vendors must not be written as OAuth providers: {cfg}"
     );
 }
 

@@ -95,6 +95,34 @@ pub const VENDORS: &[Vendor] = &[
         docs_url: Some("https://developers.openai.com/siwc/token-sharing-open-source"),
     },
     Vendor {
+        // Pay-as-you-go Platform API key. `chatgpt` above is the subscription
+        // grant on the same host: keep them separate so one never inherits the
+        // other's auth, headers or quota behaviour.
+        id: "openai",
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        anthropic_base_url: None,
+        responses_base_url: None,
+        protocols: &["chat", "responses"],
+        quirks: None,
+        auth: "api_key",
+        docs_url: Some("https://platform.openai.com/docs/api-reference"),
+    },
+    Vendor {
+        // Native Messages API. The OpenAI-compatible layer on the same host is
+        // documented for evaluation only, so Chat/Responses clients are
+        // translated instead of being sent to it.
+        id: "anthropic",
+        name: "Anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        anthropic_base_url: None,
+        responses_base_url: None,
+        protocols: &["messages"],
+        quirks: None,
+        auth: "api_key",
+        docs_url: Some("https://docs.anthropic.com/en/api/overview"),
+    },
+    Vendor {
         id: "qwen-token-plan",
         name: "Qwen Token Plan",
         base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
@@ -231,7 +259,7 @@ const SUBSCRIPTION_VENDORS: &[&str] = &[
 
 /// Vendors billed per call. Custom endpoints also default here.
 #[cfg(test)]
-const METERED_VENDORS: &[&str] = &["deepseek", "openrouter"];
+const METERED_VENDORS: &[&str] = &["deepseek", "openrouter", "openai", "anthropic"];
 
 /// Billing class for a catalogue vendor. Unknown ids (including the `custom`
 /// pseudo-vendor) default to metered.
@@ -308,8 +336,38 @@ mod tests {
         assert_eq!(billing("qwen-token-plan"), Billing::Subscription);
         assert_eq!(billing("deepseek"), Billing::Metered);
         assert_eq!(billing("openrouter"), Billing::Metered);
+        assert_eq!(billing("openai"), Billing::Metered);
+        assert_eq!(billing("anthropic"), Billing::Metered);
         assert_eq!(billing(CUSTOM), Billing::Metered);
         assert_eq!(billing("not-a-vendor"), Billing::Metered);
+    }
+
+    #[test]
+    fn openai_and_anthropic_are_direct_api_vendors() {
+        let openai = find("openai").expect("catalog entry");
+        assert_eq!(openai.base_url, "https://api.openai.com/v1");
+        assert!(openai.anthropic_base_url.is_none());
+        assert!(openai.responses_base_url.is_none());
+        assert_eq!(openai.protocols, &["chat", "responses"]);
+        assert!(openai.quirks.is_none());
+        assert_eq!(openai.auth, "api_key");
+        assert_ne!(
+            openai.auth,
+            find("chatgpt").expect("catalog entry").auth,
+            "the Platform API key and the ChatGPT plan grant stay separate vendors"
+        );
+
+        let anthropic = find("anthropic").expect("catalog entry");
+        assert_eq!(anthropic.base_url, "https://api.anthropic.com/v1");
+        assert!(anthropic.anthropic_base_url.is_none());
+        assert!(anthropic.responses_base_url.is_none());
+        assert_eq!(
+            anthropic.protocols,
+            &["messages"],
+            "Chat/Responses clients are translated instead of using Anthropic's eval-only OpenAI layer"
+        );
+        assert!(anthropic.quirks.is_none());
+        assert_eq!(anthropic.auth, "api_key");
     }
 
     #[test]
