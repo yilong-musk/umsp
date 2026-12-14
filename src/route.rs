@@ -15,14 +15,13 @@ pub use crate::capacity::{BalanceSample, Capacity, UsageWindow};
 
 /// Stickiness ladder. The first successful selection holds for five minutes,
 /// and each later selection of the same provider (after the previous window
-/// expired without a failure) steps one rung up, capped at six hours. A
+/// expired without a failure) steps one rung up, capped at one hour. A
 /// provider failure clears the model's record and the next success starts at
 /// the first rung again. Later successes inside a live window never extend it.
 pub const PIN_TTLS: &[Duration] = &[
     Duration::from_secs(5 * 60),
     Duration::from_secs(30 * 60),
     Duration::from_secs(60 * 60),
-    Duration::from_secs(6 * 60 * 60),
 ];
 
 /// Duration for the `streak`-th consecutive selection (1-based).
@@ -744,7 +743,7 @@ mod tests {
     fn repeated_selections_step_the_stickiness_ladder_and_cap() {
         let start = now();
         let mut table = RouteTable::default();
-        let steps = [5 * 60, 30 * 60, 60 * 60, 6 * 60 * 60, 6 * 60 * 60];
+        let steps = [5 * 60, 30 * 60, 60 * 60, 60 * 60, 60 * 60];
         let mut at = start;
         for (index, expected) in steps.iter().enumerate() {
             assert!(table.remember("m", "od", at), "selection {}", index + 1);
