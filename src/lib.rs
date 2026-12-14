@@ -23,6 +23,7 @@ pub mod model_defaults;
 pub mod pidfile;
 pub mod quirks;
 pub mod quota;
+pub mod reasoning;
 pub mod registry;
 pub mod route;
 pub mod server;
