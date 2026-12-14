@@ -27,6 +27,7 @@ use crate::registry;
 
 pub use client::{ChatOutcome, ChatStream, ProxyError, Upstream};
 pub use error::{gateway_error, messages_error, protocol_gateway_error};
+pub(crate) use handlers::DEFAULT_ANTHROPIC_VERSION;
 pub use log::plog;
 pub use state::{AppState, ProviderHealth};
 

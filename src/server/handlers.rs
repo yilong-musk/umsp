@@ -284,7 +284,7 @@ pub(super) async fn responses_handler(State(state): State<AppState>, req: Reques
 
 /// Default Anthropic API version injected when the client omits it; OD's
 /// `/v1/messages` rejects requests without one.
-pub(super) const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+pub(crate) const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub(super) fn with_default_anthropic_version(mut headers: HeaderMap) -> HeaderMap {
     if !headers.contains_key("anthropic-version") {

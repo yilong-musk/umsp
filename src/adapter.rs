@@ -129,6 +129,7 @@ struct DeepSeekAdapter;
 struct RadiusAdapter;
 struct SubscriptionAdapter;
 struct StepFunAdapter;
+struct AnthropicAdapter;
 
 static DEFAULT: DefaultAdapter = DefaultAdapter;
 static GROK: GrokAdapter = GrokAdapter;
@@ -139,6 +140,7 @@ static DEEPSEEK: DeepSeekAdapter = DeepSeekAdapter;
 static RADIUS: RadiusAdapter = RadiusAdapter;
 static SUBSCRIPTION: SubscriptionAdapter = SubscriptionAdapter;
 static STEPFUN: StepFunAdapter = StepFunAdapter;
+static ANTHROPIC: AnthropicAdapter = AnthropicAdapter;
 
 /// Resolve the static adapter for `provider`.
 ///
@@ -151,6 +153,7 @@ pub fn for_provider(provider: &Provider) -> &'static dyn ProviderAdapter {
         Some("grok") => &GROK,
         Some("chatgpt") => &CHATGPT,
         Some("opencode-go") => &OPENCODE_GO,
+        Some("anthropic") => &ANTHROPIC,
         Some("radius") => &RADIUS,
         Some("stepfun") => &STEPFUN,
         Some("kimi-code" | "minimax" | "mimo" | "zhipu") => &SUBSCRIPTION,
@@ -335,6 +338,18 @@ impl ProviderAdapter for StepFunAdapter {
     }
 }
 
+impl ProviderAdapter for AnthropicAdapter {
+    /// The Messages API requires `anthropic-version` on every request,
+    /// including the catalog fetch (`GET /v1/models`), which does not pass
+    /// through the client-header path where the version is injected.
+    fn catalog_headers(&self, _env: &EnvFile) -> Vec<(HeaderName, HeaderValue)> {
+        vec![(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static(crate::server::DEFAULT_ANTHROPIC_VERSION),
+        )]
+    }
+}
+
 impl ProviderAdapter for DeepSeekAdapter {
     fn health_poller(&self) -> HealthPoller {
         HealthPoller::DeepSeekBalance
@@ -453,6 +468,20 @@ mod tests {
             HealthPoller::SubscriptionQuota
         );
         assert!(!for_provider(&stepfun).has_catalog());
+    }
+
+    #[test]
+    fn anthropic_catalog_requests_carry_the_api_version() {
+        let p = provider(Some("anthropic"), None);
+        let headers = for_provider(&p).catalog_headers(&EnvFile::default());
+        let version = headers
+            .iter()
+            .find(|(name, _)| name == "anthropic-version")
+            .map(|(_, value)| value.to_str().unwrap());
+        assert_eq!(version, Some("2023-06-01"));
+        // The generic catalog path already sends a Bearer token; Anthropic
+        // accepts it as the API key, so no adapter-level auth rewrite is due.
+        assert_eq!(for_provider(&p).health_poller(), HealthPoller::None);
     }
 
     #[test]

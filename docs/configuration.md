@@ -143,12 +143,17 @@ api_key_env = "DEEPSEEK_API_KEY"
 protocols = ["chat", "responses", "messages"]
 quirks = "deepseek"                # also determines the count_tokens proxy
 
-# The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter, radius, kimi-code, minimax, stepfun, mimo, zhipu.
+# The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, openai, anthropic, qwen-token-plan, opencode-go, command-code, openrouter, radius, kimi-code, minimax, stepfun, mimo, zhipu.
 # Each vendor also carries a billing class: subscription plans (open-design,
 # grok, chatgpt, qwen-token-plan, opencode-go, command-code, radius,
 # kimi-code, minimax, stepfun, mimo, zhipu) are preferred over metered
-# accounts (deepseek, openrouter). The optional per-provider `billing` field
+# accounts (deepseek, openrouter, openai, anthropic). The optional per-provider `billing` field
 # overrides the inherited class; custom endpoints default to metered.
+# `openai` is the Platform API key (`https://api.openai.com/v1`, Chat and Responses);
+# `chatgpt` remains the separate subscription grant on the same host. `anthropic`
+# is the native Messages API (`https://api.anthropic.com/v1`, Messages only):
+# Chat and Responses clients are translated to `/v1/messages` rather than sent
+# to Anthropic's evaluation-only OpenAI compatibility layer.
 # Instances added with `--base-url` carry vendor = "custom" and keep their own endpoint,
 # protocols, and quirks; a provider with neither a catalog vendor nor "custom" is rejected.
 # `command-code` is the Command Code Provider API (`https://api.commandcode.ai/provider/v1`).
