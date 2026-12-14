@@ -28,6 +28,14 @@ This file records the behavior of OpenDesign (provider id `open-design`, called 
 | `thinking` / `reasoning_effort` | any Chat request | passed through as-is, no default values added (DS thinking mode is on by default) | Implemented |
 | balance exhausted (402) / auth failure (401) | upstream | 402 trips the circuit immediately for 10 minutes (DS) / 5 minutes (OD) and tries the next backend; 401 trips it for 5 minutes. Both map externally to 502 (`upstream_quota_exhausted` / `upstream_auth_failed`); once the circuit is open, 503 `temporarily_unavailable` | Implemented |
 
+## Responses (official DeepSeek)
+
+| Symptom | Trigger | Gateway handling | Status |
+|---|---|---|---|
+| 400 `The 'reasoning_text' in the thinking mode must be passed back to the API` | Responses history replayed from another provider: a reasoning item has no non-empty `reasoning_text`, or a tool-call step does not start with a reasoning item | Before the attempt: fill every reasoning item's `content` from its `summary`, else a single space; for every assistant step that makes a call or follows a tool result, move its first reasoning item to the front, or insert one carrying a space when it has none. `id`, `summary` and `encrypted_content` are kept. Only the `deepseek` vendor/quirks Responses target is rewritten. Ledger note: `reasoning_normalized:deepseek` | Implemented |
+
+Other Responses targets are left byte-for-byte unchanged. The Chat path's `reasoning_content` fill is the existing DeepSeek quirk above.
+
 ## General request-side rules
 
 - Only `model` (canonical/alias → upstream id) and quirk fields are changed; all other bytes are preserved (`system` arrays, `cache_control`, tool schemas, and unknown fields are left untouched).

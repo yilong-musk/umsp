@@ -150,7 +150,13 @@ pub(super) fn prepare_attempt(
     client_name: &str,
 ) -> std::result::Result<(Value, Vec<String>), String> {
     if target.upstream_protocol == client_protocol {
-        return Ok(attempt_payload(base, target, client_protocol, client_name));
+        let (mut payload, mut notes) = attempt_payload(base, target, client_protocol, client_name);
+        notes.extend(crate::reasoning::normalize(
+            &mut payload,
+            &target.provider,
+            &target.upstream_protocol,
+        ));
+        return Ok((payload, notes));
     }
     let translated = crate::translate::translate_request_with_budget(
         base,
@@ -192,6 +198,11 @@ pub(super) fn prepare_attempt(
         &mut body,
         &target.upstream_protocol,
         client_name,
+    ));
+    notes.extend(crate::reasoning::normalize(
+        &mut body,
+        &target.provider,
+        &target.upstream_protocol,
     ));
     Ok((body, notes))
 }
@@ -748,5 +759,106 @@ pub(super) fn request_record(
         client_disconnected: false,
         quirks,
         fallbacks: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AUTH_API_KEY, Model, Provider};
+    use serde_json::json;
+
+    fn provider(id: &str, vendor: &str, quirks: Option<&str>) -> Provider {
+        Provider {
+            id: id.into(),
+            vendor: Some(vendor.into()),
+            base_url: "https://example.test/v1".into(),
+            anthropic_base_url: None,
+            responses_base_url: None,
+            api_key_env: "KEY".into(),
+            auth: AUTH_API_KEY.into(),
+            billing: None,
+            protocols: vec!["responses".into(), "chat".into()],
+            quirks: quirks.map(str::to_string),
+        }
+    }
+
+    fn target(provider: Provider) -> AttemptTarget {
+        AttemptTarget {
+            model: Model {
+                id: "deepseek-v4.1-flash".into(),
+                aliases: Vec::new(),
+                context_length: 1_000_000,
+                context_lengths: Vec::new(),
+                max_completion_tokens: 64_000,
+                capabilities: Vec::new(),
+                display_name: None,
+                created: 0,
+                backends: Vec::new(),
+                description: None,
+            },
+            provider,
+            upstream: "deepseek-flash".into(),
+            upstream_protocol: "responses".into(),
+        }
+    }
+
+    #[test]
+    fn prepare_attempt_normalizes_deepseek_responses() {
+        let base = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "reasoning", "id": "rs_1",
+                 "summary": [{"type": "summary_text", "text": "Looking at the file"}],
+                 "encrypted_content": "abc"},
+                {"type": "function_call", "call_id": "c1", "name": "sh", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+            ],
+            "stream": false
+        });
+        let (body, notes) = prepare_attempt(
+            &base,
+            &target(provider("deepseek", "deepseek", Some("deepseek"))),
+            "responses",
+            "tester",
+        )
+        .unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note == "reasoning_normalized:deepseek")
+        );
+        assert_eq!(body["input"][1]["content"][0]["type"], "reasoning_text");
+        assert_eq!(
+            body["input"][1]["content"][0]["text"],
+            "Looking at the file"
+        );
+        assert_eq!(body["input"][1]["encrypted_content"], "abc");
+    }
+
+    #[test]
+    fn prepare_attempt_leaves_other_responses_targets_alone() {
+        let base = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "reasoning", "id": "rs_1",
+                 "summary": [{"type": "summary_text", "text": "Looking at the file"}],
+                 "encrypted_content": "abc"},
+                {"type": "function_call", "call_id": "c1", "name": "sh", "arguments": "{}"}
+            ],
+            "stream": false
+        });
+        let before = base["input"].clone();
+        let (body, notes) = prepare_attempt(
+            &base,
+            &target(provider("open-design", "open-design", Some("opendesign"))),
+            "responses",
+            "tester",
+        )
+        .unwrap();
+        assert!(!notes.iter().any(|note| note.starts_with("reasoning_")));
+        assert_eq!(body["input"], before);
     }
 }
