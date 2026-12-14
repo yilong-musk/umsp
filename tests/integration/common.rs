@@ -1322,7 +1322,7 @@ pub(crate) fn m4b_config(
         responses_base_url: None,
         api_key_env: "TEST_DS_KEY".into(),
         auth: "api_key".into(),
-        billing: Some(Billing::Subscription),
+        billing: Some(Billing::Metered),
         protocols: PROTOCOLS.iter().map(|s| s.to_string()).collect(),
         quirks: Some("deepseek".into()),
     });

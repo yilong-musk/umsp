@@ -127,7 +127,7 @@ log_retention_days = 30            # default retention for umsp usage prune
 [[providers]]
 id = "open-design"
 vendor = "open-design"             # built-in vendor: endpoints and quirks come from the catalog
-billing = "metered"                # optional override; built-in vendors inherit their class
+billing = "subscription"           # optional override; built-in vendors inherit their class
 base_url = "https://amr-link.open-design.ai/v1"
 anthropic_base_url = ""            # optional; Messages / count_tokens use it
 api_key_env = "OPEN_DESIGN_API_KEY" # variable name only; the value lives in the env file
@@ -144,11 +144,11 @@ protocols = ["chat", "responses", "messages"]
 quirks = "deepseek"                # also determines the count_tokens proxy
 
 # The vendor catalog lives in code (src/vendors.rs): open-design, deepseek, grok, chatgpt, qwen-token-plan, opencode-go, command-code, openrouter, radius, kimi-code, minimax, stepfun, mimo, zhipu.
-# Each vendor also carries a billing class: subscription plans (grok, chatgpt,
-# qwen-token-plan, opencode-go, command-code, radius, kimi-code, minimax,
-# stepfun, mimo, zhipu) are preferred over metered accounts (open-design,
-# deepseek, openrouter). The optional per-provider `billing` field overrides
-# the inherited class; custom endpoints default to metered.
+# Each vendor also carries a billing class: subscription plans (open-design,
+# grok, chatgpt, qwen-token-plan, opencode-go, command-code, radius,
+# kimi-code, minimax, stepfun, mimo, zhipu) are preferred over metered
+# accounts (deepseek, openrouter). The optional per-provider `billing` field
+# overrides the inherited class; custom endpoints default to metered.
 # Instances added with `--base-url` carry vendor = "custom" and keep their own endpoint,
 # protocols, and quirks; a provider with neither a catalog vendor nor "custom" is rejected.
 # `command-code` is the Command Code Provider API (`https://api.commandcode.ai/provider/v1`).
