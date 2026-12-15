@@ -244,7 +244,7 @@ pub struct SseEvent {
 pub struct OversizedEvent;
 
 #[derive(Debug, Default)]
-struct EventAcc {
+pub(crate) struct EventAcc {
     name: Option<String>,
     data: Vec<u8>,
     has_data: bool,
@@ -253,11 +253,17 @@ struct EventAcc {
 }
 
 impl EventAcc {
-    fn feed_line(&mut self, line: &[u8], max_event: usize, on_event: &mut impl FnMut(SseEvent)) {
+    pub(crate) fn feed_line(
+        &mut self,
+        line: &[u8],
+        max_event: usize,
+        on_event: &mut impl FnMut(SseEvent),
+    ) {
         if self.oversized {
             return;
         }
         let content = trim_eol(line);
+        let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
         if content.is_empty() {
             self.dispatch(on_event);
             return;

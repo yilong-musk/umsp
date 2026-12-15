@@ -239,9 +239,8 @@ pub struct RequestRecord {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_request_id: Option<String>,
-    /// Upstream error body (truncated) when the client got a UMSP envelope
-    /// instead of the raw response. Never client-visible; diagnosis only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Ignore diagnostics from legacy ledgers, including during export.
+    #[serde(skip)]
     pub upstream_body: Option<String>,
     #[serde(default)]
     pub client_disconnected: bool,
@@ -254,6 +253,10 @@ pub struct RequestRecord {
 }
 
 impl RequestRecord {
+    pub fn failed(&self) -> bool {
+        self.status >= 400 || self.error_code.is_some()
+    }
+
     pub fn total_tokens(&self) -> u64 {
         self.prompt_tokens + self.completion_tokens
     }
@@ -297,10 +300,7 @@ impl LogStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::fs::create_dir_all(&self.dir)?;
         let path = self.file_for(Local::now());
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let mut file = open_ledger(&path)?;
         file.write_all(&buf)?;
         Ok(())
     }
@@ -359,21 +359,11 @@ impl LogStore {
         out
     }
 
-    /// Delete files older than the cutoff date (YYYY-MM-DD stems).
     pub fn prune_before(&self, cutoff: DateTime<Utc>) -> std::io::Result<Vec<PathBuf>> {
-        let cutoff_stem = cutoff.with_timezone(&Local).format("%Y-%m-%d").to_string();
-        let mut removed = Vec::new();
-        for path in self.files() {
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if stem < cutoff_stem {
-                std::fs::remove_file(&path)?;
-                removed.push(path);
-            }
-        }
-        Ok(removed)
+        crate::usage_archive::prune(
+            self.dir.parent().expect("logs have a state directory"),
+            cutoff,
+        )
     }
 }
 
@@ -501,6 +491,20 @@ fn writer_loop(dir: PathBuf, rx: mpsc::Receiver<WriterCmd>) {
     }
 }
 
+fn open_ledger(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 fn write_line(dir: &Path, open: &mut Option<(String, std::fs::File)>, stem: &str, line: &[u8]) {
     if open.as_ref().is_some_and(|(cur, _)| cur != stem) {
         *open = None;
@@ -511,11 +515,7 @@ fn write_line(dir: &Path, open: &mut Option<(String, std::fs::File)>, stem: &str
                 return;
             }
             let path = dir.join(format!("{stem}.jsonl"));
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
+            match open_ledger(&path) {
                 Ok(file) => *open = Some((stem.to_string(), file)),
                 Err(_) => return,
             }
@@ -568,7 +568,7 @@ pub fn aggregate(records: &[RequestRecord]) -> Aggregate {
     let mut agg = Aggregate::default();
     for r in records {
         agg.requests += 1;
-        if r.status < 400 {
+        if !r.failed() {
             agg.ok += 1;
         } else {
             agg.errors += 1;

@@ -351,17 +351,16 @@ async fn responses_non_stream_without_usage_records_usage_missing() {
 }
 
 #[tokio::test]
-async fn responses_non_stream_failed_body_is_passed_through() {
+async fn responses_non_stream_failed_body_is_neutral() {
     let dir = temp_dir("resp-failed");
     let (app, _, _) = gateway(&dir, 50 * 1024 * 1024).await;
     let response = app
         .oneshot(responses_post(responses_body(false), "failed"))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     let value = body_json(response).await;
-    assert_eq!(value["status"], "failed");
-    assert_eq!(value["error"]["code"], "server_error");
+    assert_eq!(value["error"]["code"], "upstream_error");
     assert!(value.get("choices").is_none());
 }
 
@@ -508,7 +507,34 @@ async fn responses_stream_upstream_error_after_headers_emits_error_event() {
 }
 
 #[tokio::test]
-async fn responses_stream_upstream_error_before_headers_is_relayed_verbatim() {
+async fn translated_stream_failure_never_emits_a_success_terminal() {
+    for (mode, code) in [
+        ("sse-error", "upstream_stream_error"),
+        ("sse-stall", "upstream_stream_timeout"),
+    ] {
+        let dir = temp_dir(&format!("translated-{mode}"));
+        let (upstream, _) = start_upstream().await;
+        let mut cfg = config(&dir, upstream, 50 * 1024 * 1024);
+        cfg.providers[0].protocols = vec!["chat".into()];
+        cfg.server.stream_idle_timeout_s = 1;
+        let state = AppState::new(cfg, env_file(&dir)).unwrap();
+        let response = build_router(state)
+            .oneshot(responses_post(responses_body(true), mode))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = String::from_utf8(body_bytes(response).await).unwrap();
+        assert!(!text.contains("response.completed"), "{text}");
+        assert_eq!(text.matches("event: error").count(), 1, "{text}");
+        assert_eq!(text.matches("[DONE]").count(), 1, "{text}");
+        let row = wait_records(&dir, 1).await.remove(0);
+        assert_eq!(row.error_code.as_deref(), Some(code));
+        assert!(row.quirks.iter().any(|q| q == "translated:responses->chat"));
+    }
+}
+
+#[tokio::test]
+async fn responses_stream_upstream_error_before_headers_is_neutral() {
     let dir = temp_dir("resp-401");
     let (app, _, _) = gateway(&dir, 50 * 1024 * 1024).await;
     let response = app

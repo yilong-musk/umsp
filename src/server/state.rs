@@ -488,7 +488,10 @@ impl AppState {
         } else {
             None
         };
-        self.inner.budgets.reload(&state_dir);
+        self.inner
+            .budgets
+            .reload(&state_dir)
+            .map_err(|e| crate::error::UmspError::other("BUDGET_RELOAD", e.to_string()))?;
         let next_cfg = Arc::new(cfg);
         let next_env = Arc::new(env);
 
@@ -542,7 +545,7 @@ impl AppState {
         let entry = health.entry(provider.to_string()).or_default();
         entry.last_status = Some(status);
         entry.last_latency_ms = Some(latency_ms);
-        if status < 400 {
+        if (200..300).contains(&status) && error.is_none() {
             entry.last_success = Some(util::now_rfc3339());
             entry.last_error = None;
         } else {

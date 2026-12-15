@@ -4,7 +4,6 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use super::client::ProxyError;
-use super::failover::AttemptTarget;
 
 /// Client-facing API protocol served by the gateway.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,91 +184,17 @@ pub(super) fn client_response_headers(
         .collect()
 }
 
-pub(super) fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
-}
-
-/// Replace `needle` only where it stands alone, so `deepseek` inside
-/// `deepseek-v4.1-flash` is left alone.
-pub(super) fn replace_token(text: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find(needle) {
-        let before_ok = rest[..pos]
-            .chars()
-            .next_back()
-            .map(|c| !is_token_char(c))
-            .unwrap_or(true);
-        let after = &rest[pos + needle.len()..];
-        let after_ok = after
-            .chars()
-            .next()
-            .map(|c| !is_token_char(c))
-            .unwrap_or(true);
-        out.push_str(&rest[..pos]);
-        if before_ok && after_ok {
-            out.push_str(replacement);
-        } else {
-            out.push_str(needle);
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Rewrite upstream identifiers out of a body the client will see.
-pub(super) fn scrub_upstream_identifiers(
-    body: &[u8],
-    model_id: &str,
-    target: &AttemptTarget,
-) -> Vec<u8> {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return body.to_vec();
-    };
-    let text = replace_token(text, &target.upstream, model_id);
-    replace_token(&text, &target.provider.id, "umsp").into_bytes()
-}
-
-/// Keep a bounded copy of an upstream body in the ledger for diagnosis.
-pub(super) fn truncate_body(body: &[u8]) -> String {
-    const LIMIT: usize = 2048;
-    let text = String::from_utf8_lossy(body);
-    let mut out: String = text.chars().take(LIMIT).collect();
-    if text.chars().count() > LIMIT {
-        out.push('…');
-    }
-    out
-}
-
-/// Turn a final upstream failure into a client-facing response.
-///
-/// Client-caused 4xx keep their status and their (scrubbed) body so callers can
-/// still fix their requests. Everything else becomes a UMSP envelope with a
-/// neutral message: the upstream status and body stay in the ledger, keyed by
-/// `x-umsp-request-id`.
 /// Status the client sees for an upstream failure. Client-caused 4xx keep their
 /// status; authentication, quota and server failures become gateway errors so a
 /// caller never mistakes an upstream problem for its own.
 pub(super) fn mapped_upstream_status(status: u16) -> u16 {
     match status {
-        401..=403 | 426 | 500..=599 => 502,
+        300..=399 | 401..=403 | 426 | 500..=599 => 502,
         other => other,
     }
 }
 
-pub(super) fn upstream_failure_response(
-    protocol: &str,
-    status: u16,
-    body: &[u8],
-    model_id: &str,
-    target: &AttemptTarget,
-    request_id: &str,
-    rewrite_error: bool,
-) -> Response {
+pub(super) fn upstream_failure_response(protocol: &str, status: u16, request_id: &str) -> Response {
     if status == 426 {
         return protocol_gateway_error(
             protocol,
@@ -280,50 +205,13 @@ pub(super) fn upstream_failure_response(
         );
     }
     if (400..500).contains(&status) && !matches!(status, 401..=403 | 429) {
-        if rewrite_error {
-            let message = crate::translate::error_message(body)
-                .map(|message| {
-                    String::from_utf8_lossy(&scrub_upstream_identifiers(
-                        message.as_bytes(),
-                        model_id,
-                        target,
-                    ))
-                    .into_owned()
-                })
-                .unwrap_or_else(|| "the upstream service rejected the request".to_string());
-            return protocol_gateway_error(
-                protocol,
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
-                "upstream_rejected",
-                &message,
-                request_id,
-            );
-        }
-        if body.is_empty() {
-            return protocol_gateway_error(
-                protocol,
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
-                "upstream_rejected",
-                "the upstream service rejected the request",
-                request_id,
-            );
-        }
-        let builder = Response::builder()
-            .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .header("x-umsp-request-id", request_id);
-        return builder
-            .body(Body::from(scrub_upstream_identifiers(
-                body, model_id, target,
-            )))
-            .unwrap_or_else(|_| {
-                gateway_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "response_build_failed",
-                    "failed to build response",
-                    request_id,
-                )
-            });
+        return protocol_gateway_error(
+            protocol,
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+            "upstream_rejected",
+            "the upstream service rejected the request",
+            request_id,
+        );
     }
 
     let client_status =
@@ -356,13 +244,6 @@ pub(super) fn upstream_failure_response(
 impl IntoResponse for ProxyError {
     fn into_response(self) -> Response {
         let status = self.status();
-        let message = match &self {
-            ProxyError::MissingKey { provider, env } => {
-                format!("upstream key for provider '{provider}' is missing; set {env}")
-            }
-            ProxyError::Auth(msg) => msg.clone(),
-            ProxyError::Timeout(msg) | ProxyError::Network(msg) => msg.clone(),
-        };
-        gateway_error(status, self.code(), &message, "-")
+        gateway_error(status, self.code(), self.client_message(), "-")
     }
 }

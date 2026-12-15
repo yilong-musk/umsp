@@ -16,11 +16,12 @@
 //! the next day's ledger file; its `hour` therefore predates the file stem.
 //! Queries read one day of slack on both sides, so those rows are found.
 
+use crate::util::{UsageFileLock, atomic_write};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use chrono::{DateTime, Duration, Local, SecondsFormat, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -54,8 +55,12 @@ impl HourRow {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct SourceMeta {
     len: u64,
-    mtime_s: u64,
-    mtime_ns: u32,
+    device: u64,
+    inode: u64,
+    ctime_s: i64,
+    ctime_ns: i64,
+    mtime_s: i64,
+    mtime_ns: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -72,16 +77,14 @@ fn sources_path(state_dir: &Path) -> PathBuf {
 }
 
 fn source_meta(meta: &fs::Metadata) -> SourceMeta {
-    let (mtime_s, mtime_ns) = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs(), d.subsec_nanos()))
-        .unwrap_or((0, 0));
     SourceMeta {
         len: meta.len(),
-        mtime_s,
-        mtime_ns,
+        device: meta.dev(),
+        inode: meta.ino(),
+        ctime_s: meta.ctime(),
+        ctime_ns: meta.ctime_nsec(),
+        mtime_s: meta.mtime(),
+        mtime_ns: meta.mtime_nsec(),
     }
 }
 
@@ -95,9 +98,7 @@ fn read_state(state_dir: &Path) -> SourceState {
 fn write_state(state_dir: &Path, state: &SourceState) -> io::Result<()> {
     let raw = serde_json::to_string(state).map_err(io::Error::other)?;
     let path = sources_path(state_dir);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, raw)?;
-    fs::rename(tmp, path)
+    atomic_write(&path, raw.as_bytes(), 0o600)
 }
 
 fn hour_of(ts: &str) -> Option<DateTime<Utc>> {
@@ -108,23 +109,30 @@ fn hour_of(ts: &str) -> Option<DateTime<Utc>> {
 }
 
 fn build_day(log_path: &Path) -> io::Result<Vec<HourRow>> {
-    let raw = fs::read_to_string(log_path)?;
+    let reader = io::BufReader::new(fs::File::open(log_path)?);
     let mut buckets: BTreeMap<(String, String), HourRow> = BTreeMap::new();
-    for line in raw.lines() {
+    for (index, line) in reader.lines().enumerate() {
+        let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(record) = serde_json::from_str::<RequestRecord>(line) else {
-            continue;
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid ledger record at {}:{}",
+                    log_path.display(),
+                    index + 1
+                ),
+            )
         };
+        let record: RequestRecord = serde_json::from_str(&line).map_err(|_| invalid())?;
         // Pre-routing failures have no provider: they never reached an
         // upstream, so they are not part of any provider's lifetime.
         if record.provider.is_empty() {
             continue;
         }
-        let Some(hour) = hour_of(&record.ts) else {
-            continue;
-        };
+        let hour = hour_of(&record.ts).ok_or_else(invalid)?;
         let key = (
             hour.to_rfc3339_opts(SecondsFormat::Secs, true),
             record.provider.clone(),
@@ -135,7 +143,7 @@ fn build_day(log_path: &Path) -> io::Result<Vec<HourRow>> {
             ..HourRow::default()
         });
         row.requests += 1;
-        if record.status >= 400 {
+        if record.failed() {
             row.errors += 1;
         }
         row.prompt_tokens += record.prompt_tokens;
@@ -156,17 +164,56 @@ fn write_day(path: &Path, rows: &[HourRow]) -> io::Result<()> {
         out.push_str(&serde_json::to_string(row).map_err(io::Error::other)?);
         out.push('\n');
     }
-    let tmp = path.with_extension("jsonl.tmp");
-    fs::write(&tmp, out)?;
-    fs::rename(tmp, path)
+    atomic_write(path, out.as_bytes(), 0o600)
 }
 
 /// Rebuild every ledger day whose size or mtime changed since the last run.
-///
-/// Returns the number of rebuilt days. Safe to call from the server tick and
-/// from `umsp usage`: concurrent writers produce the same rows and each file
-/// replacement is atomic.
 pub fn refresh(state_dir: &Path) -> io::Result<usize> {
+    let _lock = UsageFileLock::acquire(&sources_path(state_dir))?;
+    refresh_locked(state_dir, None).map(|(count, _)| count)
+}
+
+pub(crate) fn prune(state_dir: &Path, cutoff: DateTime<Utc>) -> io::Result<Vec<PathBuf>> {
+    if cutoff > Utc::now() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "prune cutoff cannot be in the future",
+        ));
+    }
+    let _lock = UsageFileLock::acquire(&sources_path(state_dir))?;
+    let cutoff = cutoff.with_timezone(&Local).date_naive();
+    let (_, candidates) = refresh_locked(state_dir, Some(cutoff))?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    for dir in [
+        archive_dir(state_dir),
+        state_dir.join("usage"),
+        state_dir.to_path_buf(),
+    ] {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    let mut removed = Vec::new();
+    for (path, expected) in candidates {
+        if source_meta(&fs::symlink_metadata(&path)?) != expected {
+            return Err(io::Error::other(format!(
+                "ledger changed during prune: {}",
+                path.display()
+            )));
+        }
+        fs::remove_file(&path)?;
+        removed.push(path);
+    }
+    Ok(removed)
+}
+
+type PruneCandidates = Vec<(PathBuf, SourceMeta)>;
+
+fn refresh_locked(
+    state_dir: &Path,
+    cutoff: Option<chrono::NaiveDate>,
+) -> io::Result<(usize, PruneCandidates)> {
+    let mut candidates = Vec::new();
     let logs = state_dir.join("logs");
     let dir = archive_dir(state_dir);
     fs::create_dir_all(&dir)?;
@@ -175,11 +222,12 @@ pub fn refresh(state_dir: &Path) -> io::Result<usize> {
 
     let entries = match fs::read_dir(&logs) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, candidates)),
         Err(e) => return Err(e),
     };
 
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
             continue;
@@ -191,14 +239,32 @@ pub fn refresh(state_dir: &Path) -> io::Result<usize> {
         else {
             continue;
         };
+        let Ok(date) = chrono::NaiveDate::parse_from_str(&stem, "%Y-%m-%d") else {
+            continue;
+        };
+        if date.format("%Y-%m-%d").to_string() != stem
+            || !entry.file_type()?.is_file()
+            || cutoff.is_some_and(|cut| date >= cut || date >= Local::now().date_naive())
+        {
+            continue;
+        }
         let meta = entry.metadata()?;
         let current = source_meta(&meta);
         let archived = dir.join(format!("{stem}.jsonl"));
-        if state.files.get(&stem) == Some(&current) && archived.exists() {
+        if cutoff.is_none() && state.files.get(&stem) == Some(&current) && archived.exists() {
             continue;
         }
         let rows = build_day(&path)?;
+        if cutoff.is_some() && source_meta(&fs::symlink_metadata(&path)?) != current {
+            return Err(io::Error::other(format!(
+                "ledger changed during archive: {}",
+                path.display()
+            )));
+        }
         write_day(&archived, &rows)?;
+        if cutoff.is_some() {
+            candidates.push((path, current.clone()));
+        }
         state.files.insert(stem, current);
         rebuilt += 1;
     }
@@ -209,55 +275,72 @@ pub fn refresh(state_dir: &Path) -> io::Result<usize> {
         .files
         .retain(|stem, _| logs.join(format!("{stem}.jsonl")).exists());
     write_state(state_dir, &state)?;
-    Ok(rebuilt)
+    Ok((rebuilt, candidates))
 }
 
 /// Read archive rows whose hour falls in `[from, to)`.
 pub fn read_range(state_dir: &Path, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<HourRow> {
-    let dir = archive_dir(state_dir);
-    let Ok(_) = fs::create_dir_all(&dir) else {
-        return Vec::new();
-    };
+    try_read_range(state_dir, from, to).unwrap_or_default()
+}
+
+pub(crate) fn try_read_range(
+    state_dir: &Path,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> io::Result<Vec<HourRow>> {
     let start = (from.with_timezone(&Local).date_naive() - Duration::days(1))
         .format("%Y-%m-%d")
         .to_string();
     let end = (to.with_timezone(&Local).date_naive() + Duration::days(1))
         .format("%Y-%m-%d")
         .to_string();
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
     let mut rows = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if stem < start.as_str() || stem > end.as_str() {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        for line in raw.lines() {
-            let Ok(row) = serde_json::from_str::<HourRow>(line) else {
-                continue;
-            };
-            let Ok(hour) = DateTime::parse_from_rfc3339(&row.hour) else {
-                continue;
-            };
-            let hour = hour.with_timezone(&Utc);
+    visit_archive(
+        state_dir,
+        |stem| stem >= start.as_str() && stem <= end.as_str(),
+        |hour, row| {
             if hour >= from && hour < to {
                 rows.push(row);
             }
+        },
+    )?;
+    rows.sort_by(|a, b| (&a.hour, &a.provider).cmp(&(&b.hour, &b.provider)));
+    Ok(rows)
+}
+
+fn visit_archive(
+    state_dir: &Path,
+    include: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(DateTime<Utc>, HourRow),
+) -> io::Result<()> {
+    for entry in fs::read_dir(archive_dir(state_dir))? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+            || !path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(&include)
+        {
+            continue;
+        }
+        let reader = io::BufReader::new(fs::File::open(&path)?);
+        for (index, line) in reader.lines().enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let invalid = || {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid archive record at {}:{}", path.display(), index + 1),
+                )
+            };
+            let row: HourRow = serde_json::from_str(&line).map_err(|_| invalid())?;
+            let hour = DateTime::parse_from_rfc3339(&row.hour).map_err(|_| invalid())?;
+            visit(hour.with_timezone(&Utc), row);
         }
     }
-    rows.sort_by(|a, b| (&a.hour, &a.provider).cmp(&(&b.hour, &b.provider)));
-    rows
+    Ok(())
 }
 
 /// Lifetime totals for one provider (over the rows passed in).
@@ -327,28 +410,19 @@ pub fn totals(rows: &[HourRow]) -> BTreeMap<String, ProviderTotal> {
 
 /// Earliest archived hour, for `--since all` reporting.
 pub fn earliest(state_dir: &Path) -> Option<DateTime<Utc>> {
-    let dir = archive_dir(state_dir);
-    let entries = fs::read_dir(dir).ok()?;
+    try_earliest(state_dir).unwrap_or_default()
+}
+
+pub(crate) fn try_earliest(state_dir: &Path) -> io::Result<Option<DateTime<Utc>>> {
     let mut earliest: Option<DateTime<Utc>> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        for line in raw.lines() {
-            let Ok(row) = serde_json::from_str::<HourRow>(line) else {
-                continue;
-            };
-            if let Ok(hour) = DateTime::parse_from_rfc3339(&row.hour) {
-                let hour = hour.with_timezone(&Utc);
-                earliest = Some(earliest.map_or(hour, |current| current.min(hour)));
-            }
-        }
-    }
-    earliest
+    visit_archive(
+        state_dir,
+        |_| true,
+        |hour, _| {
+            earliest = Some(earliest.map_or(hour, |current| current.min(hour)));
+        },
+    )?;
+    Ok(earliest)
 }
 
 /// Local date key for a UTC hour, used by `--granularity day`.
@@ -430,7 +504,11 @@ mod tests {
             &[
                 record("2026-12-10T01:10:00Z", "od", 200, (10, 5)),
                 record("2026-12-10T01:50:00Z", "od", 502, (7, 3)),
-                record("2026-12-10T02:05:00Z", "deepseek", 200, (1, 1)),
+                RequestRecord {
+                    error_code: Some("upstream_stream_error".to_string()),
+                    stream: true,
+                    ..record("2026-12-10T02:05:00Z", "deepseek", 200, (1, 1))
+                },
             ],
         );
         assert_eq!(refresh(&dir).unwrap(), 1);
@@ -453,6 +531,7 @@ mod tests {
 
         let totals = totals(&rows);
         assert_eq!(totals["od"].requests, 2);
+        assert_eq!(totals["deepseek"].errors, 1);
         assert_eq!(totals["od"].first_hour, "2026-12-10T01:00:00Z");
         assert_eq!(totals["od"].last_hour, "2026-12-10T01:00:00Z");
         let _ = fs::remove_dir_all(&dir);

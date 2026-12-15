@@ -100,39 +100,50 @@ pub(super) async fn auth_middleware(
     }
 }
 
-/// The output tokens a request may produce, which is what a token budget
-/// reserves. Without a usable cap the model's own limit is used, and a
-/// client cap above it is clamped to it. Chat `n` multiplies the cap.
-fn requested_output_cap(protocol: Protocol, payload: &Value, model_max: u64) -> u64 {
-    let field = |key: &str| payload.get(key).and_then(positive_token_count);
-    let cap = match protocol {
-        Protocol::Chat => field("max_completion_tokens").max(field("max_tokens")),
-        Protocol::Responses => field("max_output_tokens"),
-        Protocol::Messages => field("max_tokens"),
-        Protocol::Pi => payload
-            .pointer("/options/maxTokens")
-            .and_then(positive_token_count),
-    };
-    let cap = match (cap, model_max) {
-        (Some(cap), 0) => cap,
-        (Some(cap), max) => cap.min(max),
-        (None, max) => max,
-    };
-    let choices = match protocol {
-        Protocol::Chat => payload.get("n").and_then(positive_token_count).unwrap_or(1),
+/// Apply the same per-choice limit to the request that admission reserves.
+fn apply_output_cap(protocol: Protocol, payload: &mut Value, model_max: u64) -> Option<u64> {
+    let count = |v: &Value| v.as_u64().filter(|n| *n > 0);
+    let choices = match (protocol, payload.get("n")) {
+        (Protocol::Chat, Some(n)) => count(n)?,
         _ => 1,
     };
-    cap.saturating_mul(choices)
-}
-
-/// A positive JSON number as a whole count (floats rounded up).
-fn positive_token_count(value: &Value) -> Option<u64> {
-    if let Some(n) = value.as_u64() {
-        return (n > 0).then_some(n);
+    let fields = match protocol {
+        Protocol::Pi => {
+            let options = payload
+                .as_object_mut()?
+                .entry("options")
+                .or_insert_with(|| serde_json::json!({}));
+            options.as_object_mut()?
+        }
+        _ => payload.as_object_mut()?,
+    };
+    let keys: &[&str] = match protocol {
+        Protocol::Chat => &["max_tokens", "max_completion_tokens"],
+        Protocol::Responses => &["max_output_tokens"],
+        Protocol::Messages => &["max_tokens"],
+        Protocol::Pi => &["maxTokens"],
+    };
+    let mut cap = 0;
+    for &key in keys {
+        if let Some(value) = fields.get_mut(key) {
+            let requested = count(value)?;
+            let effective = if model_max == 0 {
+                requested
+            } else {
+                requested.min(model_max)
+            };
+            *value = Value::from(effective);
+            cap = cap.max(effective);
+        }
     }
-    let f = value.as_f64()?;
-    // `as` saturates at u64::MAX for huge finite values.
-    (f.is_finite() && f > 0.0).then(|| f.ceil() as u64)
+    if cap == 0 {
+        if model_max == 0 {
+            return None;
+        }
+        fields.insert(keys[0].to_string(), Value::from(model_max));
+        cap = model_max;
+    }
+    cap.checked_mul(choices)
 }
 
 /// A client-facing rejection from the auth layer, in the caller's protocol
@@ -263,7 +274,7 @@ pub(super) async fn prepare_request(
     };
     let bytes_in = bytes.len() as u64;
 
-    let payload: Value = match serde_json::from_slice(&bytes) {
+    let mut payload: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(err) => {
             return Err(reject(
@@ -351,12 +362,30 @@ pub(super) async fn prepare_request(
     // Token budget: reserve the output the call may produce. Only model-call routes
     // carry a slot (count_tokens is free and never reserves).
     if let (Some(budget), Some(slot)) = (client.budget_tokens, budget_slot) {
-        let amount = requested_output_cap(protocol, &payload, model.max_completion_tokens);
+        let Some(amount) = apply_output_cap(protocol, &mut payload, model.max_completion_tokens)
+        else {
+            return Err(reject(
+                StatusCode::BAD_REQUEST,
+                "output_limit_required",
+                &requested_model,
+                bytes_in,
+                "specify positive integer output limits and a valid choice count".into(),
+            ));
+        };
         match state
             .budgets()
             .try_reserve(&client.name, budget, amount, &request_id)
         {
             Ok(reservation) => slot.fill(reservation),
+            Err(denied @ crate::limits::BudgetDenied::Unavailable) => {
+                return Err(reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "budget_unavailable",
+                    &requested_model,
+                    bytes_in,
+                    denied.message(),
+                ));
+            }
             Err(denied) => {
                 return Err(reject(
                     StatusCode::FORBIDDEN,
@@ -477,35 +506,34 @@ mod tests {
 
     #[test]
     fn output_cap_uses_the_field_the_model_default_and_n() {
-        let chat = |body: Value| requested_output_cap(Protocol::Chat, &body, 1000);
+        let chat = |mut body: Value| apply_output_cap(Protocol::Chat, &mut body, 1000);
         assert_eq!(
             chat(json!({"max_tokens": 20, "max_completion_tokens": 99})),
-            99
+            Some(99)
         );
-        assert_eq!(chat(json!({})), 1000, "uncapped reserves the model default");
+        assert_eq!(chat(json!({"max_tokens": 30, "n": 3})), Some(90));
+        assert_eq!(chat(json!({"max_tokens": 10.2})), None);
+        assert_eq!(chat(json!({"max_tokens": -5})), None);
+        assert_eq!(chat(json!({"max_tokens": "64"})), None);
+        assert_eq!(chat(json!({"n": 0})), None);
+        let mut body = json!({"max_output_tokens": 5000, "n": 4});
         assert_eq!(
-            chat(json!({"max_tokens": 5000})),
-            1000,
-            "clamped to the model"
+            apply_output_cap(Protocol::Responses, &mut body, 1000),
+            Some(1000)
         );
-        assert_eq!(chat(json!({"max_tokens": 30, "n": 3})), 90);
-        assert_eq!(chat(json!({"max_tokens": 10.2})), 11, "floats round up");
-        assert_eq!(chat(json!({"max_tokens": -5})), 1000, "unusable cap");
-        assert_eq!(chat(json!({"max_tokens": "64"})), 1000, "unusable cap");
+        assert_eq!(body["max_output_tokens"], 1000);
         assert_eq!(
-            requested_output_cap(
-                Protocol::Responses,
-                &json!({"max_output_tokens": 64, "n": 4}),
-                1000
-            ),
-            64,
-            "n only multiplies Chat"
+            apply_output_cap(Protocol::Messages, &mut json!({"max_tokens": 64}), 0),
+            Some(64)
         );
+        let mut uncapped = json!({"messages": [{"role":"user","content":"hello"}]});
+        assert_eq!(apply_output_cap(Protocol::Chat, &mut uncapped, 0), None);
         assert_eq!(
-            requested_output_cap(Protocol::Messages, &json!({"max_tokens": 64}), 0),
-            64,
-            "no model default: the cap stands"
+            apply_output_cap(Protocol::Chat, &mut uncapped, 1000),
+            Some(1000)
         );
-        assert_eq!(requested_output_cap(Protocol::Messages, &json!({}), 0), 0);
+        let translated =
+            crate::translate::translate_request(&uncapped, "chat", "messages").unwrap();
+        assert_eq!(translated.body["max_tokens"], 1000);
     }
 }

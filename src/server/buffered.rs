@@ -7,8 +7,7 @@ use axum::response::Response;
 use super::client::Upstream;
 use super::error::{
     Protocol, circuit_open_response, client_response_headers, gateway_error,
-    mapped_upstream_status, no_backend_response, protocol_gateway_error, truncate_body,
-    upstream_failure_response,
+    mapped_upstream_status, no_backend_response, protocol_gateway_error, upstream_failure_response,
 };
 use super::failover::{
     AttemptLoop, AttemptResult, AttemptTarget, AttemptsOutcome, attempt_candidates,
@@ -179,6 +178,7 @@ pub(super) async fn proxy_non_stream(
         first_provider,
         translation_error,
         exhausted,
+        ..
     } = run_attempts(
         AttemptLoop {
             state: &state,
@@ -295,9 +295,9 @@ pub(super) async fn proxy_non_stream(
 
     match result {
         AttemptResult::Response(outcome) | AttemptResult::Failure(outcome) => {
-            if let Some(message) = translation_error {
+            if translation_error.is_some() {
                 record.status = StatusCode::BAD_GATEWAY.as_u16();
-                record.upstream_status = Some(outcome.status);
+                record.upstream_status = Some(outcome.upstream_status);
                 record.error_code = Some("translation_failed".to_string());
                 record.duration_ms = outcome.duration_ms;
                 state.finish_request(&record);
@@ -305,12 +305,12 @@ pub(super) async fn proxy_non_stream(
                     protocol,
                     StatusCode::BAD_GATEWAY,
                     "translation_failed",
-                    &message,
+                    "the upstream response could not be translated",
                     &request_id,
                 );
             }
             record.status = mapped_upstream_status(outcome.status);
-            record.upstream_status = Some(outcome.status);
+            record.upstream_status = Some(outcome.upstream_status);
             record.bytes_out = outcome.body.len() as u64;
             record.upstream_request_id = outcome.upstream_request_id.clone();
             record.duration_ms = outcome.duration_ms;
@@ -328,7 +328,6 @@ pub(super) async fn proxy_non_stream(
             }
             if outcome.status >= 400 {
                 record.error_code = Some(format!("upstream_{}", outcome.status));
-                record.upstream_body = Some(truncate_body(&outcome.body));
             }
             state.finish_request(&record);
 
@@ -344,15 +343,7 @@ pub(super) async fn proxy_non_stream(
             }
 
             if outcome.status >= 400 {
-                return upstream_failure_response(
-                    protocol,
-                    outcome.status,
-                    &outcome.body,
-                    &target.model.id,
-                    &target,
-                    &request_id,
-                    target.upstream_protocol != protocol,
-                );
+                return upstream_failure_response(protocol, outcome.status, &request_id);
             }
 
             let mut builder = Response::builder().status(outcome.status);

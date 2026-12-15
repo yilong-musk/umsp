@@ -627,7 +627,6 @@ pub(super) fn parse_sse_response(bytes: &[u8]) -> Result<CanonResponse, String> 
     let mut usage: Option<Usage> = None;
     let mut response_id = "umsp".to_string();
     let mut terminal = false;
-    let mut error: Option<String> = None;
 
     for event in parse_events(bytes) {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
@@ -715,24 +714,11 @@ pub(super) fn parse_sse_response(bytes: &[u8]) -> Result<CanonResponse, String> 
                     response_id = id.to_string();
                 }
             }
-            "error" => {
-                terminal = true;
-                usage = event.get("usage").and_then(usage_of);
-                error = Some(
-                    event
-                        .get("errorMessage")
-                        .and_then(Value::as_str)
-                        .unwrap_or("upstream pi stream error")
-                        .to_string(),
-                );
-            }
+            "error" => return Err(crate::stream::STREAM_FAILURE.into()),
             _ => {}
         }
     }
 
-    if let Some(message) = error {
-        return Err(message);
-    }
     if !terminal {
         return Err("upstream pi stream ended without done/error".into());
     }
@@ -748,16 +734,19 @@ pub(super) fn parse_sse_response(bytes: &[u8]) -> Result<CanonResponse, String> 
 
 /// Usage from the terminal event, used by the buffered (`up.pi`) path before
 /// translation.
-pub(super) fn usage_from_sse(bytes: &[u8]) -> Option<Usage> {
+pub(crate) fn terminal_usage(bytes: &[u8]) -> (bool, Option<Usage>) {
     for event in parse_events(bytes) {
         if matches!(
             event.get("type").and_then(Value::as_str),
             Some("done" | "error")
         ) {
-            return event.get("usage").and_then(usage_of);
+            return (
+                event["type"] == "done" && !crate::stream::is_error_payload(&event),
+                event.get("usage").and_then(usage_of),
+            );
         }
     }
-    None
+    (false, None)
 }
 
 fn pi_finish(reason: Option<&str>) -> &'static str {

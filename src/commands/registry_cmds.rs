@@ -429,12 +429,20 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
     if let Some(quirks) = &spec.quirks {
         table.insert("quirks", config_edit::str_item(quirks));
     }
+    let previous = doc.doc.to_string();
     doc.ensure_table("providers").push(table);
     doc.save()?;
-    after_edit(path, no_reload)?;
     if let Some(key) = &new_key {
-        crate::envfile::EnvFile::set(&Config::resolve_env_path(), &api_key_env, key)?;
+        if let Err(err) =
+            crate::envfile::EnvFile::set(&Config::resolve_env_path(), &api_key_env, key)
+        {
+            util::atomic_write(path, previous.as_bytes(), 0o600).map_err(|rollback| {
+                UmspError::config(format!("{err}; cannot restore config: {rollback}"))
+            })?;
+            return Err(err);
+        }
     }
+    after_edit(path, no_reload)?;
 
     let value = json!({
         "provider": {
@@ -1073,6 +1081,12 @@ pub fn run_key(path: &Path, cmd: KeyCmd, json: bool, no_reload: bool) -> Result<
 fn client_list(path: &Path, json: bool) -> Result<i32> {
     let cfg = crate::commands::load_config(path)?;
     let budgets = crate::limits::BudgetStore::load(&cfg.server.state_path());
+    if !budgets.available() && cfg.clients.iter().any(|c| c.budget_tokens.is_some()) {
+        return Err(UmspError::other(
+            "BUDGET_UNAVAILABLE",
+            "cannot read client usage",
+        ));
+    }
     let now = chrono::Utc::now();
     let rows: Vec<Value> = cfg
         .clients

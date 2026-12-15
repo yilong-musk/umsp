@@ -131,10 +131,8 @@ async fn client_errors_do_not_fallback() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::from_u16(status).unwrap());
         let value = body_json(response).await;
-        assert_eq!(
-            value["error"]["message"],
-            format!("upstream-model says {status}")
-        );
+        assert_eq!(value["error"]["code"], "upstream_rejected");
+        assert!(!value.to_string().contains("upstream-model says"));
         assert_eq!(
             fake.hits(),
             vec!["upstream-model".to_string()],
@@ -171,14 +169,7 @@ async fn failed_fallback_returns_the_last_upstream_error() {
     assert_eq!(records[0].upstream_status, Some(502));
     assert_eq!(records[0].provider, "deepseek");
     assert_eq!(records[0].error_code.as_deref(), Some("upstream_502"));
-    assert!(
-        records[0]
-            .upstream_body
-            .as_deref()
-            .unwrap_or("")
-            .contains("fallback-model says 502"),
-        "the raw upstream body stays available in the ledger"
-    );
+    assert!(records[0].upstream_body.is_none());
     assert_eq!(records[0].fallbacks, 1);
 }
 

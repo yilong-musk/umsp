@@ -13,6 +13,7 @@ mod canon;
 mod chat;
 mod messages;
 mod pi;
+pub(crate) use pi::terminal_usage as pi_terminal_usage;
 mod responses;
 mod stream_bridge;
 #[cfg(test)]
@@ -235,7 +236,7 @@ pub fn translate_response(
 /// Usage from a collected `pi-messages` SSE body. Used by the buffered path
 /// before the translation layer aggregates the response.
 pub fn pi_usage(bytes: &[u8]) -> Option<Usage> {
-    pi::usage_from_sse(bytes)
+    pi::terminal_usage(bytes).1
 }
 
 /// Usage object from one Pi terminal event, used by the native stream

@@ -17,6 +17,7 @@ use crate::usage::Usage;
 /// Result of one upstream Chat Completions call.
 #[derive(Debug)]
 pub struct ChatOutcome {
+    pub upstream_status: u16,
     pub status: u16,
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Vec<u8>,
@@ -323,11 +324,18 @@ impl Upstream {
             .await
             .map_err(|e| ProxyError::Network(format!("cannot read upstream response body: {e}")))?
             .to_vec();
-        let usage = (status < 400)
-            .then(|| crate::translate::pi_usage(&body_out))
-            .flatten();
+        let (complete, usage) = if (200..300).contains(&status) {
+            crate::translate::pi_terminal_usage(&body_out)
+        } else {
+            (false, None)
+        };
         Ok(ChatOutcome {
-            status,
+            upstream_status: status,
+            status: if status < 400 && !complete {
+                502
+            } else {
+                status
+            },
             headers,
             body: body_out,
             usage,
@@ -421,9 +429,15 @@ impl Upstream {
 
         let mut quirks_applied = Vec::new();
         let mut usage = None;
+        let upstream_status = status;
+        let mut status = status;
         let body_out: Vec<u8> = if status < 400 {
             match serde_json::from_slice::<Value>(&bytes) {
-                Ok(mut value) if value.is_object() => {
+                Ok(mut value)
+                    if value.is_object()
+                        && !crate::stream::is_error_payload(&value)
+                        && (200..300).contains(&status) =>
+                {
                     usage = if endpoint.is_some() {
                         Usage::from_count_tokens(&value)
                     } else if protocol == "responses" {
@@ -442,14 +456,18 @@ impl Upstream {
                         bytes
                     }
                 }
-                _ => bytes,
+                _ => {
+                    status = 502;
+                    Vec::new()
+                }
             }
         } else {
-            // Upstream errors pass through byte-for-byte.
+            // Keep the original bytes only for internal retry decisions.
             bytes
         };
 
         Ok(ChatOutcome {
+            upstream_status,
             status,
             headers,
             body: body_out,

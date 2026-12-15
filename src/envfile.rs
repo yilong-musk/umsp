@@ -1,6 +1,4 @@
-//! `~/.config/umsp/env` handling: the CLI reads it directly, systemd loads it as
-//! an EnvironmentFile. Process environment wins over the file so systemd and
-//! shell overrides both behave as expected.
+//! Upstream keys from the env file and explicit process overrides.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -15,28 +13,45 @@ pub struct EnvFile {
     vars: BTreeMap<String, String>,
 }
 
+fn read_optional(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(UmspError::other(
+            "ENV_FILE",
+            format!("cannot read {}: {e}", path.display()),
+        )),
+    }
+}
+
 impl EnvFile {
     pub fn load(path: &Path) -> Self {
+        Self::parse(path, &std::fs::read_to_string(path).unwrap_or_default())
+    }
+
+    pub fn load_checked(path: &Path) -> Result<Self> {
+        Ok(Self::parse(path, &read_optional(path)?))
+    }
+
+    fn parse(path: &Path, raw: &str) -> Self {
         let mut vars = BTreeMap::new();
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            for line in raw.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim().to_string();
+                let mut value = v.trim().to_string();
+                if value.len() >= 2
+                    && ((value.starts_with('"') && value.ends_with('"'))
+                        || (value.starts_with('\'') && value.ends_with('\'')))
+                {
+                    value = value[1..value.len() - 1].to_string();
                 }
-                let line = line.strip_prefix("export ").unwrap_or(line);
-                if let Some((k, v)) = line.split_once('=') {
-                    let key = k.trim().to_string();
-                    let mut value = v.trim().to_string();
-                    if value.len() >= 2
-                        && ((value.starts_with('"') && value.ends_with('"'))
-                            || (value.starts_with('\'') && value.ends_with('\'')))
-                    {
-                        value = value[1..value.len() - 1].to_string();
-                    }
-                    if !key.is_empty() {
-                        vars.insert(key, value);
-                    }
+                if !key.is_empty() {
+                    vars.insert(key, value);
                 }
             }
         }
@@ -87,7 +102,7 @@ impl EnvFile {
 
     /// Insert or replace a key in the env file, atomically and with mode 0600.
     pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
-        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let existing = read_optional(path)?;
         let mut out = String::new();
         let mut replaced = false;
         for line in existing.lines() {
@@ -123,7 +138,7 @@ impl EnvFile {
     /// Remove every line (and commented placeholder) for `key`.
     /// Returns whether anything was removed.
     pub fn unset(path: &Path, key: &str) -> Result<bool> {
-        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let existing = read_optional(path)?;
         let mut out = String::new();
         let mut removed = false;
         for line in existing.lines() {

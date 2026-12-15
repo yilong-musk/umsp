@@ -83,7 +83,7 @@ and usage; `error` → a stream error. A stream without `done`/`error` is an err
 `cacheRead`/`cacheWrite` into prompt tokens and keeps them as cache details.
 
 Pi → Pi is byte-preserving: the request is forwarded unchanged apart from the backend `model`
-rewrite, and the upstream SSE body is relayed verbatim. Translation in either direction records
+rewrite, and successful upstream SSE events retain their original bytes. Translation in either direction records
 every field the target cannot carry in the ledger `quirks` list, including `top_p`, `stop`, `n`,
 `parallel_tool_calls`, `response_format`, URL images, assistant images, `dropped_thinking`,
 `dropped_text_signature`, `dropped_assistant_metadata`, `dropped_tool_result_metadata`,
@@ -110,9 +110,8 @@ every field the target cannot carry in the ledger `quirks` list, including `top_
   it no longer switches), and each backend is tried at most once.
 - **Retryable**: connection errors, timeouts, 429, 5xx, 402; **not retried**: 400/401/403/404/422
   (401 is an upstream key misconfiguration; switching backends would only burn through every vendor).
-  When all backends fail, the client gets a neutral gateway error (`upstream_error`, 502); the raw
-  upstream status and body stay in the ledger (`upstream_status` / `upstream_body`). `count_tokens`
-  only selects backends that implement it.
+  If all backends fail, the gateway returns a neutral error. The ledger retains the upstream
+  status and request ID. `count_tokens` only selects backends that implement it.
 - **Circuit breaker**: one in-memory state machine per provider. 5 **retryable** failures within 30
   seconds → `open` for 30 seconds → `half_open` admits 1 probe; success returns to `closed`, probe
   failure returns to `open`. DS `402` → `open` for 10 minutes, with a background check of
@@ -155,13 +154,12 @@ inside the gateway.
 - Response headers retain only `x-umsp-request-id` (plus presentation-layer `content-type` / SSE
   headers); upstream `server`, `x-request-id`, `x-ds-trace-id`, `cf-ray`, `x-should-retry`,
   `anthropic-ratelimit-*`, and cookies are never forwarded.
-- Upstream 2xx bodies and streaming bytes are returned **verbatim** — only identity information is
-  removed, content is untouched.
-- Upstream failure mapping (the client sees neither which upstream nor the upstream's raw text):
+- An upstream error envelope inside a buffered HTTP 2xx response counts as an upstream failure.
+  The client receives a neutral error and the ledger retains the original HTTP status.
 
 | Upstream situation | Client status | `X-UMSP-Code` |
 |---|---|---|
-| 400/404/409/413/415/422 (the request itself is wrong) | Same status code | None (upstream shape kept, body redacted) |
+| 400/404/409/413/415/422 (the request itself is wrong) | Same status code | `upstream_rejected` |
 | 401/403 (gateway-to-upstream credential problem) | 502 | `upstream_auth_failed` |
 | 402 (quota exhausted) | 502 | `upstream_quota_exhausted` |
 | 429 | 429 | `rate_limited` |
@@ -169,23 +167,18 @@ inside the gateway.
 | Connection failure / timeout | 502 / 504 | `upstream_unreachable` / `upstream_timeout` |
 | All backends circuit-open | 503 | `temporarily_unavailable` |
 
-- The upstream's raw status and body (truncated to 2 KB) go to the ledger: `upstream_status`,
-  `upstream_body`; use `x-umsp-request-id` from the response header to reconcile against
-  `~/.local/share/umsp/logs/`.
-- For 4xx bodies passed through, the provider id and upstream model name are replaced with the
-  logical model id (`umsp` / `<model-id>`), leaving the rest of the text intact so callers can fix
-  their request.
-- Caveats: `/healthz` and `/metrics` are operational endpoints (same loopback port, not
-  authenticated by client key) and can reveal provider names; after a streaming response has
-  returned 200, error text embedded in upstream event bodies passes through as-is per protocol.
+- Use `x-umsp-request-id` to find `upstream_status` and `error_code` in the request ledger.
+  Error messages come from the gateway. Raw upstream diagnostics are excluded from ledger rows.
+- The operational endpoints `/healthz` and `/metrics` can reveal provider names.
 
 ## Streaming (SSE)
 
-When `"stream": true`, the gateway no longer buffers or re-serializes:
-
-- **Byte-for-byte pass-through** of the upstream body: SSE comments, empty `delta:{}`,
-  `delta.reasoning`, `id:""`, tool deltas, and `data: [DONE]` all reach the client as-is; if the
-  upstream did not send `[DONE]`, one is appended.
+- UMSP inspects one event at a time, up to 8 MiB per event. Native successful events retain
+  their framing, subject to the Responses event-line option. Upstream errors are replaced by
+  one neutral protocol-specific error. Only Chat and Responses add a final `[DONE]` marker.
+- The first terminal event ends the stream. After HTTP 200, upstream errors, transport failures
+  and idle timeouts count as failed requests. They affect circuit state and clear route affinity.
+  A client disconnect alone supplies no evidence about provider health.
 - Response headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache`,
   `X-Accel-Buffering: no`, no `Content-Length`, plus `x-umsp-request-id`; **no upstream headers are
   forwarded**.
@@ -231,15 +224,15 @@ through byte-for-byte by default.
   silently ignores them causing context corruption): clients must send the full input history each
   time. An explicit `null` is treated as unset (not rejected), to avoid breaking clients that always
   serialize the key.
-- **Non-streaming**: 2xx status code and body returned as-is; upstream failures use the unified
+- **Non-streaming**: successful 2xx status code and body returned as-is; upstream failures use the unified
   mapping (see "Fully transparent to clients"); usage is read from top-level `usage.input_tokens` /
   `output_tokens` / `input_tokens_details.cached_tokens` /
   `output_tokens_details.reasoning_tokens` and written only to the ledger, without rewriting the
   body; missing usage records `usage_missing`, no estimation.
-- **Streaming**: upstream `data:` lines pass through byte-for-byte. OD sends only `data:`, not
+- **Streaming**: successful `data:` lines pass through byte-for-byte. OD sends only `data:`, not
   `event:`; the gateway by default adds an `event: <type>` line based on the `type` in the data JSON
   (not duplicated if the same event block already has one; `[DONE]`, comments, blank lines, and
-  order are untouched). With `responses_emit_event_lines = false` it is completely as-is.
+  order are untouched). With `responses_emit_event_lines = false` event-line insertion is disabled.
 - 15s `: keep-alive`; client disconnect cancels the upstream immediately and records
   `client_disconnected` (also writes a 499 line if disconnecting before response headers); upstream
   disconnect after 200 → send protocol-native `event: error` +
@@ -289,22 +282,19 @@ gateway translates that attempt from a protocol the provider does speak.
   client does not provide `anthropic-version`, `2023-06-01` is added (required by OD). Client
   `Authorization` / `x-api-key` are not forwarded; instead, the gateway injects the provider key as
   `Authorization: Bearer <provider-key>``.
-- **Non-streaming**: 2xx status and body returned as-is (`thinking` / `redacted_thinking` / `text` /
+- **Non-streaming**: successful 2xx status and body returned as-is (`thinking` / `redacted_thinking` / `text` /
   `tool_use` unchanged); usage reads `input_tokens` / `output_tokens` / `cache_read_input_tokens`;
   cache creation supports both OD nested (`cache_creation.ephemeral_5m_input_tokens` / `1h`) and DS
   flat (`cache_creation_input_tokens`), written to the ledger only, body unchanged; no usage records
   `usage_missing`.
-- **Streaming**: event sequence passes through **byte-for-byte** (`message_start`, `content_block_*`,
+- **Streaming**: successful events retain their framing (`message_start`, `content_block_*`,
   `thinking_delta` / `signature_delta` / `input_json_delta` / `text_delta`, `message_delta`,
-  `message_stop`, `ping`, `error`), and **does not** append `[DONE]`. After 15s of upstream silence
+  `message_stop`, `ping`), and **does not** append `[DONE]`. After 15s of upstream silence
   the gateway sends `event: ping` + `data: {"type":"ping"}` (not a comment). If the upstream
   disconnects after 200 or closes without sending `message_stop` → send `event: error` +
   `data: {"type":"error","error":{...}}`, **never fabricate `message_stop`**.
-- **Errors**: errors generated by the gateway use the Anthropic shape
-  `{"type":"error","error":{"type":...,"message":...}}` (401/403/404/413/501, etc.); upstream
-  failures use the unified mapping (see "Fully transparent to clients"); if `retry-after` is an HTTP
-  date it is converted to integer seconds; `x-should-retry` / `anthropic-ratelimit-unified-*` pass
-  through as-is.
+- **Errors** use the Anthropic shape `{"type":"error","error":{"type":...,"message":...}}`
+  and the unified status mapping above.
 - **Model discovery**: `HEAD /api/hello` 204, `GET /v1/models` local registry (millisecond latency).
   Claude Code only keeps model ids containing `claude` / `anthropic`, so after registering OD's real
   model (e.g. `claude-haiku-5.5`) in `config.toml`, enabling

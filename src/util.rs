@@ -217,6 +217,40 @@ pub fn expand_tilde(value: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(value)
 }
 
+pub(crate) struct UsageFileLock {
+    _file: std::fs::File,
+}
+
+impl UsageFileLock {
+    pub(crate) fn acquire(usage_path: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if let Some(dir) = usage_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut lock_path = usage_path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(std::path::PathBuf::from(lock_path))?;
+        loop {
+            // SAFETY: `file` owns a valid descriptor for the duration of the call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
 /// Atomically replace `path` with `bytes`.
 ///
 /// The temporary file is created next to `path` under a random name with

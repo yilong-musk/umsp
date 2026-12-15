@@ -15,11 +15,6 @@ pub fn run(path: &Path, cmd: UsageCmd, json: bool) -> Result<i32> {
     let cfg = crate::commands::load_config(path)?;
     let store = LogStore::new(&cfg.server.state_path());
     let provider_ids: Vec<String> = cfg.providers.iter().map(|p| p.id.clone()).collect();
-    // Archive before pruning, otherwise the hourly history loses the days
-    // the ledger is about to delete.
-    if matches!(&cmd, UsageCmd::Prune(_)) {
-        let _ = crate::usage_archive::refresh(&cfg.server.state_path());
-    }
     match cmd {
         UsageCmd::Summary(args) => summary(&store, args, json),
         UsageCmd::ByClient(args) => grouped(&store, args, GroupBy::Client, json, &[]),
@@ -175,11 +170,15 @@ impl Counters {
 
 fn history(cfg: &Config, args: UsageHistoryArgs, json: bool) -> Result<i32> {
     let state_dir = cfg.server.state_path();
-    let _ = usage_archive::refresh(&state_dir);
+    let archive_error =
+        |e: std::io::Error| crate::error::UmspError::other("ARCHIVE", e.to_string());
+    usage_archive::refresh(&state_dir).map_err(archive_error)?;
 
     let now = chrono::Utc::now();
     let from = if args.since.trim().eq_ignore_ascii_case("all") {
-        usage_archive::earliest(&state_dir).unwrap_or(now - chrono::Duration::hours(1))
+        usage_archive::try_earliest(&state_dir)
+            .map_err(archive_error)?
+            .unwrap_or(now - chrono::Duration::hours(1))
     } else {
         util::parse_since(&args.since)?
     };
@@ -193,7 +192,7 @@ fn history(cfg: &Config, args: UsageHistoryArgs, json: bool) -> Result<i32> {
         ));
     }
 
-    let mut rows = usage_archive::read_range(&state_dir, from, until);
+    let mut rows = usage_archive::try_read_range(&state_dir, from, until).map_err(archive_error)?;
     if let Some(provider) = &args.provider {
         rows.retain(|row| &row.provider == provider);
     }
@@ -640,7 +639,22 @@ mod tests {
             30,
         )
         .unwrap();
+        let old = store.dir().join(format!("{ancient}.jsonl"));
+        assert!(store.prune_before(cutoff).is_err());
+        assert!(old.exists());
+        std::fs::write(&old, serde_json::to_vec(&fixture()[0]).unwrap()).unwrap();
+        assert!(
+            store
+                .prune_before(chrono::Utc::now() + chrono::TimeDelta::days(1))
+                .is_err()
+        );
+        assert!(old.exists());
         let removed = store.prune_before(cutoff).unwrap();
+        assert!(
+            usage_archive::archive_dir(&dir)
+                .join(format!("{ancient}.jsonl"))
+                .exists()
+        );
         assert_eq!(removed.len(), 1, "only the 40-day-old file goes");
         assert!(
             store.dir().join(format!("{today}.jsonl")).exists(),

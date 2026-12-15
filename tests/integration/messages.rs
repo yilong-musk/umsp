@@ -305,7 +305,7 @@ async fn messages_stream_keepalive_is_a_ping_event() {
 }
 
 #[tokio::test]
-async fn messages_stream_upstream_error_event_is_passed_through() {
+async fn messages_stream_upstream_error_is_sanitized_and_counted() {
     let dir = temp_dir("msg-upstream-error");
     let (app, _, _) = gateway(&dir, 50 * 1024 * 1024).await;
     let bytes = body_bytes(
@@ -315,7 +315,8 @@ async fn messages_stream_upstream_error_event_is_passed_through() {
     )
     .await;
     let text = String::from_utf8(bytes).unwrap();
-    assert_eq!(text, MESSAGES_SSE_UPSTREAM_ERROR);
+    assert!(!text.contains("Overloaded"));
+    assert!(text.contains("upstream_error"));
     // No extra error event and no forged terminator.
     assert_eq!(text.matches("event: error").count(), 1);
     assert!(!text.contains("message_stop"));
@@ -325,6 +326,8 @@ async fn messages_stream_upstream_error_event_is_passed_through() {
         .await
         .expect("ledger row");
     assert!(r.stream);
+    assert_eq!(r.error_code.as_deref(), Some("upstream_stream_error"));
+    assert!(r.failed());
     assert_eq!(r.status, 200);
 }
 
@@ -536,7 +539,7 @@ async fn messages_gateway_errors_use_anthropic_shape() {
 }
 
 #[tokio::test]
-async fn messages_upstream_400_body_is_passed_through() {
+async fn messages_upstream_400_keeps_status_and_hides_diagnostics() {
     let dir = temp_dir("msg-400");
     let (app, _, _) = gateway(&dir, 50 * 1024 * 1024).await;
     let response = app
@@ -547,5 +550,8 @@ async fn messages_upstream_400_body_is_passed_through() {
     let value = body_json(response).await;
     assert_eq!(value["type"], "error");
     assert_eq!(value["error"]["type"], "invalid_request_error");
-    assert_eq!(value["error"]["message"], "max_tokens: field required");
+    assert_eq!(
+        value["error"]["message"],
+        "the upstream service rejected the request"
+    );
 }
