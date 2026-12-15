@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::adapter;
 use crate::config::{Config, Provider};
@@ -121,6 +121,43 @@ impl Upstream {
             http,
             http_stream,
             sessions,
+        }
+    }
+
+    pub(crate) async fn probe(
+        &self,
+        provider: &Provider,
+        model: &str,
+        protocol: &str,
+    ) -> std::result::Result<ChatOutcome, ProxyError> {
+        let mut headers = HeaderMap::new();
+        let ping = json!({"role": "user", "content": "ping"});
+        match protocol {
+            "chat" => {
+                let body = json!({"model": model, "messages": [ping], "max_tokens": 1,
+                    "reasoning_effort": "none", "stream": false});
+                self.chat(provider, model, &body, &headers).await
+            }
+            "responses" => {
+                let body = json!({"model": model, "input": "ping", "max_output_tokens": 16, "stream": false});
+                self.responses(provider, &body, &headers).await
+            }
+            "messages" => {
+                headers.insert(
+                    "anthropic-version",
+                    HeaderValue::from_static(super::DEFAULT_ANTHROPIC_VERSION),
+                );
+                let body =
+                    json!({"model": model, "messages": [ping], "max_tokens": 1, "stream": false});
+                self.messages(provider, None, &body, &headers).await
+            }
+            "pi" => {
+                let body = json!({"model": model, "context": {
+                    "messages": [{"role": "user", "content": "ping", "timestamp": 0}]},
+                    "options": {"maxTokens": 1}});
+                self.pi(provider, &body, &headers).await
+            }
+            _ => Err(ProxyError::Network("unsupported probe protocol".into())),
         }
     }
 

@@ -200,7 +200,7 @@ impl MessagesUsageFields {
 }
 
 /// One line per request in `state_dir/logs/YYYY-MM-DD.jsonl`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestRecord {
     pub ts: String,
     pub request_id: String,

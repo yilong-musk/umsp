@@ -1,5 +1,6 @@
 //! HTTP data plane: auth, `/v1/models`, `/healthz`, Chat/Responses/Messages proxy.
 
+mod accounting;
 mod admission;
 mod background;
 mod buffered;
@@ -50,10 +51,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/responses", post(responses_handler))
         .route("/v1/messages", post(messages_handler))
         .route("/v1/pi/messages", post(pi_messages_handler))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            admission_middleware,
-        ));
+        .route_layer(middleware::from_fn(admission_middleware));
 
     let api = Router::new()
         .route("/v1/models", get(models_handler))
@@ -108,7 +106,8 @@ pub async fn serve(config_path: &std::path::Path, listen_override: Option<String
         .unwrap_or_else(|_| listen.clone());
 
     // Held until `serve` returns; dropping it removes the pid file.
-    let pid_lock = crate::pidfile::PidLock::acquire(&state.cfg().server.pid_file())?;
+    let pid_path = state.cfg().server.pid_file();
+    let pid_lock = crate::pidfile::PidLock::acquire(&pid_path)?;
 
     println!(
         "{}",
@@ -117,8 +116,6 @@ pub async fn serve(config_path: &std::path::Path, listen_override: Option<String
     use std::io::Write;
     let _ = std::io::stdout().flush();
 
-    // SIGHUP: atomically reload config, env keys, HTTP client and log store
-    // when valid; keep the previous snapshot otherwise.
     let reload_state = state.clone();
     let config_path_owned = config_path.to_path_buf();
     let env_path_owned = env_path.clone();
@@ -128,8 +125,15 @@ pub async fn serve(config_path: &std::path::Path, listen_override: Option<String
             Err(_) => return,
         };
         while hup.recv().await.is_some() {
-            let result = Config::load_checked(&config_path_owned)
-                .and_then(|cfg| reload_state.reload(cfg, EnvFile::load_checked(&env_path_owned)?));
+            let result = Config::load_checked(&config_path_owned).and_then(|cfg| {
+                if cfg.server.pid_file() != pid_path {
+                    return Err(UmspError::other(
+                        "STATE_DIR_RESTART_REQUIRED",
+                        "changing state_dir requires a restart",
+                    ));
+                }
+                reload_state.reload(cfg, EnvFile::load_checked(&env_path_owned)?)
+            });
             match result {
                 Ok(()) => plog("info", "config_reloaded", "-", None, None, None),
                 Err(err) => plog(
@@ -369,13 +373,9 @@ mod tests {
         let state = AppState::new(cfg, EnvFile::load(&env_path)).unwrap();
         let cfg_arc = state.cfg();
         let started = Instant::now();
-        let value = probe_provider_with_timeout(
-            &state,
-            &cfg_arc,
-            &cfg_arc.providers[0],
-            Duration::from_millis(200),
-        )
-        .await;
+        let value =
+            probe_provider_with_timeout(&state, &cfg_arc.providers[0], Duration::from_millis(200))
+                .await;
         let elapsed = started.elapsed();
         assert_eq!(value["status"], "error", "{value}");
         assert_eq!(value["error"], "upstream_timeout", "{value}");

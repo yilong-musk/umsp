@@ -25,9 +25,9 @@ config path globally.
 | `umsp key list\|add\|revoke` | Compatibility alias for `client` |
 | `umsp usage summary\|by-client\|by-model\|by-protocol\|by-provider\|prune` | Aggregate the JSONL ledger |
 | `umsp usage history` | Lifetime hourly archive (`--granularity hour\|day\|total`, `--since`, `--until`, `--provider`) |
-| `umsp probe --provider ID [--protocol chat\|responses] [--model ID]` | Send one minimal request (chat by default) to a provider |
+| `umsp probe --provider ID [--protocol chat\|responses\|messages\|pi] [--model ID]` | Send one minimal request (chat by default) to a provider |
 | `umsp call --model ID --prompt TEXT` | Call the upstream once directly (chat, non-streaming) |
-| `umsp logs tail [--lines N] [--follow]` | View the request ledger |
+| `umsp logs tail [--lines N] [--follow]` | Show the last N records across all ledger files and optionally follow new records |
 | `umsp logs export --since 24h --out PATH` | Export the ledger |
 | `umsp version [--json]` | Version + build target |
 | `umsp completion bash\|zsh\|fish` | Generate a completion script |
@@ -101,10 +101,13 @@ umsp doctor --json
 When the CLI modifies configuration (or upstream keys via `umsp env set|unset`) it uses `toml_edit`
 for `config.toml` to preserve comments and formatting, writes a temporary file, then atomically
 replaces it with `rename`; if a running `umsp serve` still holds the lock on `state_dir/umsp.pid`,
-it automatically sends `SIGHUP` to trigger a hot reload (disable with `--no-reload`). On `SIGHUP`
-the server atomically replaces its configuration, upstream env keys, HTTP client timeout, ledger
-store, per-client token usage, and the merged model list as one snapshot. A pid file left behind by a crashed server is not locked
-and is never signalled. `umsp serve` refuses to start while another server holds the same pid file.
+it automatically sends `SIGHUP` to trigger a hot reload (disable with `--no-reload`). Each authenticated request
+keeps the configuration, upstream credentials and model list it saw at admission through final
+accounting. New requests use the reloaded snapshot. Changes to providers or their credentials
+reset in-memory health, circuit and routing state. The server ignores catalog refreshes from
+earlier configurations. Changing `state_dir` requires a restart because `umsp serve` holds
+the original PID file lock. A reload that changes this directory fails and leaves the active
+configuration intact. A PID file left by a crashed server is unlocked and is never signalled. `umsp serve` refuses to start while another server holds the same pid file.
 
 ---
 

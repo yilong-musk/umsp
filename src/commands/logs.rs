@@ -1,7 +1,8 @@
 //! `umsp logs tail|export`.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,36 +22,74 @@ pub fn run(path: &Path, cmd: LogsCmd, json: bool) -> Result<i32> {
     }
 }
 
+#[derive(Default)]
+struct TailCursor {
+    device: u64,
+    inode: u64,
+    offset: u64,
+}
+
+impl TailCursor {
+    fn read(
+        &mut self,
+        path: &Path,
+        batch: &mut VecDeque<String>,
+        limit: Option<usize>,
+    ) -> std::io::Result<()> {
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if self.device != meta.dev() || self.inode != meta.ino() || meta.len() < self.offset {
+            *self = Self {
+                device: meta.dev(),
+                inode: meta.ino(),
+                offset: 0,
+            };
+        }
+        if self.offset == meta.len() || limit == Some(0) {
+            self.offset = meta.len();
+            return Ok(());
+        }
+        let mut reader = BufReader::new(file);
+        reader.seek(SeekFrom::Start(self.offset))?;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let bytes = reader.read_until(b'\n', &mut line)?;
+            if bytes == 0 {
+                return Ok(());
+            }
+            match serde_json::from_slice::<crate::usage::RequestRecord>(&line) {
+                Ok(record) => {
+                    if limit == Some(batch.len()) {
+                        batch.pop_front();
+                    }
+                    batch.push_back(serde_json::to_string(&record).map_err(std::io::Error::other)?);
+                }
+                Err(_) if !line.ends_with(b"\n") => return Ok(()),
+                Err(_) => {}
+            }
+            self.offset += bytes as u64;
+        }
+    }
+}
+
 fn tail(store: &LogStore, lines: usize, follow: bool, json: bool) -> Result<i32> {
-    let mut printed: HashMap<PathBuf, usize> = HashMap::new();
+    let mut cursors: HashMap<PathBuf, TailCursor> = HashMap::new();
     let mut first_pass = true;
     loop {
-        let mut batch: Vec<String> = Vec::new();
-        for file in store.files() {
-            let Ok(raw) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            let all: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-            let seen = match printed.entry(file.clone()) {
-                Entry::Occupied(e) => *e.get(),
-                Entry::Vacant(e) => {
-                    e.insert(0);
-                    0
-                }
-            };
-            let start = if first_pass {
-                all.len().saturating_sub(lines)
-            } else {
-                seen.min(all.len())
-            };
-            for line in &all[start..] {
-                if let Ok(record) = serde_json::from_str::<crate::usage::RequestRecord>(line) {
-                    batch.push(serde_json::to_string(&record).map_err(|e| {
-                        UmspError::other("LOGS", format!("cannot serialize record: {e}"))
-                    })?);
+        let mut batch = VecDeque::new();
+        let files = store.files();
+        cursors.retain(|path, _| files.binary_search(path).is_ok());
+        for file in files {
+            let cursor = cursors.entry(file.clone()).or_default();
+            if let Err(err) = cursor.read(&file, &mut batch, first_pass.then_some(lines)) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(UmspError::other(
+                        "LOGS",
+                        format!("cannot read {}: {err}", file.display()),
+                    ));
                 }
             }
-            printed.insert(file, all.len());
         }
 
         if json {

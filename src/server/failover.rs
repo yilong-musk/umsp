@@ -9,8 +9,6 @@ use crate::circuit::Admission;
 use crate::config::{Config, Model, Provider};
 use crate::route::PinDrop;
 use crate::upstream;
-use crate::usage::RequestRecord;
-use crate::util;
 
 use super::client::{ChatOutcome, ChatStream, ProxyError};
 use super::error::Protocol;
@@ -377,7 +375,7 @@ pub(super) fn note_circuit_result(
                 );
             }
         }
-        status if status == 429 || (500..=599).contains(&status) => {
+        status if upstream::status_is_retryable(status) => {
             let reason = format!("http_{status}");
             if circuits.record_failure(&target.provider.id, &reason) {
                 plog_health(
@@ -625,15 +623,13 @@ pub(super) struct AttemptLoop<'a> {
 
 /// Final state produced by [`run_attempts`].
 pub(super) struct AttemptsOutcome {
+    pub(super) conversation: Option<String>,
     pub(super) stream_probe: Option<crate::circuit::ProbeGuard>,
     pub(super) last: Option<(
         AttemptResult,
         AttemptTarget,
         Option<crate::metrics::Inflight>,
-        Vec<String>,
     )>,
-    pub(super) fallbacks_used: u32,
-    pub(super) first_provider: Option<String>,
     pub(super) translation_error: Option<String>,
     pub(super) exhausted: bool,
 }
@@ -647,7 +643,7 @@ pub(super) struct AttemptsOutcome {
 pub(super) async fn run_attempts<F, Fut>(
     ctx: AttemptLoop<'_>,
     candidates: &[AttemptTarget],
-    mut on_attempt: impl FnMut(&AttemptTarget, u32),
+    guard: &mut super::accounting::RequestGuard,
     mut send: F,
 ) -> AttemptsOutcome
 where
@@ -655,8 +651,12 @@ where
     Fut: Future<Output = AttemptResult>,
 {
     let protocol_name = ctx.protocol.as_str();
-    let conversation =
-        crate::reasoning::conversation_key(ctx.client_name, ctx.model_id, ctx.payload);
+    let conversation = if ctx.use_pin {
+        crate::reasoning::conversation_key(ctx.client_name, ctx.model_id, ctx.payload)
+            .map(|key| format!("{}:{key}", ctx.state.runtime().conversation_namespace))
+    } else {
+        None
+    };
     let mut cursor = AttemptCursor {
         excluded_providers: HashSet::new(),
         skipped: HashSet::new(),
@@ -665,7 +665,7 @@ where
         loaded: false,
         exhausted: false,
         use_pin: ctx.use_pin,
-        conversation: ctx.use_pin.then(|| conversation.clone()),
+        conversation,
     };
     let mut fallbacks_used = 0u32;
     let mut previous_reason: Option<String> = None;
@@ -677,7 +677,6 @@ where
         AttemptResult,
         AttemptTarget,
         Option<crate::metrics::Inflight>,
-        Vec<String>,
     )> = None;
 
     while let Some(target) = cursor.next(ctx.state, ctx.model_id, candidates) {
@@ -693,7 +692,7 @@ where
                 previous_reason.as_deref().unwrap_or("retryable"),
             );
         }
-        on_attempt(&target, fallbacks_used);
+        guard.attempting(&target, fallbacks_used);
         first_provider.get_or_insert_with(|| target.provider.id.clone());
 
         let (mut result, inflight, attempt_quirks) = match prepare_attempt(
@@ -706,11 +705,13 @@ where
             Err(message) => (AttemptResult::Untranslatable { message }, None, Vec::new()),
             Ok((mut attempt_body, mut attempt_quirks)) => {
                 attempt_quirks.splice(0..0, ctx.request_quirks.iter().cloned());
-                attempt_quirks.extend(crate::reasoning::strip_refused(
-                    &mut attempt_body,
-                    &conversation,
-                    &target.provider.id,
-                ));
+                if let Some(key) = cursor.conversation.as_deref() {
+                    attempt_quirks.extend(crate::reasoning::strip_refused(
+                        &mut attempt_body,
+                        key,
+                        &target.provider.id,
+                    ));
+                }
                 if target.upstream_protocol == "pi" {
                     // `stream_options` is a Chat-only request field; the Pi
                     // translation drops it, so do not claim it was injected.
@@ -774,11 +775,13 @@ where
                     ) {
                         let seals = crate::reasoning::collect_seals(&retry_body);
                         if crate::reasoning::strip_seals(&mut retry_body, &seals) {
-                            crate::reasoning::remember_refused(
-                                &conversation,
-                                &target.provider.id,
-                                &seals,
-                            );
+                            if let Some(key) = cursor.conversation.as_deref() {
+                                crate::reasoning::remember_refused(
+                                    key,
+                                    &target.provider.id,
+                                    &seals,
+                                );
+                            }
                             retry_notes.push("reasoning_retry:foreign_seal".to_string());
                             result =
                                 send(target.clone(), retry_body, attempt_headers, probe_gen).await;
@@ -795,6 +798,7 @@ where
             }
         };
 
+        guard.record_mut().quirks = attempt_quirks;
         if let Some(code) = result.upstream_fault() {
             ctx.state
                 .metrics()
@@ -819,7 +823,7 @@ where
                                 continue;
                             }
                             translation_error = Some(message);
-                            last = Some((result, target, inflight, attempt_quirks));
+                            last = Some((result, target, inflight));
                             break;
                         }
                     }
@@ -831,8 +835,9 @@ where
             && result.is_success()
             && !matches!(result, AttemptResult::Stream(_))
         {
-            ctx.state
-                .note_conversation(&conversation, &target.provider.id);
+            if let Some(key) = cursor.conversation.as_deref() {
+                ctx.state.note_conversation(key, &target.provider.id);
+            }
         }
         previous_reason = Some(result.reason());
         let proceed = advance_route(
@@ -843,7 +848,7 @@ where
             &target,
             &result,
         );
-        last = Some((result, target.clone(), inflight, attempt_quirks));
+        last = Some((result, target.clone(), inflight));
         if proceed {
             previous = Some(target);
             continue;
@@ -851,57 +856,20 @@ where
         break;
     }
 
+    if fallbacks_used > 0 {
+        if let Some(from) = first_provider {
+            guard
+                .record_mut()
+                .quirks
+                .push(format!("fallback_from:{from}"));
+        }
+    }
     AttemptsOutcome {
+        conversation: cursor.conversation,
         stream_probe,
         last,
-        fallbacks_used,
-        first_provider,
         translation_error,
         exhausted: cursor.exhausted,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn request_record(
-    request_id: &str,
-    client: &str,
-    client_ip: &str,
-    protocol: &str,
-    requested_model: &str,
-    provider: &str,
-    upstream_model: &str,
-    stream: bool,
-    bytes_in: u64,
-    duration_ms: u64,
-    quirks: Vec<String>,
-) -> RequestRecord {
-    RequestRecord {
-        ts: util::now_rfc3339(),
-        request_id: request_id.to_string(),
-        client: client.to_string(),
-        client_ip: Some(client_ip.to_string()),
-        protocol: protocol.to_string(),
-        requested_model: requested_model.to_string(),
-        provider: provider.to_string(),
-        upstream_model: upstream_model.to_string(),
-        stream,
-        status: 0,
-        upstream_status: None,
-        upstream_body: None,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        cached_tokens: 0,
-        cache_creation_tokens: 0,
-        reasoning_tokens: 0,
-        ttft_ms: None,
-        duration_ms,
-        bytes_in,
-        bytes_out: 0,
-        error_code: None,
-        upstream_request_id: None,
-        client_disconnected: false,
-        quirks,
-        fallbacks: 0,
     }
 }
 

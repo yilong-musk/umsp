@@ -56,6 +56,7 @@ async fn fallback_triggers_on_retryable_statuses() {
     for status in [500u16, 429, 402, 503] {
         let dir = temp_dir(&format!("fb-{status}"));
         let (app, fake) = m4b_gateway(&dir, true).await;
+        fake.set_delay_ms(25);
         fake.queue("upstream-model", &[status]);
 
         let response = app
@@ -85,6 +86,7 @@ async fn fallback_triggers_on_retryable_statuses() {
         // The ledger records the provider that actually answered, one hop.
         let records = wait_records(&dir, 1).await;
         assert_eq!(records.len(), 1);
+        assert!(records[0].duration_ms >= 50);
         assert_eq!(records[0].status, 200);
         assert_eq!(records[0].provider, "deepseek");
         assert_eq!(records[0].upstream_model, "fallback-model");
@@ -281,6 +283,13 @@ async fn a_spent_usage_window_skips_the_only_provider() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let rows = wait_records(&dir, 2).await;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].stream, rows[1].stream);
+    assert!(rows.iter().all(|row| row.status == 503
+        && row.provider.is_empty()
+        && row.upstream_status.is_none()
+        && row.error_code.as_deref() == Some("temporarily_unavailable")));
     assert!(
         rec.seen.lock().unwrap().is_empty(),
         "a spent provider must not be called"

@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::http::HeaderMap;
 use serde_json::{Value, json};
 
 use crate::adapter::{self, HealthPoller};
@@ -12,22 +11,17 @@ use crate::grok_billing;
 use crate::health::{self, Balance};
 use crate::upstream;
 
-use super::client::{ChatOutcome, ProxyError, Upstream};
+use super::client::{ChatOutcome, ProxyError};
 use super::failover::{AttemptTarget, note_circuit_error, note_circuit_result};
 use super::log::plog_health;
 use super::state::AppState;
 
-pub(super) async fn probe_provider(
-    state: &AppState,
-    cfg: &Arc<Config>,
-    provider: &Provider,
-) -> Value {
-    probe_provider_with_timeout(state, cfg, provider, PROBE_TIMEOUT).await
+pub(super) async fn probe_provider(state: &AppState, provider: &Provider) -> Value {
+    probe_provider_with_timeout(state, provider, PROBE_TIMEOUT).await
 }
 
 pub(super) async fn probe_provider_with_timeout(
     state: &AppState,
-    cfg: &Arc<Config>,
     provider: &Provider,
     timeout: Duration,
 ) -> Value {
@@ -59,26 +53,15 @@ pub(super) async fn probe_provider_with_timeout(
             }
         }
     }
-    let Some(upstream) = cfg.models.iter().find_map(|m| {
-        m.backends
-            .iter()
-            .find(|b| b.provider == provider.id)
-            .map(|b| b.upstream.clone())
-    }) else {
-        let value = json!({"status": "unknown", "error": "no model configured for provider"});
-        state.probe_store(&provider.id, value.clone());
-        return value;
+    let Some(target) = probe_target(state, provider) else {
+        return json!({"status": "unknown", "error": "no probeable model for provider"});
     };
     let started = Instant::now();
-    let Some(outcome) = probe_inference(state, cfg, provider, &upstream, timeout).await else {
-        let value = json!({"status": "unknown", "error": "provider has no probeable protocol"});
-        state.probe_store(&provider.id, value.clone());
-        return value;
-    };
+    let outcome = probe_inference(state, &target, timeout).await;
     let mut value = match outcome {
         Ok(outcome) => {
             state.note_health(&provider.id, outcome.status, outcome.duration_ms, None);
-            if outcome.status < 400 {
+            if (200..300).contains(&outcome.status) {
                 json!({"status": "ok", "latency_ms": outcome.duration_ms})
             } else {
                 json!({"status": "degraded", "http_status": outcome.status, "latency_ms": outcome.duration_ms})
@@ -86,7 +69,7 @@ pub(super) async fn probe_provider_with_timeout(
         }
         Err(err) => {
             let latency = started.elapsed().as_millis() as u64;
-            state.note_health(&provider.id, 0, latency, Some(err.code().to_string()));
+            state.note_health(&provider.id, None, latency, Some(err.code().to_string()));
             json!({"status": "error", "error": err.code(), "latency_ms": latency})
         }
     };
@@ -97,63 +80,48 @@ pub(super) async fn probe_provider_with_timeout(
     value
 }
 
-/// Minimal 1-token inference probe shared by `/healthz?probe=1` and background
-/// circuit recovery, bounded by `timeout` so a hung provider cannot block for
-/// the full 600s request timeout.
-pub(super) async fn probe_inference(
-    state: &AppState,
-    cfg: &Arc<Config>,
-    provider: &Provider,
-    upstream: &str,
-    timeout: Duration,
-) -> Option<std::result::Result<ChatOutcome, ProxyError>> {
+fn probe_target(state: &AppState, provider: &Provider) -> Option<AttemptTarget> {
     let rt = state.runtime();
-    let up = Upstream::with_clients(
-        Arc::clone(cfg),
-        Arc::clone(&rt.env),
-        rt.http.clone(),
-        state.stream_http().clone(),
-        state.sessions(),
-    );
-    let call = async {
-        if provider.supports("chat") {
-            let body = json!({
-                "model": upstream,
-                "messages": [{"role": "user", "content": "ping"}],
-                "max_tokens": 1,
-                "reasoning_effort": "none",
-                "stream": false
-            });
-            Some(up.chat(provider, upstream, &body, &HeaderMap::new()).await)
-        } else if provider.supports("responses") {
-            let body = json!({
-                "model": upstream,
-                "input": "ping",
-                "max_output_tokens": 16,
-                "stream": false
-            });
-            Some(up.responses(provider, &body, &HeaderMap::new()).await)
-        } else if provider.supports("pi") {
-            let body = json!({
-                "model": upstream,
-                "context": {
-                    "messages": [{"role": "user", "content": "ping", "timestamp": 0}]
-                },
-                "options": {"maxTokens": 1}
-            });
-            Some(up.pi(provider, &body, &HeaderMap::new()).await)
-        } else {
-            None
+    for model in rt.models.iter() {
+        for backend in model.backends.iter().filter(|b| b.provider == provider.id) {
+            let protocols = crate::catalog::protocols_for(
+                &rt.catalog,
+                &provider.id,
+                &backend.upstream,
+                &provider.protocols,
+            );
+            if let Some(protocol) = crate::config::UPSTREAM_PROTOCOLS
+                .into_iter()
+                .find(|p| protocols.iter().any(|item| item == p))
+            {
+                return Some(AttemptTarget {
+                    model: model.clone(),
+                    provider: provider.clone(),
+                    upstream: backend.upstream.clone(),
+                    upstream_protocol: protocol.into(),
+                });
+            }
         }
-    };
-    match tokio::time::timeout(timeout, call).await {
-        Ok(result) => result,
-        Err(_) => Some(Err(ProxyError::Timeout("health probe timed out".into()))),
     }
+    None
 }
 
-// Background health
-/// How often an open DeepSeek circuit re-checks `/user/balance`.
+async fn probe_inference(
+    state: &AppState,
+    target: &AttemptTarget,
+    timeout: Duration,
+) -> std::result::Result<ChatOutcome, ProxyError> {
+    let up = state.upstream();
+    let call = up.probe(
+        &target.provider,
+        &target.upstream,
+        &target.upstream_protocol,
+    );
+    tokio::time::timeout(timeout, call)
+        .await
+        .unwrap_or_else(|_| Err(ProxyError::Timeout("health probe timed out".into())))
+}
+
 pub(super) const BALANCE_INTERVAL: Duration = Duration::from_secs(300);
 /// How often each provider's model list is re-read. A failed read keeps the
 /// previous list. `umsp catalog refresh` reads immediately and resets this clock.
@@ -194,6 +162,7 @@ pub(super) fn balance_upstream(cfg: &Config, provider_id: &str) -> String {
 }
 
 pub(super) async fn refresh_catalog(state: &AppState) -> Vec<Value> {
+    let state = state.snapshot();
     state.mark_catalog_refreshed();
     let cfg = state.cfg();
     let futs = cfg.providers.iter().map(|provider| {
@@ -408,12 +377,7 @@ pub(super) async fn health_tick_provider(
     if view.state == CircuitState::Closed {
         return updated_grok_user_id;
     }
-    let Some((model, upstream)) = cfg.models.iter().find_map(|m| {
-        m.backends
-            .iter()
-            .find(|b| b.provider == provider.id)
-            .map(|b| (m.clone(), b.upstream.clone()))
-    }) else {
+    let Some(target) = probe_target(&state, &provider) else {
         return updated_grok_user_id;
     };
 
@@ -421,16 +385,8 @@ pub(super) async fn health_tick_provider(
         return updated_grok_user_id;
     };
     let probe_gen = probe_guard.generation();
-    let target = AttemptTarget {
-        model,
-        provider: provider.clone(),
-        upstream: upstream.clone(),
-        upstream_protocol: "chat".into(),
-    };
-    let Some(outcome) = probe_inference(&state, &cfg, &provider, &upstream, probe_timeout).await
-    else {
-        return updated_grok_user_id;
-    };
+    let started = Instant::now();
+    let outcome = probe_inference(&state, &target, probe_timeout).await;
     match outcome {
         Ok(outcome) => {
             state.note_health(
@@ -439,26 +395,15 @@ pub(super) async fn health_tick_provider(
                 outcome.duration_ms,
                 (outcome.status >= 400).then(|| format!("http_{}", outcome.status)),
             );
-            if outcome.status < 400 || !upstream::status_is_retryable(outcome.status) {
-                // A client error still proves the provider is reachable
-                // and the key works: close, don't count it.
-                if circuits
-                    .record_probe_success(&target.provider.id, probe_gen)
-                    .is_some()
-                {
-                    plog_health(
-                        "circuit_close",
-                        &target.provider.id,
-                        &target.upstream,
-                        "probe_ok",
-                    );
-                }
-            } else {
-                note_circuit_result(&state, &target, outcome.status, Some(probe_gen));
-            }
+            note_circuit_result(&state, &target, outcome.status, Some(probe_gen));
         }
         Err(err) => {
-            state.note_health(&target.provider.id, 0, 0, Some(err.code().to_string()));
+            state.note_health(
+                &target.provider.id,
+                None,
+                started.elapsed().as_millis() as u64,
+                Some(err.code().to_string()),
+            );
             note_circuit_error(&state, &target, &err);
         }
     }
@@ -477,6 +422,7 @@ pub(super) async fn health_loop(state: AppState) {
     let mut last_balance: HashMap<String, Instant> = HashMap::new();
     let mut last_grok_usage: HashMap<String, Instant> = HashMap::new();
     let mut last_quota_usage: HashMap<String, Instant> = HashMap::new();
+    let mut generation = state.circuits();
     let mut grok_user_ids: HashMap<String, String> = HashMap::new();
     let mut catalog_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let mut archive_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
@@ -499,6 +445,15 @@ pub(super) async fn health_loop(state: AppState) {
             catalog_tasks.spawn(async move {
                 let _ = refresh_catalog(&refresh).await;
             });
+        }
+        let state = state.snapshot();
+        let circuits = state.circuits();
+        if !Arc::ptr_eq(&generation, &circuits) {
+            generation = circuits;
+            last_grok_usage.clear();
+            last_quota_usage.clear();
+            last_balance.clear();
+            grok_user_ids.clear();
         }
         let cfg = state.cfg();
         let mut tick_tasks = tokio::task::JoinSet::new();
@@ -548,5 +503,80 @@ pub(super) async fn health_loop(state: AppState) {
                 grok_user_ids.insert(provider_id, user_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envfile::EnvFile;
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+    };
+
+    #[tokio::test]
+    async fn messages_catalog_probe_reopens_auth_circuit_and_reload_discards_stale_results() {
+        let server = Router::new().route(
+            "/v1/messages",
+            post(|headers: HeaderMap| async move {
+                if headers
+                    .get("anthropic-version")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(super::super::DEFAULT_ANTHROPIC_VERSION)
+                {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::BAD_REQUEST
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let dir = std::env::temp_dir().join(crate::util::new_request_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = dir.join("env");
+        std::fs::write(&env, "UMSP_PROBE_TEST=fake\n").unwrap();
+        let mut cfg: Config = toml::from_str(&format!(
+            r#"
+            [[providers]]
+            id = "messages"
+            base_url = "http://{addr}/v1"
+            api_key_env = "UMSP_PROBE_TEST"
+            protocols = ["messages"]
+        "#
+        ))
+        .unwrap();
+        cfg.server.state_dir = dir.display().to_string();
+        let state = AppState::new(cfg.clone(), EnvFile::load(&env)).unwrap();
+        let models = crate::catalog::parse_models(&json!({"data":[{"id":"dynamic"}]})).unwrap();
+        state.note_catalog("messages", models.clone());
+        state
+            .circuits()
+            .force_open("messages", "auth_failed", Duration::ZERO);
+        let old = state.snapshot();
+        health_tick_provider(
+            old.clone(),
+            old.cfg(),
+            cfg.providers[0].clone(),
+            DuePolls::default(),
+            None,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(state.provider_health("messages").last_status, Some(401));
+        assert_eq!(state.circuits().view("messages").state, CircuitState::Open);
+        cfg.providers.clear();
+        state.reload(cfg, EnvFile::load(&env)).unwrap();
+        old.note_catalog("messages", models);
+        assert!(state.catalog_snapshot().is_empty());
+        assert!(state.provider_health("messages").last_error.is_none());
+        assert_eq!(
+            state.circuits().view("messages").state,
+            CircuitState::Closed
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

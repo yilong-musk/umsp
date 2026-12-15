@@ -286,61 +286,49 @@ pub fn is_foreign_seal_error(body: &[u8]) -> bool {
             || has("not supported"))
 }
 
-/// A stable key for "the same conversation" across turns.
-///
-/// We cannot use the request body (it grows every turn), and UMSP has no
-/// conversation store. Hash the client, model, system prompt and first user
-/// message instead; later turns keep the same prefix. Requests without a user
-/// message share a per-client/model key.
-pub fn conversation_key(client: &str, model: &str, payload: &Value) -> String {
-    let (system, user) = conversation_prefix(payload);
-    let mut hasher = Sha256::new();
-    for part in [client, model, &system, &user] {
-        hasher.update(part.as_bytes());
-        hasher.update([0]);
-    }
-    hex_encode(&hasher.finalize())
-}
-
-fn conversation_prefix(payload: &Value) -> (String, String) {
-    let instructions = payload
-        .get("instructions")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let messages = payload.get("messages").and_then(Value::as_array);
-    let input = payload.get("input").and_then(Value::as_array);
-
-    let system = if !instructions.is_empty() {
-        instructions.to_string()
-    } else if let Some(messages) = messages {
-        first_message_text(messages, &["system", "developer"]).unwrap_or_default()
-    } else if let Some(input) = input {
-        first_message_text(input, &["system", "developer"]).unwrap_or_default()
-    } else {
-        payload
-            .get("system")
-            .map(text_of_content)
-            .unwrap_or_default()
-    };
-    let user = if let Some(messages) = messages {
-        first_message_text(messages, &["user"]).unwrap_or_default()
-    } else if let Some(input) = input {
-        first_message_text(input, &["user"]).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    (system, user)
-}
-
-fn first_message_text(items: &[Value], roles: &[&str]) -> Option<String> {
-    items.iter().find_map(|item| {
-        let role = item.get("role").and_then(Value::as_str)?;
-        if !roles.contains(&role) {
-            return None;
+/// Later turns keep the same prefix. Ambiguous prefixes must never share cached reasoning.
+pub fn conversation_key(client: &str, model: &str, payload: &Value) -> Option<String> {
+    let context = &payload["context"];
+    let messages = payload["messages"]
+        .as_array()
+        .or_else(|| payload["input"].as_array())
+        .or_else(|| context["messages"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let user = match payload["input"].as_str() {
+        Some(input) => input.to_owned(),
+        None => {
+            let first = messages.iter().find(|item| item["role"] == "user")?;
+            text_of_content(&first["content"])
         }
-        let text = item.get("content").map(text_of_content).unwrap_or_default();
-        (!text.is_empty()).then_some(text)
-    })
+    };
+    if user.trim().is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut add = |part: &str| {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    };
+    add(client);
+    add(model);
+    for field in [
+        &payload["instructions"],
+        &payload["system"],
+        &context["systemPrompt"],
+    ] {
+        let text = text_of_content(field);
+        if !text.is_empty() {
+            add(&text);
+        }
+    }
+    for item in messages.iter().take_while(|item| item["role"] != "user") {
+        if matches!(item["role"].as_str(), Some("system" | "developer")) {
+            add(&text_of_content(&item["content"]));
+        }
+    }
+    add(&user);
+    Some(hex_encode(&hasher.finalize()))
 }
 
 fn text_of_content(content: &Value) -> String {
@@ -1083,6 +1071,30 @@ mod tests {
             ]
         });
         let one = conversation_key("client", "model", &first);
+        let key = |payload: Value| conversation_key("client", "model", &payload);
+        assert!(one.is_some());
+        assert_eq!(
+            one,
+            key(json!({"instructions": "be brief", "input": "hello"}))
+        );
+        assert_ne!(
+            one,
+            key(json!({"instructions": "be brief", "input": "other"}))
+        );
+        assert_eq!(
+            one,
+            key(
+                json!({"system": [{"type":"text", "text":"be brief"}], "messages": [{"role":"user","content":"hello"}]})
+            )
+        );
+        assert_eq!(
+            one,
+            key(
+                json!({"context":{"systemPrompt":"be brief","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}})
+            )
+        );
+        assert!(key(json!({"input":" "})).is_none());
+        assert!(key(json!({"messages":[{"role":"user","content":[{"type":"image"}]}]})).is_none());
         assert_eq!(one, conversation_key("client", "model", &later));
         assert_ne!(one, conversation_key("client", "model", &other));
     }

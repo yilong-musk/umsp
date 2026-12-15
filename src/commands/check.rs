@@ -443,13 +443,10 @@ pub fn run_doctor(path: &Path, args: DoctorArgs, json: bool) -> Result<i32> {
             Some(cfg) if !cfg.providers.is_empty() => {
                 for provider in &cfg.providers {
                     let name = format!("online:{}", provider.id);
-                    let protocol = if provider.supports("chat") {
-                        "chat"
-                    } else if provider.supports("responses") {
-                        "responses"
-                    } else {
-                        "messages"
-                    };
+                    let protocol = crate::config::UPSTREAM_PROTOCOLS
+                        .into_iter()
+                        .find(|&protocol| provider.supports(protocol))
+                        .unwrap_or("chat");
                     match crate::commands::run_cmds::probe_blocking(
                         cfg,
                         &crate::config::sessions_dir(path),

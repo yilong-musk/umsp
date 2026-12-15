@@ -8,7 +8,7 @@ use axum::http::HeaderMap;
 use serde_json::{Value, json};
 
 use crate::cli::{CallArgs, ProbeArgs};
-use crate::config::Config;
+use crate::config::{Config, UPSTREAM_PROTOCOLS};
 use crate::envfile::EnvFile;
 use crate::error::{Result, UmspError};
 use crate::server::{ProxyError, Upstream, resolve_target};
@@ -56,16 +56,14 @@ pub async fn probe_async(
     protocol: &str,
     model_id: Option<&str>,
 ) -> Result<ProbeReport> {
-    if protocol != "chat" && protocol != "responses" {
+    if !UPSTREAM_PROTOCOLS.contains(&protocol) {
         return Err(UmspError::usage(format!(
-            "protocol '{protocol}' probes are not implemented (chat or responses)"
+            "protocol '{protocol}' probes are not implemented (chat, responses, messages or pi)"
         )));
     }
     let provider = cfg
         .provider(provider_id)
         .ok_or_else(|| UmspError::not_found(format!("provider '{provider_id}' not found")))?;
-    // A Pi-native provider has no chat endpoint; probe it by translating the
-    // chat smoke test, the same way the data plane does.
     let probe_via_pi = protocol == "chat" && !provider.supports("chat") && provider.supports("pi");
     if !provider.supports(protocol) && !probe_via_pi {
         return Err(UmspError::usage(format!(
@@ -106,40 +104,8 @@ pub async fn probe_async(
     let env = EnvFile::load(&Config::resolve_env_path());
     let up = Upstream::new(Arc::new(cfg.clone()), env, sessions_dir)?;
     let started = Instant::now();
-    let outcome = if probe_via_pi {
-        let chat_body = json!({
-            "model": upstream,
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 1
-        });
-        let translated = crate::translate::translate_request_with_budget(
-            &chat_body,
-            "chat",
-            "pi",
-            Some(model.max_completion_tokens),
-        )
-        .map_err(|err| UmspError::other("TRANSLATION", err))?;
-        let mut body = translated.body;
-        body["model"] = json!(upstream);
-        up.pi(provider, &body, &HeaderMap::new()).await
-    } else if protocol == "responses" {
-        let body = json!({
-            "model": upstream,
-            "input": "ping",
-            "max_output_tokens": 16,
-            "stream": false
-        });
-        up.responses(provider, &body, &HeaderMap::new()).await
-    } else {
-        let body = json!({
-            "model": upstream,
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 1,
-            "reasoning_effort": "none",
-            "stream": false
-        });
-        up.chat(provider, &upstream, &body, &HeaderMap::new()).await
-    };
+    let protocol = if probe_via_pi { "pi" } else { protocol };
+    let outcome = up.probe(provider, &upstream, protocol).await;
     let latency_ms = started.elapsed().as_millis() as u64;
 
     match outcome {
@@ -171,9 +137,9 @@ pub async fn probe_async(
 pub fn run_probe(path: &Path, args: ProbeArgs, json: bool) -> Result<i32> {
     // Reject an unsupported protocol before reading config, so the error is a
     // usage error rather than a misleading config failure.
-    if !matches!(args.protocol.as_str(), "chat" | "responses") {
+    if !UPSTREAM_PROTOCOLS.contains(&args.protocol.as_str()) {
         return Err(UmspError::usage(format!(
-            "protocol '{}' probes are not implemented (chat or responses)",
+            "protocol '{}' probes are not implemented (chat, responses, messages or pi)",
             args.protocol
         )));
     }
@@ -351,13 +317,13 @@ mod tests {
     fn probe_rejects_unsupported_protocol_before_touching_config() {
         let err = run_probe(
             Path::new("/nonexistent/umsp/config.toml"),
-            probe_args("messages"),
+            probe_args("unsupported"),
             true,
         )
-        .expect_err("messages probe should be rejected");
+        .expect_err("unknown protocol should be rejected");
         assert_eq!(err.code, "USAGE");
         assert_eq!(err.exit, crate::error::EXIT_USAGE);
-        assert!(err.message.contains("chat or responses"), "{}", err.message);
+        assert!(err.message.contains("unsupported"), "{}", err.message);
     }
 
     /// `responses` is a supported probe protocol: the usage gate lets it

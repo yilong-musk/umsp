@@ -4,67 +4,22 @@ use axum::body::{Body, Bytes};
 use axum::http::StatusCode;
 use axum::response::Response;
 
+use super::accounting::RequestGuard;
 use crate::stream;
-use crate::usage::{RequestRecord, Usage};
+use crate::usage::Usage;
 
-use super::client::{ChatOutcome, ChatStream, ProxyError, Upstream};
+use super::client::{ChatOutcome, ChatStream, ProxyError};
 use super::error::{
-    Protocol, circuit_open_response, gateway_error, mapped_upstream_status, no_backend_response,
-    protocol_gateway_error, upstream_failure_response,
+    Protocol, circuit_open_response, gateway_error, mapped_upstream_status, protocol_gateway_error,
+    upstream_failure_response,
 };
 use super::failover::{
     AttemptLoop, AttemptResult, AttemptsOutcome, attempt_candidates, note_circuit_error,
-    note_circuit_result, request_record, run_attempts,
+    note_circuit_result, run_attempts,
 };
 use super::log::{plog, plog_health, plog_route};
 use super::prepare::Prepared;
 use super::state::AppState;
-
-/// Ledger guard for the streaming path: if the handler future is cancelled
-/// because the client vanished before the stream opened, the row is still
-/// written (status 499, `client_disconnected`) instead of disappearing.
-pub(super) struct StreamGuard {
-    state: AppState,
-    started: Instant,
-    record: Option<RequestRecord>,
-}
-
-impl StreamGuard {
-    pub(super) fn new(state: AppState, record: RequestRecord, started: Instant) -> Self {
-        Self {
-            state,
-            started,
-            record: Some(record),
-        }
-    }
-
-    pub(super) fn record_mut(&mut self) -> &mut RequestRecord {
-        self.record.as_mut().expect("stream record present")
-    }
-
-    pub(super) fn take(&mut self) -> RequestRecord {
-        self.record.take().expect("stream record present")
-    }
-
-    /// Write the row and disarm the guard.
-    pub(super) fn commit(&mut self) {
-        if let Some(record) = self.record.take() {
-            self.state.finish_request(&record);
-        }
-    }
-}
-
-impl Drop for StreamGuard {
-    fn drop(&mut self) {
-        if let Some(mut record) = self.record.take() {
-            record.client_disconnected = true;
-            record.status = 499;
-            record.error_code = Some("client_disconnected".to_string());
-            record.duration_ms = self.started.elapsed().as_millis() as u64;
-            self.state.finish_request(&record);
-        }
-    }
-}
 
 /// Which protocol a streaming proxy is carrying, and how its bytes are shaped.
 #[derive(Clone, Copy, Debug)]
@@ -110,26 +65,19 @@ pub(super) async fn proxy_stream(
     request_quirks: Vec<String>,
     protocol: StreamProtocol,
 ) -> Response {
+    let mut guard = RequestGuard::new(&state, &prepared, protocol.name(), true, &request_quirks);
     let Prepared {
         cfg,
         client,
-        client_ip,
         request_id,
         started,
-        bytes_in,
         model,
         payload,
         client_headers,
         query,
         ..
     } = prepared;
-    let up = Upstream::with_clients(
-        cfg.clone(),
-        state.env(),
-        state.http(),
-        state.stream_http().clone(),
-        state.sessions(),
-    );
+    let up = state.upstream();
     let header_timeout = Duration::from_secs(cfg.server.stream_header_timeout_s.max(1));
     let protocol_kind = protocol.protocol();
     let protocol_name = protocol.name();
@@ -141,36 +89,12 @@ pub(super) async fn proxy_stream(
         false,
         &state.catalog_snapshot(),
     );
-    if candidates.is_empty() {
-        return no_backend_response(protocol_name, &model.id, &request_id);
-    }
-
-    let first = &candidates[0];
-    let mut guard = StreamGuard::new(
-        state.clone(),
-        request_record(
-            &request_id,
-            &client.name,
-            &client_ip,
-            protocol_name,
-            &first.model.id,
-            &first.provider.id,
-            &first.upstream,
-            true,
-            bytes_in,
-            started.elapsed().as_millis() as u64,
-            Vec::new(),
-        ),
-        started,
-    );
-
     // A retry is only possible before any byte reaches the client, so
     // everything up to the `200` below is safe.
     let AttemptsOutcome {
+        conversation,
         stream_probe,
         last,
-        fallbacks_used,
-        first_provider,
         exhausted,
         ..
     } = run_attempts(
@@ -187,7 +111,7 @@ pub(super) async fn proxy_stream(
             translate_buffered_response: false,
         },
         &candidates,
-        |_, _| {},
+        &mut guard,
         |target, attempt_body, attempt_headers, probe_gen| {
             let state = &state;
             let up = &up;
@@ -301,7 +225,7 @@ pub(super) async fn proxy_stream(
                     Err(err) => {
                         state.note_health(
                             &target.provider.id,
-                            0,
+                            None,
                             attempt_started.elapsed().as_millis() as u64,
                             Some(err.code().to_string()),
                         );
@@ -314,27 +238,9 @@ pub(super) async fn proxy_stream(
     )
     .await;
 
-    let Some((result, target, inflight, attempt_quirks)) = last else {
-        // Not a client disconnect: disarm before returning a gateway error.
-        let _ = guard.take();
-        if exhausted {
-            return circuit_open_response(protocol_name, &request_id);
-        }
-        return no_backend_response(protocol_name, &model.id, &request_id);
+    let Some((result, target, inflight)) = last else {
+        return guard.reject_plan(exhausted);
     };
-    {
-        let record = guard.record_mut();
-        record.requested_model = target.model.id.clone();
-        record.provider = target.provider.id.clone();
-        record.upstream_model = target.upstream.clone();
-        record.fallbacks = fallbacks_used;
-        record.quirks.extend(attempt_quirks);
-        if fallbacks_used > 0 {
-            if let Some(from) = &first_provider {
-                record.quirks.push(format!("fallback_from:{from}"));
-            }
-        }
-    }
 
     let stream = match result {
         AttemptResult::Stream(stream) => stream,
@@ -344,7 +250,6 @@ pub(super) async fn proxy_stream(
                 let record = guard.record_mut();
                 record.status = status.as_u16();
                 record.error_code = Some(code.to_string());
-                record.duration_ms = started.elapsed().as_millis() as u64;
             }
             guard.commit();
             plog(
@@ -362,7 +267,6 @@ pub(super) async fn proxy_stream(
                 let record = guard.record_mut();
                 record.status = StatusCode::SERVICE_UNAVAILABLE.as_u16();
                 record.error_code = Some("provider_circuit_open".to_string());
-                record.duration_ms = started.elapsed().as_millis() as u64;
             }
             guard.commit();
             plog(
@@ -380,7 +284,6 @@ pub(super) async fn proxy_stream(
                 let record = guard.record_mut();
                 record.status = StatusCode::BAD_REQUEST.as_u16();
                 record.error_code = Some("translation_failed".to_string());
-                record.duration_ms = started.elapsed().as_millis() as u64;
             }
             guard.commit();
             return protocol_gateway_error(
@@ -397,7 +300,6 @@ pub(super) async fn proxy_stream(
             record.upstream_status = Some(outcome.upstream_status);
             record.upstream_request_id = outcome.upstream_request_id;
             record.error_code = Some(format!("upstream_{}", outcome.status));
-            record.duration_ms = started.elapsed().as_millis() as u64;
             guard.commit();
             return upstream_failure_response(protocol_name, outcome.status, &request_id);
         }
@@ -438,10 +340,6 @@ pub(super) async fn proxy_stream(
         )
     };
     let inflight = inflight.expect("a live stream holds the in-flight gauge");
-    // A stream only counts as a routing success when the pump reaches its
-    // clean end; recording it here would let a 200 that dies mid-stream steer
-    // the next request to the same provider.
-    let conversation = crate::reasoning::conversation_key(&client.name, &model.id, &payload);
     // From here on the pump owns the record and writes it when the stream ends.
     tokio::spawn(pump_stream(
         state.clone(),
@@ -449,7 +347,7 @@ pub(super) async fn proxy_stream(
         conversation,
         stream.response,
         tx,
-        guard.take(),
+        guard,
         started,
         Duration::from_secs(cfg.server.stream_idle_timeout_s.max(1)),
         Duration::from_secs(cfg.server.stream_keepalive_s.max(1)),
@@ -614,10 +512,10 @@ impl ChatCarry {
 pub(super) async fn pump_stream(
     state: AppState,
     provider_id: String,
-    conversation: String,
+    conversation: Option<String>,
     resp: reqwest::Response,
     tx: tokio::sync::mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
-    mut record: RequestRecord,
+    mut guard: RequestGuard,
     started: Instant,
     idle: Duration,
     keepalive: Duration,
@@ -630,13 +528,15 @@ pub(super) async fn pump_stream(
     use futures_util::StreamExt;
     use stream::StreamEnd;
 
+    let record = guard.record_mut();
     let mut upstream = resp.bytes_stream();
     let mut observer = match bridge {
         Some(bridge) => PumpObserver::Bridge(Box::new(bridge)),
         None => PumpObserver::Native(Box::new(protocol.observer())),
     };
     let keepalive_frame = observer.keepalive();
-    let mut carry = matches!(protocol, StreamProtocol::Chat).then(ChatCarry::default);
+    let mut carry = (conversation.is_some() && matches!(protocol, StreamProtocol::Chat))
+        .then(ChatCarry::default);
     let mut bytes_out: u64 = 0;
     let mut tail = Vec::new();
     let openai = matches!(
@@ -747,7 +647,9 @@ pub(super) async fn pump_stream(
                 if state.forget_route(&record.requested_model, &provider_id) {
                     plog_route("route_unpin", &record.requested_model, &provider_id, &code);
                 }
-                state.forget_conversation(&conversation, &provider_id);
+                if let Some(key) = conversation.as_deref() {
+                    state.forget_conversation(key, &provider_id);
+                }
             }
             None => {
                 let closed = match &probe {
@@ -765,9 +667,11 @@ pub(super) async fn pump_stream(
                     );
                 }
                 super::failover::note_route_success(&state, &record.requested_model, &provider_id);
-                state.note_conversation(&conversation, &provider_id);
-                if let Some(carry) = carry.take() {
-                    carry.remember(&conversation, &provider_id);
+                if let Some(key) = conversation.as_deref() {
+                    state.note_conversation(key, &provider_id);
+                    if let Some(carry) = carry.take() {
+                        carry.remember(key, &provider_id);
+                    }
                 }
             }
         }
@@ -775,7 +679,6 @@ pub(super) async fn pump_stream(
 
     record.client_disconnected = disconnected;
     record.bytes_out = bytes_out;
-    record.duration_ms = started.elapsed().as_millis() as u64;
     match observer.usage() {
         Some(usage) => {
             record.prompt_tokens = usage.input_tokens;
@@ -789,7 +692,6 @@ pub(super) async fn pump_stream(
         }
         None => {}
     }
-    state.finish_request(&record);
 
     if let Some(code) = record.error_code.clone() {
         plog(
@@ -811,4 +713,5 @@ pub(super) async fn pump_stream(
             None,
         );
     }
+    guard.commit();
 }

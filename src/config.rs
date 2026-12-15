@@ -165,7 +165,7 @@ impl ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Provider {
     pub id: String,
     /// Built-in vendor this instance was created from (`umsp vendor list`).

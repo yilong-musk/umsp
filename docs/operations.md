@@ -77,8 +77,13 @@ and exports use mode `0600`. The writer also restricts existing files when it op
 append. The gateway records status, request IDs and error codes. Raw upstream error bodies are
 excluded. Older files may still contain those bodies. Protect historical logs and earlier exports.
 A failed stream can have HTTP status 200 and an `error_code`. Usage summaries and hourly
-archives count such requests as errors.
+archives count such requests as errors. Requests that reach routing get one record even if no
+backend supports the operation, all backends are unavailable or the client disconnects.
+`duration_ms` includes all attempts through completion. Provider health tracks each attempt
+separately.
 
+`umsp logs tail --lines N` limits the initial output to N records across all daily files.
+`--follow` tracks each file's read offset and picks up new files as the date changes.
 
 ```
 ts, request_id, client, client_ip, protocol, requested_model, provider, upstream_model,

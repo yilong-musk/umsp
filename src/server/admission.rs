@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::Request;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -36,7 +36,7 @@ impl BudgetSlot {
 }
 
 pub(super) async fn admission_middleware(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<AppState>,
     mut req: Request,
     next: Next,
 ) -> Response {

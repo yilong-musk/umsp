@@ -31,6 +31,7 @@ pub(super) async fn auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let state = state.snapshot();
     let presented = keys::extract_presented_key(req.headers());
     let cfg = state.cfg();
     let matched = presented.and_then(|key| keys::authenticate(&cfg.clients, &key).cloned());
@@ -66,6 +67,7 @@ pub(super) async fn auth_middleware(
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok());
             let ip = crate::util::effective_client_ip(peer, xff).to_string();
+            req.extensions_mut().insert(state);
             req.extensions_mut().insert(AuthedClient(client));
             req.extensions_mut().insert(ClientIp(ip));
             next.run(req).await

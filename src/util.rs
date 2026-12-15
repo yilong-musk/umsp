@@ -85,44 +85,27 @@ fn hex_val(c: u8) -> Option<u8> {
 /// Parse a `--since` value: `24h`, `90m`, `7d`, `30d`, or an RFC3339 timestamp.
 pub fn parse_since(raw: &str) -> Result<DateTime<Utc>> {
     let s = raw.trim();
-    if s.is_empty() {
-        return Err(UmspError::usage(
-            "--since requires a value like 24h, 7d or 2026-11-01T00:00:00Z",
-        ));
-    }
-    let (num, unit) = s.split_at(s.len() - 1);
-    let amount: i64 = match num.parse() {
-        Ok(v) => v,
-        Err(_) => {
-            if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                && let Some(local) = date.and_hms_opt(0, 0, 0)
-                && let Some(datetime) = Local.from_local_datetime(&local).single()
-            {
-                return Ok(datetime.with_timezone(&Utc));
-            }
-            return DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&Utc))
-                .map_err(|_| UmspError::usage(format!("invalid --since value: {s}")));
-        }
+    let invalid = || UmspError::usage(format!("invalid --since value: {s}"));
+    let date = if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        date.and_hms_opt(0, 0, 0)
+            .and_then(|local| Local.from_local_datetime(&local).single())
+            .map(|dt| dt.with_timezone(&Utc))
+    } else if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        Some(dt.with_timezone(&Utc))
+    } else {
+        let delta = relative_duration(s, true).map_err(|_| invalid())?;
+        Utc::now().checked_sub_signed(delta)
     };
-    let delta = match unit {
-        "s" => TimeDelta::seconds(amount),
-        "m" => TimeDelta::minutes(amount),
-        "h" => TimeDelta::hours(amount),
-        "d" => TimeDelta::days(amount),
-        "w" => TimeDelta::weeks(amount),
-        other => {
-            return Err(UmspError::usage(format!(
-                "invalid --since unit '{other}' (use s/m/h/d/w or an RFC3339 timestamp)"
-            )));
-        }
-    };
-    Ok(Utc::now() - delta)
+    date.filter(|dt| (1..=9999).contains(&chrono::Datelike::year(dt)))
+        .ok_or_else(invalid)
 }
 
 /// Parse a positive relative duration: `90m`, `24h`, `30d`, `2w` (also `s`).
 pub fn parse_duration(raw: &str) -> Result<TimeDelta> {
-    let s = raw.trim();
+    relative_duration(raw.trim(), false)
+}
+
+fn relative_duration(s: &str, allow_zero: bool) -> Result<TimeDelta> {
     let invalid = || {
         UmspError::usage(format!(
             "invalid duration '{s}' (use a positive number followed by s/m/h/d/w, e.g. 30d)"
@@ -133,7 +116,7 @@ pub fn parse_duration(raw: &str) -> Result<TimeDelta> {
     };
     let (num, unit) = s.split_at(split);
     let amount: i64 = num.parse().map_err(|_| invalid())?;
-    if amount <= 0 {
+    if amount < 0 || (!allow_zero && amount == 0) {
         return Err(invalid());
     }
     let delta = match unit {
@@ -434,6 +417,10 @@ mod tests {
         assert_eq!(parse_since("2026-11-01").unwrap(), expected);
         assert!(parse_since("nope").is_err());
         assert!(parse_since("12x").is_err());
+        assert!(parse_since("0d").is_ok());
+        assert!(parse_since("1\u{e9}").is_err());
+        assert!(parse_since("9223372036854775807w").is_err());
+        assert!(parse_since("4294967295d").is_err());
     }
 
     #[test]
