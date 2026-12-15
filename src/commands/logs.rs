@@ -44,7 +44,11 @@ fn tail(store: &LogStore, lines: usize, follow: bool, json: bool) -> Result<i32>
                 seen.min(all.len())
             };
             for line in &all[start..] {
-                batch.push((*line).to_string());
+                if let Ok(record) = serde_json::from_str::<crate::usage::RequestRecord>(line) {
+                    batch.push(serde_json::to_string(&record).map_err(|e| {
+                        UmspError::other("LOGS", format!("cannot serialize record: {e}"))
+                    })?);
+                }
             }
             printed.insert(file, all.len());
         }
@@ -78,14 +82,7 @@ fn export(store: &LogStore, since: &str, out: &Path, json: bool) -> Result<i32> 
         text.push_str(&line);
         text.push('\n');
     }
-    if let Some(parent) = out.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                UmspError::other("EXPORT", format!("cannot create {}: {e}", parent.display()))
-            })?;
-        }
-    }
-    std::fs::write(out, text)
+    util::atomic_write(out, text.as_bytes(), 0o600)
         .map_err(|e| UmspError::other("EXPORT", format!("cannot write {}: {e}", out.display())))?;
     let value = json!({
         "out": out,

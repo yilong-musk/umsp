@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/umsp serve --config %h/.config/umsp/config.toml
-EnvironmentFile=%h/.config/umsp/env
+UMask=0077
 Restart=on-failure
 RestartSec=2
 MemoryMax=256M

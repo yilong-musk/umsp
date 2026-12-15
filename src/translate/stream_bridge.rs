@@ -43,13 +43,13 @@ pub(super) enum StreamEvent {
     Usage(Usage),
     Finish(&'static str),
     Terminal,
-    Error(String),
+    Error,
 }
 
 /// Turns an upstream SSE byte stream into the client's protocol.
 ///
 /// Used only for a mismatched attempt. Passthrough streams keep the native
-/// observers in [`crate::stream`] and stay byte-identical.
+/// observers in [`crate::stream`].
 pub struct StreamBridge {
     framer: EventFramer,
     decoder: StreamDecoder,
@@ -135,7 +135,11 @@ impl StreamBridge {
         if !self.encoder.done() {
             // Pi defines a stream without `done`/`error` as an error. Chat and
             // Responses would otherwise synthesize a successful terminal here.
-            if self.decoder.from == Proto::Pi && !self.decoder.pi_terminal {
+            if self.decoder.from == Proto::Messages {
+                out.extend_from_slice(&self.error_event(stream::STREAM_FAILURE));
+                return;
+            }
+            if self.decoder.from == Proto::Pi {
                 let bytes = self.error_event("upstream pi stream ended without done/error");
                 out.extend_from_slice(&bytes);
                 return;
@@ -153,6 +157,10 @@ impl StreamBridge {
 
     pub fn done(&self) -> bool {
         self.encoder.done()
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.encoder.common.end == Some(stream::StreamEnd::Failed)
     }
 
     pub fn usage(&self) -> Option<Usage> {
@@ -210,9 +218,6 @@ struct StreamDecoder {
     pi_text_seen: BTreeMap<u64, bool>,
     /// Open Pi tool call: `(content index, id, name, arguments so far)`.
     pi_open_tool: Option<(u64, String, String, String)>,
-    /// A Pi stream must end with `done` or `error`; EOF without one is an
-    /// error, not a clean stop.
-    pi_terminal: bool,
 }
 
 impl StreamDecoder {
@@ -232,7 +237,6 @@ impl StreamDecoder {
             messages_thinking_signature: None,
             pi_text_seen: BTreeMap::new(),
             pi_open_tool: None,
-            pi_terminal: false,
         }
     }
 
@@ -241,16 +245,26 @@ impl StreamDecoder {
     }
 
     fn decode(&mut self, event: SseEvent, out: &mut Vec<StreamEvent>) {
-        if event.data.trim() == "[DONE]" {
+        if event.data.trim() == "[DONE]"
+            && matches!(self.from, Proto::Chat | Proto::Responses)
+            && !stream::is_error_kind(event.name.as_deref())
+        {
             self.flush_pending_tools(out);
             out.push(StreamEvent::Terminal);
             return;
         }
         let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+            if !event.data.trim().is_empty() || stream::is_error_kind(event.name.as_deref()) {
+                out.push(StreamEvent::Error);
+            }
             return;
         };
         if let Some(usage) = self.note_usage(&value) {
             out.push(StreamEvent::Usage(usage));
+        }
+        if stream::is_error_kind(event.name.as_deref()) || stream::is_error_payload(&value) {
+            out.push(StreamEvent::Error);
+            return;
         }
         // Pi tool-call events carry an `id` at the top level; treating it as a
         // response id would rename the client response after a tool call.
@@ -320,14 +334,6 @@ impl StreamDecoder {
     }
 
     fn decode_chat(&mut self, value: &Value, out: &mut Vec<StreamEvent>) {
-        if let Some(message) = value
-            .get("error")
-            .and_then(|error| error.get("message"))
-            .and_then(Value::as_str)
-        {
-            out.push(StreamEvent::Error(message.to_string()));
-            return;
-        }
         let Some(choice) = value.pointer("/choices/0").and_then(Value::as_object) else {
             return;
         };
@@ -496,15 +502,6 @@ impl StreamDecoder {
                     "length"
                 }));
                 out.push(StreamEvent::Terminal);
-            }
-            "response.failed" | "response.error" | "error" => {
-                let message = value
-                    .pointer("/response/error/message")
-                    .or_else(|| value.pointer("/error/message"))
-                    .or_else(|| value.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream response failed");
-                out.push(StreamEvent::Error(message.to_string()));
             }
             _ => {}
         }
@@ -689,13 +686,6 @@ impl StreamDecoder {
                 }
             }
             "message_stop" => out.push(StreamEvent::Terminal),
-            "error" => {
-                let message = value
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream stream error");
-                out.push(StreamEvent::Error(message.to_string()));
-            }
             _ => {}
         }
     }
@@ -839,7 +829,6 @@ impl StreamDecoder {
                 }
             }
             "done" => {
-                self.pi_terminal = true;
                 if let Some(id) = value
                     .get("responseId")
                     .and_then(Value::as_str)
@@ -855,14 +844,6 @@ impl StreamDecoder {
                     false,
                 )));
                 out.push(StreamEvent::Terminal);
-            }
-            "error" => {
-                self.pi_terminal = true;
-                let message = value
-                    .get("errorMessage")
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream pi stream error");
-                out.push(StreamEvent::Error(message.to_string()));
             }
             _ => {}
         }
@@ -911,7 +892,7 @@ struct EncoderCommon {
     finish: Option<&'static str>,
     tools_seen: u32,
     saw_output: bool,
-    done: bool,
+    end: Option<stream::StreamEnd>,
 }
 
 impl EncoderCommon {
@@ -924,7 +905,7 @@ impl EncoderCommon {
             finish: None,
             tools_seen: 0,
             saw_output: false,
-            done: false,
+            end: None,
         }
     }
 
@@ -979,7 +960,7 @@ impl StreamEncoder {
     }
 
     fn done(&self) -> bool {
-        self.common.done
+        self.common.end.is_some()
     }
 
     fn saw_output(&self) -> bool {
@@ -987,7 +968,7 @@ impl StreamEncoder {
     }
 
     fn encode(&mut self, event: StreamEvent, out: &mut Vec<u8>) {
-        if self.common.done {
+        if self.common.end.is_some() {
             return;
         }
         match event {
@@ -1076,17 +1057,20 @@ impl StreamEncoder {
                     TargetEncoder::Messages(enc) => enc.emit_terminal(&self.common, out),
                     TargetEncoder::Pi(enc) => enc.emit_terminal(&self.common, out),
                 }
-                self.common.done = true;
+                self.common.end = Some(stream::StreamEnd::Complete);
                 self.common.saw_output = true;
             }
-            StreamEvent::Error(message) => {
-                self.emit_error(&message, out);
+            StreamEvent::Error => {
+                self.emit_error(stream::STREAM_FAILURE, out);
             }
         }
     }
 
     fn emit_error(&mut self, message: &str, out: &mut Vec<u8>) {
-        self.common.done = true;
+        if self.done() {
+            return;
+        }
+        self.common.end = Some(stream::StreamEnd::Failed);
         match &mut self.target {
             TargetEncoder::Messages(_) => {
                 out.extend_from_slice(&stream::messages_error_event(message));

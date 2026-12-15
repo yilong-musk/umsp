@@ -542,7 +542,7 @@ pub(super) fn advance_route(
     result: &AttemptResult,
 ) -> bool {
     if attempt_succeeded(result) {
-        if cursor.use_pin {
+        if cursor.use_pin && !matches!(result, AttemptResult::Stream(_)) {
             note_route_success(state, model, &target.provider.id);
         }
         return false;
@@ -625,6 +625,7 @@ pub(super) struct AttemptLoop<'a> {
 
 /// Final state produced by [`run_attempts`].
 pub(super) struct AttemptsOutcome {
+    pub(super) stream_probe: Option<crate::circuit::ProbeGuard>,
     pub(super) last: Option<(
         AttemptResult,
         AttemptTarget,
@@ -671,6 +672,7 @@ where
     let mut previous: Option<AttemptTarget> = None;
     let mut first_provider: Option<String> = None;
     let mut translation_error: Option<String> = None;
+    let mut stream_probe = None;
     let mut last: Option<(
         AttemptResult,
         AttemptTarget,
@@ -784,6 +786,11 @@ where
                         }
                     }
                 }
+                if matches!(result, AttemptResult::Stream(_)) {
+                    if let Admission::Probe(guard) = admission {
+                        stream_probe = Some(guard);
+                    }
+                }
                 (result, Some(inflight), attempt_quirks)
             }
         };
@@ -845,6 +852,7 @@ where
     }
 
     AttemptsOutcome {
+        stream_probe,
         last,
         fallbacks_used,
         first_provider,

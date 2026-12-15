@@ -1,10 +1,5 @@
-//! SSE side-scanning for streaming Chat Completions, Responses, and Messages.
-//!
-//! Upstream bytes are forwarded verbatim; this module only *observes* a copy
-//! so the ledger can record usage and the gateway can tell whether the
-//! terminal marker already arrived. Framing delegates to
-//! [`crate::sse::LineFramer`], so split UTF-8 and CRLF/CR/LF boundaries behave
-//! the same everywhere.
+//! Inspect whole SSE events before forwarding them to clients.
+//! Successful native frames retain their original bytes and line endings.
 
 use serde_json::json;
 
@@ -500,98 +495,257 @@ impl PiPatcher {
     }
 }
 
-/// Side observer for one SSE stream: chat forwards bytes untouched, Responses
-/// patches event lines. Both answer the same questions for the ledger: TTFT,
-/// usage, terminal marker, and the protocol-native error event.
+pub(crate) const STREAM_FAILURE: &str = "upstream stream failed";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamEnd {
+    Complete,
+    Failed,
+    TimedOut,
+    Disconnected,
+}
+
+pub(crate) fn is_error_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("error" | "response.failed" | "response.error" | "response.cancelled")
+    )
+}
+
+pub(crate) fn is_error_payload(value: &serde_json::Value) -> bool {
+    is_error_kind(value["type"].as_str())
+        || !value["error"].is_null()
+        || !value["response"]["error"].is_null()
+        || !value["errorMessage"].is_null()
+        || [
+            value["status"].as_str(),
+            value["response"]["status"].as_str(),
+        ]
+        .iter()
+        .any(|s| matches!(s, Some("failed" | "cancelled" | "error")))
+}
+
 #[derive(Debug)]
-pub enum Observer {
-    Chat(SseScanner),
-    Responses(ResponsesPatcher),
-    Messages(MessagesPatcher),
-    Pi(PiPatcher),
+enum Native {
+    Chat,
+    Responses { emit: bool, sequence: Option<u64> },
+    Messages(crate::usage::MessagesUsageFields),
+    Pi,
+}
+
+#[derive(Debug)]
+pub struct Observer {
+    lines: LineFramer,
+    state: NativeStream,
+}
+
+#[derive(Debug)]
+struct NativeStream {
+    protocol: Native,
+    event: sse::EventAcc,
+    raw: Vec<u8>,
+    saw_data: bool,
+    end: Option<StreamEnd>,
+    usage: Option<Usage>,
 }
 
 impl Observer {
-    pub fn chat() -> Self {
-        Self::Chat(SseScanner::default())
-    }
-
-    pub fn responses(emit_event_lines: bool) -> Self {
-        Self::Responses(ResponsesPatcher::new(emit_event_lines))
-    }
-
-    pub fn messages() -> Self {
-        Self::Messages(MessagesPatcher::default())
-    }
-
-    pub fn pi() -> Self {
-        Self::Pi(PiPatcher::default())
-    }
-
-    /// Feed one upstream chunk; returns `true` on the first data event.
-    pub fn transform(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> bool {
-        match self {
-            Observer::Chat(scanner) => {
-                let first = scanner.feed(chunk);
-                out.extend_from_slice(chunk);
-                first
-            }
-            Observer::Responses(patcher) => patcher.feed(chunk, out),
-            Observer::Messages(patcher) => {
-                let first = patcher.feed(chunk);
-                out.extend_from_slice(chunk);
-                first
-            }
-            Observer::Pi(patcher) => {
-                let first = patcher.feed(chunk);
-                out.extend_from_slice(chunk);
-                first
-            }
+    fn new(protocol: Native) -> Self {
+        Self {
+            lines: LineFramer::new(MAX_EVENT_BYTES),
+            state: NativeStream {
+                protocol,
+                event: sse::EventAcc::default(),
+                raw: Vec::new(),
+                saw_data: false,
+                end: None,
+                usage: None,
+            },
         }
     }
 
-    /// Flush a trailing partial line (Responses only; chat forwards as it goes).
+    pub fn chat() -> Self {
+        Self::new(Native::Chat)
+    }
+
+    pub fn responses(emit: bool) -> Self {
+        Self::new(Native::Responses {
+            emit,
+            sequence: None,
+        })
+    }
+
+    pub fn messages() -> Self {
+        Self::new(Native::Messages(Default::default()))
+    }
+
+    pub fn pi() -> Self {
+        Self::new(Native::Pi)
+    }
+
+    pub fn transform(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> bool {
+        let saw_data = self.state.saw_data;
+        self.lines.push(chunk, |piece| self.state.push(piece, out));
+        !saw_data && self.state.saw_data
+    }
+
     pub fn finish(&mut self, out: &mut Vec<u8>) {
-        if let Observer::Responses(patcher) = self {
-            patcher.finish(out);
+        self.lines.finish(|piece| self.state.push(piece, out));
+        if !self.done() && !self.state.raw.is_empty() {
+            if !self.state.raw.ends_with(b"\n") {
+                self.state.raw.push(b'\n');
+            }
+            self.state.push(LinePiece::Line(b"\n"), out);
         }
     }
 
     pub fn done(&self) -> bool {
-        match self {
-            Observer::Chat(scanner) => scanner.done,
-            Observer::Responses(patcher) => patcher.done,
-            Observer::Messages(patcher) => patcher.done,
-            Observer::Pi(patcher) => patcher.done,
-        }
+        self.state.end.is_some()
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.state.end == Some(StreamEnd::Failed)
     }
 
     pub fn usage(&self) -> Option<Usage> {
-        match self {
-            Observer::Chat(scanner) => scanner.usage,
-            Observer::Responses(patcher) => patcher.usage,
-            Observer::Messages(patcher) => patcher.usage(),
-            Observer::Pi(patcher) => patcher.usage,
-        }
+        self.state.usage
     }
 
-    /// Keepalive frame while the upstream is silent: an SSE comment for
-    /// OpenAI-shaped and Pi streams, a real `ping` event for Anthropic.
     pub fn keepalive(&self) -> &'static [u8] {
-        match self {
-            Observer::Messages(_) => MESSAGES_PING_EVENT,
+        match self.state.protocol {
+            Native::Messages(_) => MESSAGES_PING_EVENT,
             _ => KEEPALIVE_EVENT,
         }
     }
 
     pub fn error_event(&self, message: &str) -> Vec<u8> {
+        self.state.protocol.error_event(message)
+    }
+}
+
+impl Native {
+    fn error_event(&self, message: &str) -> Vec<u8> {
         match self {
-            Observer::Chat(_) => error_event(message),
-            Observer::Responses(patcher) => {
-                responses_error_event(message, patcher.last_sequence.map(|seq| seq + 1))
+            Self::Chat => error_event(message),
+            Self::Responses { sequence, .. } => {
+                responses_error_event(message, sequence.map(|n| n.saturating_add(1)))
             }
-            Observer::Messages(_) => messages_error_event(message),
-            Observer::Pi(_) => pi_error_event(message),
+            Self::Messages(_) => messages_error_event(message),
+            Self::Pi => pi_error_event(message),
+        }
+    }
+}
+
+impl NativeStream {
+    fn push(&mut self, piece: LinePiece<'_>, out: &mut Vec<u8>) {
+        if self.end.is_some() {
+            return;
+        }
+        let line = match piece {
+            LinePiece::Line(line) | LinePiece::Partial(line)
+                if line.len() + self.raw.len() <= MAX_EVENT_BYTES =>
+            {
+                line
+            }
+            _ => {
+                self.fail(out);
+                return;
+            }
+        };
+        let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+        let content = sse::trim_eol(line);
+        if let Some((field, _)) = sse::parse_field(content) {
+            if !matches!(field, b"event" | b"data" | b"id" | b"retry") {
+                self.fail(out);
+                return;
+            }
+        }
+        self.raw.extend_from_slice(line);
+        let mut event = None;
+        self.event
+            .feed_line(line, MAX_EVENT_BYTES, &mut |frame| event = Some(frame));
+        if !content.is_empty() {
+            return;
+        }
+        if let Some(event) = event {
+            self.inspect(event, out);
+        }
+        if self.end != Some(StreamEnd::Failed) {
+            out.extend_from_slice(&self.raw);
+        }
+        self.raw.clear();
+    }
+
+    fn fail(&mut self, out: &mut Vec<u8>) {
+        self.end = Some(StreamEnd::Failed);
+        out.extend_from_slice(&self.protocol.error_event(STREAM_FAILURE));
+    }
+
+    fn inspect(&mut self, event: sse::SseEvent, out: &mut Vec<u8>) {
+        let name = event.name.as_deref();
+        if event.data.trim() == "[DONE]"
+            && !is_error_kind(name)
+            && matches!(self.protocol, Native::Chat | Native::Responses { .. })
+        {
+            self.end = Some(StreamEnd::Complete);
+            return;
+        }
+        if event.data.is_empty() && !is_error_kind(name) {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) else {
+            self.fail(out);
+            return;
+        };
+        self.saw_data = true;
+        let kind = value["type"].as_str().or(name);
+        self.usage = match self.protocol {
+            Native::Pi => crate::translate::pi_usage_of(&value["usage"]),
+            Native::Chat => Usage::from_chat(&value),
+            Native::Responses { .. } => Usage::from_responses(&value),
+            Native::Messages(_) => None,
+        }
+        .or(self.usage);
+        if is_error_kind(name) || is_error_payload(&value) {
+            self.fail(out);
+            return;
+        }
+        match &mut self.protocol {
+            Native::Chat => {}
+            Native::Responses { emit, sequence } => {
+                *sequence = (*sequence).max(value["sequence_number"].as_u64());
+                if *emit && name.is_none() {
+                    if let Some(kind) = kind.filter(|s| {
+                        !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                    }) {
+                        out.extend_from_slice(b"event: ");
+                        out.extend_from_slice(kind.as_bytes());
+                        out.push(b'\n');
+                    }
+                }
+                if matches!(kind, Some("response.completed" | "response.incomplete")) {
+                    self.raw.extend_from_slice(DONE_EVENT);
+                    self.end = Some(StreamEnd::Complete);
+                }
+            }
+            Native::Messages(fields) => {
+                match kind {
+                    Some("message_start") => fields.merge(
+                        crate::usage::MessagesUsageFields::parse(&value["message"]["usage"]),
+                    ),
+                    Some("message_delta") => {
+                        fields.merge(crate::usage::MessagesUsageFields::parse(&value["usage"]))
+                    }
+                    Some("message_stop") => self.end = Some(StreamEnd::Complete),
+                    _ => {}
+                }
+                self.usage = fields.to_usage();
+            }
+            Native::Pi => {
+                if kind == Some("done") {
+                    self.end = Some(StreamEnd::Complete);
+                }
+            }
         }
     }
 }
@@ -906,12 +1060,40 @@ mod tests {
     }
 
     #[test]
+    fn native_errors_are_terminal_across_chunk_boundaries() {
+        for (mut observer, frame) in [
+            (
+                Observer::chat(),
+                "data: {\"error\":\r\ndata: {\"message\":\"private\"}}\r\n\r\n",
+            ),
+            (
+                Observer::responses(true),
+                "event: response.failed\ndata: {\"message\":\"private\"}\n\n",
+            ),
+            (
+                Observer::pi(),
+                "data: {\"type\":\"error\",\"errorMessage\":\"private\"}\n\n",
+            ),
+        ] {
+            let mut out = Vec::new();
+            for chunk in frame.as_bytes().chunks(3) {
+                observer.transform(chunk, &mut out);
+            }
+            observer.transform(b"data: {\"type\":\"done\"}\n\n", &mut out);
+            observer.finish(&mut out);
+            assert!(observer.failed());
+            assert_eq!(out, observer.error_event(STREAM_FAILURE));
+        }
+    }
+
+    #[test]
     fn messages_observer_marks_upstream_error_terminal() {
         let mut observer = Observer::messages();
         let mut out = Vec::new();
         let error = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
         assert!(observer.transform(error, &mut out));
-        assert_eq!(out, error);
+        assert!(observer.failed());
+        assert_eq!(out, messages_error_event(STREAM_FAILURE));
         assert!(observer.done(), "upstream error event ends the stream");
     }
 

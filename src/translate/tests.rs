@@ -439,7 +439,8 @@ fn response_failed_becomes_an_error_instead_of_a_completed_terminal() {
     let mut out = Vec::new();
     bridge.push(raw.as_bytes(), &mut out);
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("boom"), "{text}");
+    assert!(!text.contains("boom"), "{text}");
+    assert!(bridge.failed());
     assert!(!text.contains("\"finish_reason\":\"stop\""), "{text}");
     assert!(bridge.done());
 }

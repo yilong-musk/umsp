@@ -237,8 +237,8 @@ Conventions:
 
 - Upstream keys live only in `~/.config/umsp/env`; the config contains only `api_key_env`; env file
   permissions must be 0600.
-- Environment variables take precedence over the env file (both systemd `EnvironmentFile` and shell
-  overrides apply).
+- Explicit process environment variables take precedence over the env file and stay fixed until
+  restart. Keep rotating credentials in the env file only. UMSP reads it at startup and on SIGHUP.
 - Config precedence: `--config` > `$UMSP_CONFIG` > `~/.config/umsp/config.toml`; `$UMSP_LISTEN`
   overrides the listen address, `$UMSP_STATE_DIR` overrides the state directory, `$UMSP_ENV_FILE`
   overrides the env file path.
@@ -340,12 +340,17 @@ umsp client update hermes --no-budget               # lift it (forgets consumpti
 - `budget_tokens = N` is a lifetime total of input + output tokens as reported
   by the upstream (the ledger's `prompt_tokens + completion_tokens`). It never
   resets on its own.
-- Before a model call the output it may produce is reserved: its cap —
-  `max_tokens` / `max_completion_tokens` (Chat, the larger one),
-  `max_output_tokens` (Responses), `max_tokens` (Messages) — times `n` on Chat.
-  A call without a cap reserves the model's `max_completion_tokens` (the
-  upstream applies its own default), and a cap above that is clamped to it.
-  A call whose reservation does not fit in `budget - used - reserved` is
+- UMSP reserves a positive integer output limit before a budgeted model call. It applies the
+  limit to the outgoing request, including translated attempts. Chat uses the larger of
+  `max_tokens` and `max_completion_tokens` multiplied by `n`. Responses uses `max_output_tokens`,
+  Messages uses `max_tokens`, and Pi uses `options.maxTokens`. The configured model limit
+  supplies the default and caps larger requests. If the model limit is unknown, supply an
+  explicit limit. Invalid or missing limits return `400 output_limit_required`.
+- A missing usage file starts a new budget history. An unreadable or invalid file or a failed
+  write blocks budgeted calls with `503 budget_unavailable`. Restore access and send SIGHUP
+  before restarting. The running process retains pending charges in memory and retries them on
+  reload or the next settlement. A restart loses changes that could not be written.
+- A call whose reservation does not fit in `budget - used - reserved` is
   refused with `403 budget_exhausted` (`permission_error` on `/v1/messages`),
   and so is every call once nothing is left. Output therefore never overruns
   the budget, as long as the model's `max_completion_tokens` is accurate.

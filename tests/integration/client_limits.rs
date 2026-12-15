@@ -202,6 +202,20 @@ fn used_of(dir: &Path) -> u64 {
 }
 
 #[tokio::test]
+async fn unreadable_usage_blocks_budgeted_calls_before_routing() {
+    let dir = temp_dir("limits-unavailable");
+    std::fs::create_dir_all(dir.join(umsp::limits::USAGE_FILE)).unwrap();
+    let (app, rec) = gateway_with_client(&dir, |c| c.budget_tokens = Some(100)).await;
+    let response = app.oneshot(capped_chat(10)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_json(response).await["error"]["code"],
+        "budget_unavailable"
+    );
+    assert!(rec.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn budget_charges_real_usage_and_then_refuses() {
     let dir = temp_dir("limits-budget");
     let (app, rec) = gateway_with_client(&dir, |c| c.budget_tokens = Some(65)).await;

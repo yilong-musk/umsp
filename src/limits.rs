@@ -7,8 +7,8 @@
 //! cannot stall reservations. The operator-facing rules are in
 //! `docs/configuration.md` ("Client limits").
 
+use crate::util::UsageFileLock;
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -76,15 +76,23 @@ const PENDING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Why a reservation was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BudgetDenied {
+    Unavailable,
     /// Nothing left: `used + reserved >= budget`.
-    Exhausted { used: u64, budget: u64 },
+    Exhausted {
+        used: u64,
+        budget: u64,
+    },
     /// Some budget left, but less than the requested output cap.
-    Insufficient { requested: u64, available: u64 },
+    Insufficient {
+        requested: u64,
+        available: u64,
+    },
 }
 
 impl BudgetDenied {
     pub fn message(&self) -> String {
         match self {
+            BudgetDenied::Unavailable => "token usage is temporarily unavailable".into(),
             BudgetDenied::Exhausted { used, budget } => format!(
                 "this key has used its token budget ({used} of {budget}); ask the gateway admin to raise or reset it"
             ),
@@ -110,6 +118,8 @@ pub struct BudgetStore {
 struct BudgetInner {
     path: PathBuf,
     used: HashMap<String, u64>,
+    unpersisted: HashMap<String, u64>,
+    unavailable: bool,
     reserved: HashMap<String, u64>,
     /// Reserved amount per request id, kept until `settle` so a call whose
     /// usage never arrives can still be charged what it reserved — even when
@@ -118,15 +128,15 @@ struct BudgetInner {
 }
 
 impl BudgetStore {
-    /// Load `{state_dir}/client-usage.json`. A missing file is empty; a
-    /// corrupt one also starts empty, with an operational warning.
     pub fn load(state_dir: &Path) -> Self {
         let path = state_dir.join(USAGE_FILE);
-        let used = read_usage(&path).unwrap_or_default();
+        let used = read_usage(&path);
         Self {
             inner: Mutex::new(BudgetInner {
                 path,
-                used,
+                unavailable: used.is_err(),
+                used: used.unwrap_or_default(),
+                unpersisted: HashMap::new(),
                 reserved: HashMap::new(),
                 pending: HashMap::new(),
             }),
@@ -136,18 +146,24 @@ impl BudgetStore {
 
     /// Re-read consumption from `state_dir` (SIGHUP). In-flight reservations
     /// are kept: their calls are still running.
-    pub fn reload(&self, state_dir: &Path) {
-        let path = state_dir.join(USAGE_FILE);
+    pub fn reload(&self, state_dir: &Path) -> std::io::Result<()> {
         let _io = self.io_lock();
-        let used = {
-            let _file = UsageFileLock::acquire(&path);
-            read_usage(&path)
-        };
-        let mut inner = self.lock();
-        inner.path = path;
-        if let Some(used) = used {
+        let path = state_dir.join(USAGE_FILE);
+        if self.lock().path != path {
+            self.sync_usage(None)?;
+            let _file = UsageFileLock::acquire(&path)?;
+            let used = read_usage(&path)?;
+            let mut inner = self.lock();
+            inner.path = path;
             inner.used = used;
+            Ok(())
+        } else {
+            self.sync_usage(None).map(|_| ())
         }
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        !self.lock().unavailable
     }
 
     /// Tokens charged to `client` so far.
@@ -166,6 +182,9 @@ impl BudgetStore {
         request_id: &str,
     ) -> Result<BudgetReservation, BudgetDenied> {
         let mut inner = self.lock();
+        if inner.unavailable {
+            return Err(BudgetDenied::Unavailable);
+        }
         let used = inner.used.get(client).copied().unwrap_or(0);
         let reserved = inner.reserved.get(client).copied().unwrap_or(0);
         let committed = used.saturating_add(reserved);
@@ -201,49 +220,50 @@ impl BudgetStore {
             .map_or(0, |(amount, _)| amount)
     }
 
-    /// Add `tokens` to `client`'s consumption on disk and in memory. The
-    /// in-memory total is updated even when the write fails, so admission
-    /// stays strict for the life of the process.
     pub fn charge(&self, client: &str, tokens: u64) -> std::io::Result<u64> {
-        self.read_modify_write(|map| {
-            let total = map.get(client).copied().unwrap_or(0).saturating_add(tokens);
-            map.insert(client.to_string(), total);
-            (true, total)
-        })
-    }
-
-    /// Forget `client`'s consumption. `Ok(false)` means nothing was recorded.
-    pub fn reset(&self, client: &str) -> std::io::Result<bool> {
-        self.read_modify_write(|map| {
-            let had = map.remove(client).is_some();
-            (had, had)
-        })
-    }
-
-    /// Apply `edit` to the consumption on disk (falling back to memory when
-    /// the file is corrupt), write it back when `edit` says it changed, and
-    /// adopt the result in memory. The admission lock is only taken to copy
-    /// the state in and out, never across the file I/O.
-    fn read_modify_write<T>(
-        &self,
-        edit: impl FnOnce(&mut HashMap<String, u64>) -> (bool, T),
-    ) -> std::io::Result<T> {
         let _io = self.io_lock();
-        let (path, snapshot) = {
-            let inner = self.lock();
-            (inner.path.clone(), inner.used.clone())
-        };
-        let file_lock = UsageFileLock::acquire(&path);
-        let mut map = read_usage(&path).unwrap_or(snapshot);
-        let (changed, out) = edit(&mut map);
-        let written = match (&file_lock, changed) {
-            (_, false) => Ok(()),
-            (Err(err), true) => Err(std::io::Error::new(err.kind(), err.to_string())),
-            (Ok(_), true) => write_usage(&path, &map),
-        };
-        drop(file_lock);
-        self.lock().used = map;
-        written.map(|()| out)
+        {
+            let mut inner = self.lock();
+            add_tokens(&mut inner.used, client, tokens);
+            add_tokens(&mut inner.unpersisted, client, tokens);
+        }
+        self.sync_usage(None)?;
+        Ok(self.used(client))
+    }
+
+    pub fn reset(&self, client: &str) -> std::io::Result<bool> {
+        let _io = self.io_lock();
+        self.sync_usage(Some(client))
+    }
+
+    // The caller holds the I/O lock. Only replay deltas missing from disk so
+    // a concurrent CLI reset is preserved and failed writes never lose charges.
+    fn sync_usage(&self, reset: Option<&str>) -> std::io::Result<bool> {
+        let path = self.lock().path.clone();
+        let result = (|| {
+            let _file = UsageFileLock::acquire(&path)?;
+            let mut used = read_usage(&path)?;
+            let dirty = {
+                let inner = self.lock();
+                for (client, tokens) in &inner.unpersisted {
+                    add_tokens(&mut used, client, *tokens);
+                }
+                !inner.unpersisted.is_empty()
+            };
+            let removed = reset.is_some_and(|client| used.remove(client).is_some());
+            if dirty || removed {
+                write_usage(&path, &used)?;
+            }
+            let mut inner = self.lock();
+            inner.used = used;
+            inner.unpersisted.clear();
+            inner.unavailable = false;
+            Ok(removed)
+        })();
+        if result.is_err() {
+            self.lock().unavailable = true;
+        }
+        result
     }
 
     fn io_lock(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -276,62 +296,18 @@ impl Drop for BudgetReservation {
     }
 }
 
-/// Exclusive advisory lock on `client-usage.json.lock`, shared by the server
-/// and the CLI; released on drop.
-struct UsageFileLock {
-    _file: File,
+fn add_tokens(used: &mut HashMap<String, u64>, client: &str, tokens: u64) {
+    let total = used.entry(client.to_string()).or_default();
+    *total = total.saturating_add(tokens);
 }
 
-impl UsageFileLock {
-    fn acquire(usage_path: &Path) -> std::io::Result<Self> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        if let Some(dir) = usage_path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut lock_path = usage_path.as_os_str().to_owned();
-        lock_path.push(".lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(PathBuf::from(lock_path))?;
-        loop {
-            // SAFETY: `file` owns a valid descriptor for the duration of the call.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(Self { _file: file });
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
-    }
-}
-
-/// `Some(map)` for a readable file (missing = empty), `None` when corrupt.
-fn read_usage(path: &Path) -> Option<HashMap<String, u64>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(map) => Some(map),
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
-                        "ts": crate::util::now_rfc3339(),
-                        "level": "warn",
-                        "event": "client_usage_file_corrupt",
-                        "path": path.display().to_string(),
-                        "error": err.to_string(),
-                    })
-                );
-                None
-            }
-        },
-        Err(_) => Some(HashMap::new()),
+fn read_usage(path: &Path) -> std::io::Result<HashMap<String, u64>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid client usage file")
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(err) => Err(err),
     }
 }
 
@@ -453,18 +429,32 @@ mod tests {
         let dir = usage_dir("reload");
         let store = Arc::new(BudgetStore::load(&dir));
         let _r = store.try_reserve("c", 100, 80, "r").unwrap();
-        store.reload(&dir);
+        store.reload(&dir).unwrap();
         assert!(store.try_reserve("c", 100, 30, "r").is_err());
     }
 
     #[test]
-    fn a_corrupt_file_falls_back_to_memory_and_is_repaired() {
+    fn failed_charges_survive_reload_and_recover_once() {
         let dir = usage_dir("corrupt");
-        let store = BudgetStore::load(&dir);
-        store.charge("c", 10).unwrap();
-        std::fs::write(dir.join(USAGE_FILE), "{not json").unwrap();
-        assert_eq!(store.charge("c", 5).unwrap(), 15);
-        assert_eq!(BudgetStore::load(&dir).used("c"), 15);
+        let store = Arc::new(BudgetStore::load(&dir));
+        store.charge("c", 100).unwrap();
+        let path = dir.join(USAGE_FILE);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(store.charge("c", 20).is_err());
+        assert!(store.reload(&dir).is_err());
+        assert!(store.charge("c", 30).is_err());
+        assert_eq!(store.used("c"), 150);
+        for blocked in [&store, &Arc::new(BudgetStore::load(&dir))] {
+            assert_eq!(
+                blocked.try_reserve("c", 200, 1, "r").unwrap_err(),
+                BudgetDenied::Unavailable
+            );
+        }
+        std::fs::write(&path, saved).unwrap();
+        store.reload(&dir).unwrap();
+        assert_eq!(store.charge("c", 1).unwrap(), 151);
+        assert_eq!(BudgetStore::load(&dir).used("c"), 151);
     }
 
     #[test]

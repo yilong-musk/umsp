@@ -65,15 +65,20 @@ Protocol-native shape + `X-UMSP-Code` response header:
 {"error":{"message":"unknown model 'nope'","type":"not_found_error","code":"model_not_found","param":null}}
 ```
 
-Upstream failures are **not passed through verbatim**: 401/402/403/429/5xx are uniformly mapped to
-gateway errors (see [protocols.md](protocols.md#fully-transparent-to-clients-provider-invisible));
-only 4xx caused by the client itself keep their status code and (redacted) body.
+UMSP returns protocol-specific errors with neutral messages. Most request-related 4xx responses
+keep their HTTP status. See the [mapping](protocols.md#fully-transparent-to-clients-provider-invisible).
 
 ---
 
 ## Request ledger and usage
 
-One line of JSON per request, written to `state_dir/logs/YYYY-MM-DD.jsonl`:
+UMSP writes one JSON line per request to `state_dir/logs/YYYY-MM-DD.jsonl`. New ledger files
+and exports use mode `0600`. The writer also restricts existing files when it opens them for
+append. The gateway records status, request IDs and error codes. Raw upstream error bodies are
+excluded. Older files may still contain those bodies. Protect historical logs and earlier exports.
+A failed stream can have HTTP status 200 and an `error_code`. Usage summaries and hourly
+archives count such requests as errors.
+
 
 ```
 ts, request_id, client, client_ip, protocol, requested_model, provider, upstream_model,
@@ -127,8 +132,9 @@ umsp usage history --provider open-design --since 2026-11-01T00:00:00+08:00 --un
 ```
 
 - Archive files live in `state_dir/usage/hourly/`, one file per ledger day; each line is one
-  provider's counters for one UTC hour. `umsp usage prune` refreshes the archive before deleting
-  ledger files and never deletes the archive itself.
+  provider's counters for one UTC hour. `umsp usage prune` locks the archive, rebuilds all
+  eligible days and checks each source before removal. Read, parse or publication errors stop
+  cleanup. Future cutoffs are rejected. Today's ledger stays active.
 - `--since all` (the default) starts at the earliest archived hour; `--until` defaults to now and
   accepts an RFC3339 timestamp, a bare `YYYY-MM-DD` (local midnight), or a duration measured back
   from now (`--until 1d` = up to one day ago). Granularity is `hour`, `day`, or `total` (the
@@ -182,10 +188,13 @@ systemctl --user status umsp
 journalctl --user -u umsp -f
 ```
 
-`EnvironmentFile=%h/.config/umsp/env` injects upstream keys via systemd. `ProtectHome=read-only`
-and `ReadWritePaths=%h/.local/share/umsp %h/.config/umsp/sessions` leave the rest of the home
-directory read-only: the process may write the ledger, the per-client token-usage file and OAuth
-session files, nothing else.
+UMSP reads `~/.config/umsp/env` directly. To upgrade an existing installation, install the
+updated unit as above, run `systemctl --user daemon-reload` and then `systemctl --user restart umsp`.
+Remove any `EnvironmentFile` override that imports the same keys. Explicit process variables take
+precedence until the process restarts. Subsequent file rotations take effect on SIGHUP.
+
+`UMask=0077` restricts new files to the service user. `ProtectHome=read-only` and
+`ReadWritePaths=%h/.local/share/umsp %h/.config/umsp/sessions` allow writes to state and sessions.
 
 Hardening already baked into the unit (`deploy/umsp.service`, passes `systemd-analyze verify`):
 
@@ -268,7 +277,7 @@ verification is optional and changes nothing about installing the archive.
 | 502 `upstream_unreachable` / 504 `upstream_timeout` | `umsp probe --provider open-design`; check the network and `base_url` |
 | 500 `upstream_key_missing` | The corresponding `api_key_env` is missing from `~/.config/umsp/env` (the log has the provider name) |
 | 413 | Request body exceeds `server.max_body_bytes` |
-| Upstream 401/5xx becomes 502 | By design: upstream failures are uniformly redacted externally; check `upstream_status` / `upstream_body` in the ledger for the raw text |
+| Upstream 401/5xx becomes 502 | Match `x-umsp-request-id` to the ledger and inspect `upstream_status` and `error_code` |
 | Config changes do not take effect | Run `umsp config validate`, then `kill -HUP $(cat ~/.local/share/umsp/umsp.pid)` |
 | Find a request in the logs | `umsp logs tail --lines 50` (stderr carries runtime log JSON) |
 

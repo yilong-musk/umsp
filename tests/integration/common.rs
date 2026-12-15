@@ -1000,7 +1000,7 @@ pub(crate) const MESSAGES_SSE_NO_STOP: &str = concat!(
     "data: {\"type\":\"ping\"}\n\n",
 );
 
-/// The upstream itself reports an error mid-stream; its body must be relayed as-is.
+/// The upstream reports a mid-stream error containing private diagnostics.
 pub(crate) const MESSAGES_SSE_UPSTREAM_ERROR: &str = concat!(
     "event: message_start\n",
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":1}}}\n\n",

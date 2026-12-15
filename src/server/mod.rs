@@ -95,7 +95,7 @@ pub async fn serve(config_path: &std::path::Path, listen_override: Option<String
         })
         .unwrap_or_else(|| cfg.server.listen.clone());
     let env_path = Config::resolve_env_path();
-    let env = EnvFile::load(&env_path);
+    let env = EnvFile::load_checked(&env_path)?;
     let state = AppState::with_sessions(cfg, env, crate::config::sessions_dir(config_path))?;
     let app = build_router(state.clone());
 
@@ -128,48 +128,18 @@ pub async fn serve(config_path: &std::path::Path, listen_override: Option<String
             Err(_) => return,
         };
         while hup.recv().await.is_some() {
-            match Config::load_checked(&config_path_owned) {
-                Ok(cfg) => {
-                    let issues = cfg.validate();
-                    let errors = issues.iter().filter(|i| i.level == "error").count();
-                    if errors == 0 {
-                        let env = EnvFile::load(&env_path_owned);
-                        match reload_state.reload(cfg, env) {
-                            Ok(()) => {
-                                plog("info", "config_reloaded", "-", None, None, None);
-                            }
-                            Err(err) => {
-                                plog(
-                                    "error",
-                                    "config_reload_failed",
-                                    "-",
-                                    None,
-                                    None,
-                                    Some(&err.code),
-                                );
-                            }
-                        }
-                    } else {
-                        plog(
-                            "error",
-                            "config_reload_rejected",
-                            "-",
-                            None,
-                            None,
-                            Some("CONFIG_INVALID"),
-                        );
-                    }
-                }
-                Err(err) => {
-                    plog(
-                        "error",
-                        "config_reload_failed",
-                        "-",
-                        None,
-                        None,
-                        Some(&err.code),
-                    );
-                }
+            let result = Config::load_checked(&config_path_owned)
+                .and_then(|cfg| reload_state.reload(cfg, EnvFile::load_checked(&env_path_owned)?));
+            match result {
+                Ok(()) => plog("info", "config_reloaded", "-", None, None, None),
+                Err(err) => plog(
+                    "error",
+                    "config_reload_failed",
+                    "-",
+                    None,
+                    None,
+                    Some(&err.code),
+                ),
             }
         }
     });
@@ -263,9 +233,7 @@ pub fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::background::probe_provider_with_timeout;
-    use super::error::{
-        client_response_headers, error_type_for, mapped_upstream_status, replace_token,
-    };
+    use super::error::{client_response_headers, error_type_for, mapped_upstream_status};
     use super::*;
     use axum::http::{HeaderName, HeaderValue, StatusCode};
     use std::time::{Duration, Instant};
@@ -308,21 +276,6 @@ mod tests {
         assert_eq!(mapped_upstream_status(429), 429);
         assert_eq!(mapped_upstream_status(503), 502);
         assert_eq!(mapped_upstream_status(200), 200);
-    }
-
-    #[test]
-    fn replace_token_respects_word_boundaries() {
-        assert_eq!(
-            replace_token("a deepseek b", "deepseek", "umsp"),
-            "a umsp b"
-        );
-        assert_eq!(
-            replace_token("deepseek-v4.1-flash", "deepseek", "umsp"),
-            "deepseek-v4.1-flash",
-            "a provider id inside an upstream model id must stay untouched"
-        );
-        assert_eq!(replace_token("xdeepseek", "deepseek", "umsp"), "xdeepseek");
-        assert_eq!(replace_token("deepseek.", "deepseek", "umsp"), "umsp.");
     }
 
     #[test]

@@ -437,7 +437,7 @@ async fn streaming_upstream_error_after_headers_emits_error_then_done() {
 }
 
 #[tokio::test]
-async fn streaming_upstream_error_before_headers_is_relayed_verbatim() {
+async fn streaming_upstream_error_before_headers_is_neutral() {
     let dir = temp_dir("sse-401");
     let (app, _, _) = gateway(&dir, 50 * 1024 * 1024).await;
     let response = app.oneshot(stream_request("error401")).await.unwrap();
@@ -723,13 +723,17 @@ async fn health_and_hello() {
 }
 
 #[tokio::test]
-async fn upstream_error_body_is_passed_through() {
+async fn upstream_200_error_is_neutral_and_preserves_wire_status_in_ledger() {
     let dir = temp_dir("upstream-err");
     let (app, _, _) = gateway(&dir, 50 * 1024 * 1024).await;
     let response = app.oneshot(chat_request("error")).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK); // fake returns 200 with an error body
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     let value = body_json(response).await;
-    assert_eq!(value["error"]["message"], "upstream says no");
+    assert_eq!(value["error"]["code"], "upstream_error");
+    assert!(!value.to_string().contains("upstream says no"));
+    let row = wait_records(&dir, 1).await.remove(0);
+    assert_eq!(row.upstream_status, Some(200));
+    assert_eq!(row.status, 502);
     assert!(value.get("choices").is_none());
 }
 
@@ -781,23 +785,28 @@ async fn upstream_400_body_is_scrubbed_before_reaching_the_client() {
         "application/json"
     );
     let text = String::from_utf8(body_bytes(response).await).unwrap();
-    assert!(
-        text.contains("on provider umsp"),
-        "provider id must be replaced: {text}"
-    );
-    assert!(!text.contains(" od"), "provider id leaked: {text}");
-    assert!(
-        text.contains("upstream-model"),
-        "the message itself must survive: {text}"
-    );
+    assert!(text.contains("upstream_rejected"));
+    assert!(!text.contains("provider od"));
+    assert!(!text.contains("upstream-model"));
 
     let r = wait_until(&dir, |_| true, std::time::Duration::from_secs(5))
         .await
         .expect("ledger row");
     assert_eq!(r.status, 400);
     assert_eq!(r.upstream_status, Some(400));
-    assert!(
-        r.upstream_body.unwrap_or_default().contains("provider od"),
-        "the raw body stays in the ledger"
+    assert!(r.upstream_body.is_none());
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::fs::read_dir(dir.join("logs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
     );
+    let raw = std::fs::read_to_string(path).unwrap();
+    assert!(!raw.contains("provider od"));
+    assert!(!raw.contains("upstream_body"));
 }

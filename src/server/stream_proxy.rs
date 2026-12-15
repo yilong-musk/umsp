@@ -10,11 +10,11 @@ use crate::usage::{RequestRecord, Usage};
 use super::client::{ChatOutcome, ChatStream, ProxyError, Upstream};
 use super::error::{
     Protocol, circuit_open_response, gateway_error, mapped_upstream_status, no_backend_response,
-    protocol_gateway_error, truncate_body, upstream_failure_response,
+    protocol_gateway_error, upstream_failure_response,
 };
 use super::failover::{
-    AttemptLoop, AttemptResult, AttemptTarget, AttemptsOutcome, attempt_candidates,
-    note_circuit_error, note_circuit_result, request_record, run_attempts,
+    AttemptLoop, AttemptResult, AttemptsOutcome, attempt_candidates, note_circuit_error,
+    note_circuit_result, request_record, run_attempts,
 };
 use super::log::{plog, plog_health, plog_route};
 use super::prepare::Prepared;
@@ -64,50 +64,6 @@ impl Drop for StreamGuard {
             self.state.finish_request(&record);
         }
     }
-}
-
-/// Record and render an upstream failure that arrived before a stream.
-#[allow(clippy::too_many_arguments)]
-fn stream_upstream_failure(
-    guard: &mut StreamGuard,
-    state: &AppState,
-    target: &AttemptTarget,
-    protocol_name: &str,
-    request_id: &str,
-    started: Instant,
-    status: u16,
-    body: &[u8],
-    upstream_request_id: Option<String>,
-) -> Response {
-    {
-        let record = guard.record_mut();
-        record.status = mapped_upstream_status(status);
-        record.upstream_status = Some(status);
-        record.bytes_out = body.len() as u64;
-        record.upstream_request_id = upstream_request_id;
-        record.error_code = Some(format!("upstream_{status}"));
-        record.duration_ms = started.elapsed().as_millis() as u64;
-        if !body.is_empty() {
-            record.upstream_body = Some(truncate_body(body));
-        }
-    }
-    let duration_ms = guard.record_mut().duration_ms;
-    state.note_health(
-        &target.provider.id,
-        status,
-        duration_ms,
-        Some(format!("http_{status}")),
-    );
-    guard.commit();
-    upstream_failure_response(
-        protocol_name,
-        status,
-        body,
-        &target.model.id,
-        target,
-        request_id,
-        target.upstream_protocol != protocol_name,
-    )
 }
 
 /// Which protocol a streaming proxy is carrying, and how its bytes are shaped.
@@ -211,6 +167,7 @@ pub(super) async fn proxy_stream(
     // A retry is only possible before any byte reaches the client, so
     // everything up to the `200` below is safe.
     let AttemptsOutcome {
+        stream_probe,
         last,
         fallbacks_used,
         first_provider,
@@ -283,29 +240,37 @@ pub(super) async fn proxy_stream(
                 };
                 match opened {
                     Ok(stream) => {
-                        state.note_health(
-                            &target.provider.id,
-                            stream.status,
-                            attempt_started.elapsed().as_millis() as u64,
-                            (stream.status >= 400).then(|| format!("http_{}", stream.status)),
-                        );
-                        // A 2xx stream is judged when it ends (in
-                        // `pump_stream`): recording success at the headers
-                        // would reset the failure window, so a provider that
-                        // always dies mid-stream could never trip the circuit.
-                        // A half-open probe still closes on the headers.
-                        if stream.status >= 400 || probe_gen.is_some() {
-                            note_circuit_result(state, &target, stream.status, probe_gen);
-                        }
-                        if stream.status < 400 {
+                        let json = stream
+                            .response
+                            .headers()
+                            .get("content-type")
+                            .and_then(|h| h.to_str().ok())
+                            .is_some_and(|h| {
+                                h.split(';').next().is_some_and(|t| {
+                                    t.trim().eq_ignore_ascii_case("application/json")
+                                })
+                            });
+                        if (200..300).contains(&stream.status) && !json {
                             return AttemptResult::Stream(stream);
                         }
                         let ChatStream {
-                            status,
+                            status: upstream_status,
                             headers,
                             upstream_request_id,
                             response,
                         } = stream;
+                        let status = if upstream_status < 400 {
+                            502
+                        } else {
+                            upstream_status
+                        };
+                        note_circuit_result(state, &target, status, probe_gen);
+                        state.note_health(
+                            &target.provider.id,
+                            status,
+                            attempt_started.elapsed().as_millis() as u64,
+                            Some(format!("http_{status}")),
+                        );
                         let body =
                             match tokio::time::timeout(Duration::from_secs(10), response.bytes())
                                 .await
@@ -324,6 +289,7 @@ pub(super) async fn proxy_stream(
                             };
                         AttemptResult::Failure(ChatOutcome {
                             status,
+                            upstream_status,
                             headers,
                             body: body.to_vec(),
                             usage: None,
@@ -426,17 +392,14 @@ pub(super) async fn proxy_stream(
             );
         }
         AttemptResult::Failure(outcome) => {
-            return stream_upstream_failure(
-                &mut guard,
-                &state,
-                &target,
-                protocol_name,
-                &request_id,
-                started,
-                outcome.status,
-                &outcome.body,
-                outcome.upstream_request_id,
-            );
+            let record = guard.record_mut();
+            record.status = mapped_upstream_status(outcome.status);
+            record.upstream_status = Some(outcome.upstream_status);
+            record.upstream_request_id = outcome.upstream_request_id;
+            record.error_code = Some(format!("upstream_{}", outcome.status));
+            record.duration_ms = started.elapsed().as_millis() as u64;
+            guard.commit();
+            return upstream_failure_response(protocol_name, outcome.status, &request_id);
         }
         AttemptResult::Response(_) => {
             unreachable!("streaming path cannot produce a buffered response")
@@ -445,75 +408,12 @@ pub(super) async fn proxy_stream(
 
     let status = stream.status;
 
-    // Upstream failed before the stream started: relay status, body and key
-    // headers verbatim, never as SSE.
-    if !(200..300).contains(&status) {
-        let upstream_request_id = stream.upstream_request_id;
-        let body = match stream.response.bytes().await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                {
-                    let record = guard.record_mut();
-                    record.status = StatusCode::BAD_GATEWAY.as_u16();
-                    record.upstream_status = Some(status);
-                    record.error_code = Some("upstream_unreachable".to_string());
-                    record.duration_ms = started.elapsed().as_millis() as u64;
-                }
-                guard.commit();
-                return protocol_gateway_error(
-                    protocol_name,
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_unreachable",
-                    &format!("cannot read upstream response body: {err}"),
-                    &request_id,
-                );
-            }
-        };
-        {
-            let record = guard.record_mut();
-            record.status = mapped_upstream_status(status);
-            record.upstream_status = Some(status);
-            record.bytes_out = body.len() as u64;
-            record.upstream_request_id = upstream_request_id;
-            record.error_code = Some(format!("upstream_{status}"));
-            record.duration_ms = started.elapsed().as_millis() as u64;
-            if !body.is_empty() {
-                record.upstream_body = Some(truncate_body(&body));
-            }
-        }
-        let duration_ms = guard.record_mut().duration_ms;
-        state.note_health(
-            &target.provider.id,
-            status,
-            duration_ms,
-            Some(format!("http_{status}")),
-        );
-        guard.commit();
-
-        return upstream_failure_response(
-            protocol_name,
-            status,
-            &body,
-            &target.model.id,
-            &target,
-            &request_id,
-            target.upstream_protocol != protocol_name,
-        );
-    }
-
     {
         let record = guard.record_mut();
         record.status = status;
         record.upstream_status = Some(status);
         record.upstream_request_id = stream.upstream_request_id;
     }
-    state.note_health(
-        &target.provider.id,
-        status,
-        started.elapsed().as_millis() as u64,
-        None,
-    );
-
     let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(32);
     let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
@@ -555,6 +455,7 @@ pub(super) async fn proxy_stream(
         Duration::from_secs(cfg.server.stream_keepalive_s.max(1)),
         protocol,
         bridge,
+        stream_probe,
         inflight,
     ));
 
@@ -586,7 +487,7 @@ pub(super) async fn proxy_stream(
 /// stream with a protocol-native error, and a client disconnect cancels the
 /// upstream request. See `docs/protocols.md` for the full streaming rules.
 pub(super) enum PumpObserver {
-    Native(stream::Observer),
+    Native(Box<stream::Observer>),
     Bridge(Box<crate::translate::StreamBridge>),
 }
 
@@ -609,6 +510,13 @@ impl PumpObserver {
         match self {
             Self::Native(observer) => observer.done(),
             Self::Bridge(bridge) => bridge.done(),
+        }
+    }
+
+    fn failed(&self) -> bool {
+        match self {
+            Self::Native(observer) => observer.failed(),
+            Self::Bridge(bridge) => bridge.failed(),
         }
     }
 
@@ -715,145 +623,108 @@ pub(super) async fn pump_stream(
     keepalive: Duration,
     protocol: StreamProtocol,
     bridge: Option<crate::translate::StreamBridge>,
+    probe: Option<crate::circuit::ProbeGuard>,
     // Held for the whole stream so `umsp_inflight_requests` counts it.
     _inflight: crate::metrics::Inflight,
 ) {
     use futures_util::StreamExt;
+    use stream::StreamEnd;
 
     let mut upstream = resp.bytes_stream();
     let mut observer = match bridge {
         Some(bridge) => PumpObserver::Bridge(Box::new(bridge)),
-        None => PumpObserver::Native(protocol.observer()),
+        None => PumpObserver::Native(Box::new(protocol.observer())),
     };
     let keepalive_frame = observer.keepalive();
     let mut carry = matches!(protocol, StreamProtocol::Chat).then(ChatCarry::default);
     let mut bytes_out: u64 = 0;
-    let mut upstream_error: Option<&'static str> = None;
-    let mut disconnected = false;
+    let mut tail = Vec::new();
+    let openai = matches!(
+        protocol,
+        StreamProtocol::Chat | StreamProtocol::Responses { .. }
+    );
     let mut ka_deadline = tokio::time::Instant::now() + keepalive;
     // The idle deadline only moves when upstream bytes arrive. Keepalive
     // frames are gateway-generated and must not extend it, otherwise a silent
     // upstream would be kept open forever.
     let mut idle_deadline = tokio::time::Instant::now() + idle;
 
-    loop {
-        if observer.done() {
-            break;
-        }
+    let end = loop {
         tokio::select! {
             biased;
-            _ = tx.closed() => {
-                disconnected = true;
-                break;
-            }
+            _ = tx.closed() => break StreamEnd::Disconnected,
             _ = tokio::time::sleep_until(ka_deadline) => {
                 if tx.send(Ok(Bytes::from_static(keepalive_frame))).await.is_err() {
-                    disconnected = true;
-                    break;
+                    break StreamEnd::Disconnected;
                 }
                 bytes_out += keepalive_frame.len() as u64;
                 ka_deadline = tokio::time::Instant::now() + keepalive;
             }
             item = upstream.next() => {
                 match item {
-                    None => break,
-                    Some(Err(_)) => {
-                        upstream_error = Some("upstream_stream_error");
-                        break;
+                    None => {
+                        observer.finish(&mut tail);
+                        if observer.failed() || (!openai && !observer.done()) {
+                            break StreamEnd::Failed;
+                        }
+                        break StreamEnd::Complete;
                     }
+                    Some(Err(_)) => break StreamEnd::Failed,
                     Some(Ok(chunk)) => {
                         idle_deadline = tokio::time::Instant::now() + idle;
                         let mut out = Vec::with_capacity(chunk.len() + 32);
                         if observer.transform(&chunk, &mut out) && record.ttft_ms.is_none() {
                             record.ttft_ms = Some(started.elapsed().as_millis() as u64);
                         }
-                        let finished = observer.done();
                         let len = out.len() as u64;
                         if let Some(carry) = &mut carry {
                             carry.push(&out);
                         }
                         if !out.is_empty() && tx.send(Ok(Bytes::from(out))).await.is_err() {
-                            disconnected = true;
-                            break;
+                            break StreamEnd::Disconnected;
                         }
                         bytes_out += len;
                         ka_deadline = tokio::time::Instant::now() + keepalive;
-                        if finished {
-                            break;
+                        if observer.done() {
+                            break if observer.failed() { StreamEnd::Failed } else { StreamEnd::Complete };
                         }
                     }
                 }
             }
-            _ = tokio::time::sleep_until(idle_deadline) => {
-                upstream_error = Some("upstream_stream_timeout");
-                break;
-            }
+            _ = tokio::time::sleep_until(idle_deadline) => break StreamEnd::TimedOut,
+        }
+    };
+
+    let mut disconnected = end == StreamEnd::Disconnected;
+    let failure = match end {
+        StreamEnd::TimedOut => Some(("upstream_stream_timeout", "upstream stream idle timeout")),
+        StreamEnd::Failed => Some((
+            "upstream_stream_error",
+            "upstream stream terminated before completion",
+        )),
+        StreamEnd::Disconnected if observer.failed() => {
+            Some(("upstream_stream_error", stream::STREAM_FAILURE))
+        }
+        StreamEnd::Complete | StreamEnd::Disconnected => None,
+    };
+    if let Some((code, message)) = failure {
+        state.metrics().note_upstream_error(&record.provider, code);
+        record.error_code = Some(code.to_string());
+        if !observer.failed() {
+            tail.extend_from_slice(&observer.error_event(message));
         }
     }
-
-    // A partial line buffered for event-line patching is still real upstream
-    // data: flush it verbatim before any synthesized terminator.
-    if !disconnected {
-        let mut tail = Vec::new();
-        observer.finish(&mut tail);
-        if !tail.is_empty() {
-            let len = tail.len() as u64;
-            if let Some(carry) = &mut carry {
-                carry.push(&tail);
-            }
-            match tokio::time::timeout(Duration::from_secs(5), tx.send(Ok(Bytes::from(tail)))).await
-            {
-                Ok(Ok(())) => bytes_out += len,
-                _ => disconnected = true,
-            }
-        }
+    if !disconnected && openai && (failure.is_some() || !observer.done()) {
+        tail.extend_from_slice(stream::DONE_EVENT);
     }
-
-    if !disconnected {
-        // Chat/Responses streams terminate with `data: [DONE]`. Anthropic
-        // Messages never gets a synthesized `message_stop`: an
-        // upstream that broke — or closed before `message_stop` — ends with a
-        // protocol-native `error` event instead.
-        let is_messages = matches!(protocol, StreamProtocol::Messages);
-        let synthesized_error = match upstream_error {
-            Some(code) => Some(code),
-            None if is_messages && !observer.done() => Some("upstream_stream_error"),
-            None => None,
-        };
-        match synthesized_error {
-            Some(code) => {
-                state.metrics().note_upstream_error(&record.provider, code);
-                let message = if code == "upstream_stream_timeout" {
-                    "upstream stream idle timeout"
-                } else {
-                    "upstream stream terminated before completion"
-                };
-                record.error_code = Some(code.to_string());
-                let mut parts = vec![Bytes::from(observer.error_event(message))];
-                if !is_messages {
-                    parts.push(Bytes::from_static(stream::DONE_EVENT));
-                }
-                for part in parts {
-                    let len = part.len() as u64;
-                    match tokio::time::timeout(Duration::from_secs(5), tx.send(Ok(part))).await {
-                        Ok(Ok(())) => bytes_out += len,
-                        _ => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            None if !observer.done() => {
-                let done = Bytes::from_static(stream::DONE_EVENT);
-                let len = done.len() as u64;
-                if let Ok(Ok(())) =
-                    tokio::time::timeout(Duration::from_secs(5), tx.send(Ok(done))).await
-                {
-                    bytes_out += len;
-                }
-            }
-            None => {}
+    if !tail.is_empty() {
+        let len = tail.len() as u64;
+        if let Some(carry) = &mut carry {
+            carry.push(&tail);
+        }
+        match tokio::time::timeout(Duration::from_secs(5), tx.send(Ok(Bytes::from(tail)))).await {
+            Ok(Ok(())) => bytes_out += len,
+            _ => disconnected = true,
         }
     }
 
@@ -861,7 +732,13 @@ pub(super) async fn pump_stream(
     // count it toward the circuit and drop the five-hour pin so the next
     // request can select again. A clean end is the stream's success. A client
     // disconnect says nothing about the provider and records neither.
-    if !disconnected {
+    if !disconnected || failure.is_some() {
+        state.note_health(
+            &provider_id,
+            record.status,
+            started.elapsed().as_millis() as u64,
+            record.error_code.clone(),
+        );
         match record.error_code.clone() {
             Some(code) => {
                 if state.circuits().record_failure(&provider_id, &code) {
@@ -873,7 +750,13 @@ pub(super) async fn pump_stream(
                 state.forget_conversation(&conversation, &provider_id);
             }
             None => {
-                if state.circuits().record_success(&provider_id).is_some() {
+                let closed = match &probe {
+                    Some(guard) => state
+                        .circuits()
+                        .record_probe_success(&provider_id, guard.generation()),
+                    None => state.circuits().record_success(&provider_id),
+                };
+                if closed.is_some() {
                     plog_health(
                         "circuit_close",
                         &provider_id,
@@ -881,6 +764,7 @@ pub(super) async fn pump_stream(
                         "success",
                     );
                 }
+                super::failover::note_route_success(&state, &record.requested_model, &provider_id);
                 state.note_conversation(&conversation, &provider_id);
                 if let Some(carry) = carry.take() {
                     carry.remember(&conversation, &provider_id);

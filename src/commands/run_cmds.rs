@@ -273,6 +273,23 @@ pub fn run_call(path: &Path, args: CallArgs, json: bool) -> Result<i32> {
 
     match outcome {
         Ok(outcome) => {
+            if outcome.status >= 400 {
+                let message = format!("upstream request failed (HTTP {})", outcome.status);
+                if json {
+                    crate::commands::emit_json(json!({
+                        "ok": false,
+                        "status": outcome.status,
+                        "error": {"code": format!("upstream_{}", outcome.status), "message": message},
+                    }));
+                } else {
+                    eprintln!("{}", message);
+                }
+                return Ok(match outcome.status {
+                    401 | 402 | 403 | 429 => crate::error::EXIT_UPSTREAM,
+                    400 | 404 | 422 => crate::error::EXIT_NOT_FOUND,
+                    _ => crate::error::EXIT_OTHER,
+                });
+            }
             let bytes = if via_pi {
                 crate::translate::translate_response(&outcome.body, "pi", "chat", &model.id)
                     .map_err(|err| UmspError::other("TRANSLATION", err))?
@@ -292,23 +309,7 @@ pub fn run_call(path: &Path, args: CallArgs, json: bool) -> Result<i32> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            if outcome.status >= 400 {
-                let raw = String::from_utf8_lossy(&outcome.body).to_string();
-                if json {
-                    crate::commands::emit_json(json!({
-                        "ok": false,
-                        "status": outcome.status,
-                        "error": {"code": format!("upstream_{}", outcome.status), "message": raw},
-                    }));
-                } else {
-                    eprintln!("{}", raw);
-                }
-                return Ok(match outcome.status {
-                    401 | 402 | 403 | 429 => crate::error::EXIT_UPSTREAM,
-                    400 | 404 | 422 => crate::error::EXIT_NOT_FOUND,
-                    _ => crate::error::EXIT_OTHER,
-                });
-            }
+
             let value = json!({
                 "model": model.id,
                 "provider": provider.id,
