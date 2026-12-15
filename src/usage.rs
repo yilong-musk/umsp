@@ -1,7 +1,7 @@
 //! Usage extraction and the per-request JSONL ledger.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -329,33 +329,44 @@ impl LogStore {
             .into_iter()
             .filter(|p| {
                 p.file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .is_some_and(|stem| stem >= cutoff)
+                    .is_some_and(|stem| stem.to_string_lossy().as_ref() >= cutoff.as_str())
             })
             .collect()
     }
 
-    pub fn read_since(&self, since: Timestamp) -> Vec<RequestRecord> {
-        let mut out = Vec::new();
+    /// Visit matching records in file order, skipping unreadable files and malformed rows.
+    pub(crate) fn visit_since(&self, since: Timestamp, mut visit: impl FnMut(RequestRecord)) {
+        let mut line = Vec::new();
         for path in self.files_since(since) {
-            let Ok(raw) = std::fs::read_to_string(&path) else {
+            let Ok(file) = std::fs::File::open(path) else {
                 continue;
             };
-            for line in raw.lines() {
-                if line.trim().is_empty() {
-                    continue;
+            let mut reader = BufReader::new(file);
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
                 }
-                let Ok(record) = serde_json::from_str::<RequestRecord>(line) else {
+                let Ok(text) = std::str::from_utf8(&line) else {
+                    continue;
+                };
+                let Ok(record) = serde_json::from_str::<RequestRecord>(text) else {
                     continue;
                 };
                 let Some(ts) = util::parse_rfc3339(&record.ts) else {
                     continue;
                 };
                 if ts >= since {
-                    out.push(record);
+                    visit(record);
                 }
             }
         }
+    }
+
+    pub fn read_since(&self, since: Timestamp) -> Vec<RequestRecord> {
+        let mut out = Vec::new();
+        self.visit_since(since, |record| out.push(record));
         out.sort_by(|a, b| a.ts.cmp(&b.ts));
         out
     }
@@ -556,6 +567,37 @@ pub struct Aggregate {
 }
 
 impl Aggregate {
+    pub(crate) fn record_totals(&mut self, r: &RequestRecord) {
+        self.requests += 1;
+        if r.failed() {
+            self.errors += 1;
+        } else {
+            self.ok += 1;
+        }
+        self.prompt_tokens += r.prompt_tokens;
+        self.completion_tokens += r.completion_tokens;
+        self.cached_tokens += r.cached_tokens;
+        self.cache_creation_tokens += r.cache_creation_tokens;
+        self.reasoning_tokens += r.reasoning_tokens;
+        self.total_tokens += r.total_tokens();
+        self.bytes_in += r.bytes_in;
+        self.bytes_out += r.bytes_out;
+        self.duration_ms_total += r.duration_ms;
+    }
+
+    pub(crate) fn record(&mut self, r: &RequestRecord) {
+        self.record_totals(r);
+        if let Ok(status) = axum::http::StatusCode::from_u16(r.status) {
+            increment(&mut self.by_status, status.as_str());
+        } else {
+            *self.by_status.entry(r.status.to_string()).or_default() += 1;
+        }
+        increment(&mut self.by_protocol, &r.protocol);
+        increment(&mut self.by_client, &r.client);
+        increment(&mut self.by_model, &r.requested_model);
+        increment(&mut self.by_provider, &r.provider);
+    }
+
     pub fn avg_duration_ms(&self) -> f64 {
         if self.requests == 0 {
             0.0
@@ -565,29 +607,18 @@ impl Aggregate {
     }
 }
 
+fn increment(counts: &mut BTreeMap<String, u64>, key: &str) {
+    if let Some(count) = counts.get_mut(key) {
+        *count += 1;
+    } else {
+        counts.insert(key.to_owned(), 1);
+    }
+}
+
 pub fn aggregate(records: &[RequestRecord]) -> Aggregate {
     let mut agg = Aggregate::default();
     for r in records {
-        agg.requests += 1;
-        if !r.failed() {
-            agg.ok += 1;
-        } else {
-            agg.errors += 1;
-        }
-        agg.prompt_tokens += r.prompt_tokens;
-        agg.completion_tokens += r.completion_tokens;
-        agg.cached_tokens += r.cached_tokens;
-        agg.cache_creation_tokens += r.cache_creation_tokens;
-        agg.reasoning_tokens += r.reasoning_tokens;
-        agg.total_tokens += r.total_tokens();
-        agg.bytes_in += r.bytes_in;
-        agg.bytes_out += r.bytes_out;
-        agg.duration_ms_total += r.duration_ms;
-        *agg.by_status.entry(r.status.to_string()).or_default() += 1;
-        *agg.by_protocol.entry(r.protocol.clone()).or_default() += 1;
-        *agg.by_client.entry(r.client.clone()).or_default() += 1;
-        *agg.by_model.entry(r.requested_model.clone()).or_default() += 1;
-        *agg.by_provider.entry(r.provider.clone()).or_default() += 1;
+        agg.record(r);
     }
     agg
 }
@@ -811,6 +842,42 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].request_id, "x");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ledger_scan_skips_bad_lines_and_only_sorts_for_export() {
+        let dir = std::env::temp_dir().join(format!("umsp-scan-{}", util::new_request_id()));
+        let store = LogStore::new(&dir);
+        std::fs::create_dir_all(store.dir()).unwrap();
+        let since = "2026-01-01T12:00:00Z".parse::<Timestamp>().unwrap();
+        let mut row = record(200, (1, 2));
+        row.ts = util::utc_seconds(since + 1.hour());
+        row.upstream_model = "m".repeat(65536);
+        let mut file = std::fs::File::create(store.dir().join("2026-01-01.jsonl")).unwrap();
+        serde_json::to_writer(&mut file, &row).unwrap();
+        file.write_all(b"\r\n\xff\n\n").unwrap();
+        row.upstream_model.clear();
+        for ts in ["invalid".to_string(), util::utc_seconds(since - 1.second())] {
+            row.ts = ts;
+            serde_json::to_writer(&mut file, &row).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        file.write_all(b"{").unwrap();
+        row.ts = util::utc_seconds(since);
+        std::fs::write(
+            store.dir().join("2026-01-02.jsonl"),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .unwrap();
+
+        let mut visited = Vec::new();
+        store.visit_since(since, |r| visited.push(r.ts));
+        assert_eq!(visited, [util::utc_seconds(since + 1.hour()), row.ts]);
+        let exported = store.read_since(since);
+        assert_eq!(exported.len(), 2);
+        assert_eq!(exported[0].ts, visited[1]);
+        assert_eq!(exported[1].ts, visited[0]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

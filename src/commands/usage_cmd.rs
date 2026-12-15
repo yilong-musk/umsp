@@ -1,5 +1,6 @@
 //! `umsp usage` — aggregate the JSONL ledger.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use jiff::{Timestamp, ToSpan};
@@ -8,55 +9,81 @@ use serde_json::{Value, json};
 use crate::cli::{PruneArgs, UsageCmd, UsageFilterArgs, UsageGranularity, UsageHistoryArgs};
 use crate::config::Config;
 use crate::error::Result;
-use crate::usage::{Aggregate, LogStore, RequestRecord, aggregate};
+use crate::usage::{Aggregate, LogStore, RequestRecord};
 use crate::usage_archive::{self, HourRow, ProviderTotal};
 use crate::util;
 
 pub fn run(path: &Path, cmd: UsageCmd, json: bool) -> Result<i32> {
     let cfg = crate::commands::load_config(path)?;
     let store = LogStore::new(&cfg.server.state_path());
-    let provider_ids: Vec<String> = cfg.providers.iter().map(|p| p.id.clone()).collect();
     match cmd {
         UsageCmd::Summary(args) => summary(&store, args, json),
-        UsageCmd::ByClient(args) => grouped(&store, args, GroupBy::Client, json, &[]),
-        UsageCmd::ByModel(args) => grouped(&store, args, GroupBy::Model, json, &[]),
-        UsageCmd::ByProtocol(args) => grouped(&store, args, GroupBy::Protocol, json, &[]),
-        UsageCmd::ByProvider(args) => grouped(&store, args, GroupBy::Provider, json, &provider_ids),
+        UsageCmd::ByClient(args) => grouped(&store, args, GroupBy::Client, json, []),
+        UsageCmd::ByModel(args) => grouped(&store, args, GroupBy::Model, json, []),
+        UsageCmd::ByProtocol(args) => grouped(&store, args, GroupBy::Protocol, json, []),
+        UsageCmd::ByProvider(args) => grouped(
+            &store,
+            args,
+            GroupBy::Provider,
+            json,
+            cfg.providers.into_iter().map(|provider| provider.id),
+        ),
         UsageCmd::History(args) => history(&cfg, args, json),
         UsageCmd::Prune(args) => prune(&store, args, cfg.server.log_retention_days, json),
     }
 }
 
-fn filter_records(records: Vec<RequestRecord>, args: &UsageFilterArgs) -> Vec<RequestRecord> {
-    records
-        .into_iter()
-        .filter(|r| args.client.as_ref().is_none_or(|c| &r.client == c))
-        .filter(|r| args.model.as_ref().is_none_or(|m| &r.requested_model == m))
-        .filter(|r| args.provider.as_ref().is_none_or(|p| &r.provider == p))
-        .filter(|r| args.protocol.as_ref().is_none_or(|p| &r.protocol == p))
-        .collect()
+fn matches_filters(r: &RequestRecord, args: &UsageFilterArgs) -> bool {
+    args.client.as_ref().is_none_or(|c| &r.client == c)
+        && args.model.as_ref().is_none_or(|m| &r.requested_model == m)
+        && args.provider.as_ref().is_none_or(|p| &r.provider == p)
+        && args.protocol.as_ref().is_none_or(|p| &r.protocol == p)
 }
 
-fn filtered(
+fn visit_filtered(
     store: &LogStore,
     args: &UsageFilterArgs,
-) -> Result<(Vec<RequestRecord>, String, String)> {
+    mut visit: impl FnMut(RequestRecord),
+) -> Result<Timestamp> {
     let since = util::parse_since(&args.since)?;
-    let records = filter_records(store.read_since(since), args);
-    let since_s = util::utc_seconds(since);
-    let until_s = util::now_rfc3339();
-    Ok((records, since_s, until_s))
+    store.visit_since(since, |record| {
+        if matches_filters(&record, args) {
+            visit(record);
+        }
+    });
+    Ok(since)
 }
 
 fn summary(store: &LogStore, args: UsageFilterArgs, json: bool) -> Result<i32> {
-    let (records, since, until) = filtered(store, &args)?;
-    let agg = aggregate(&records);
+    let mut agg = Aggregate::default();
+    let since = visit_filtered(store, &args, |record| {
+        if json {
+            agg.record(&record);
+        } else {
+            agg.record_totals(&record);
+        }
+    })?;
+    if !json {
+        println!(
+            "{} requests ({} ok, {} errors), tokens in/out {}/{} (cached {}, cache write {}, reasoning {}), avg {} ms",
+            agg.requests,
+            agg.ok,
+            agg.errors,
+            agg.prompt_tokens,
+            agg.completion_tokens,
+            agg.cached_tokens,
+            agg.cache_creation_tokens,
+            agg.reasoning_tokens,
+            agg.avg_duration_ms().round()
+        );
+        return Ok(0);
+    }
     let value = json!({
         // `ok` is the command-status boolean, same as every other --json command;
         // the successful-request count is `ok_requests` so the two never collide.
         "ok": true,
-        "since": since,
-        "until": until,
+        "since": util::utc_seconds(since),
+        "until": util::now_rfc3339(),
         "filters": {
             "client": args.client,
             "model": args.model,
@@ -81,20 +108,7 @@ fn summary(store: &LogStore, args: UsageFilterArgs, json: bool) -> Result<i32> {
         "by_model": agg.by_model,
         "by_provider": agg.by_provider,
     });
-    crate::commands::emit(json, value, || {
-        format!(
-            "{} requests ({} ok, {} errors), tokens in/out {}/{} (cached {}, cache write {}, reasoning {}), avg {} ms",
-            agg.requests,
-            agg.ok,
-            agg.errors,
-            agg.prompt_tokens,
-            agg.completion_tokens,
-            agg.cached_tokens,
-            agg.cache_creation_tokens,
-            agg.reasoning_tokens,
-            agg.avg_duration_ms().round()
-        )
-    })?;
+    crate::commands::emit_json(value);
     Ok(0)
 }
 
@@ -316,38 +330,29 @@ enum GroupBy {
 }
 
 fn group_rows(
-    records: &[RequestRecord],
+    store: &LogStore,
+    args: &UsageFilterArgs,
     by: GroupBy,
-    extra: &[String],
-) -> Vec<(String, Aggregate)> {
-    let mut keys: Vec<String> = records
-        .iter()
-        .map(|r| match by {
-            GroupBy::Client => r.client.clone(),
-            GroupBy::Model => r.requested_model.clone(),
-            GroupBy::Protocol => r.protocol.clone(),
-            GroupBy::Provider => r.provider.clone(),
-        })
-        .collect();
-    keys.extend(extra.iter().cloned());
-    keys.sort();
-    keys.dedup();
-
-    let mut rows: Vec<(String, Aggregate)> = Vec::new();
-    for key in keys {
-        let subset: Vec<RequestRecord> = records
-            .iter()
-            .filter(|r| match by {
-                GroupBy::Client => r.client == key,
-                GroupBy::Model => r.requested_model == key,
-                GroupBy::Protocol => r.protocol == key,
-                GroupBy::Provider => r.provider == key,
-            })
-            .cloned()
-            .collect();
-        rows.push((key, aggregate(&subset)));
+    extra_providers: impl IntoIterator<Item = String>,
+) -> Result<(Timestamp, BTreeMap<String, Aggregate>)> {
+    let mut rows = BTreeMap::<String, Aggregate>::new();
+    if args.provider.is_none() {
+        for provider in extra_providers {
+            rows.entry(provider).or_default();
+        }
     }
-    rows
+    let since = visit_filtered(store, args, |mut record| {
+        let key = match by {
+            GroupBy::Client => &mut record.client,
+            GroupBy::Model => &mut record.requested_model,
+            GroupBy::Protocol => &mut record.protocol,
+            GroupBy::Provider => &mut record.provider,
+        };
+        rows.entry(std::mem::take(key))
+            .or_default()
+            .record_totals(&record);
+    })?;
+    Ok((since, rows))
 }
 
 fn grouped(
@@ -355,18 +360,29 @@ fn grouped(
     args: UsageFilterArgs,
     by: GroupBy,
     json: bool,
-    extra_providers: &[String],
+    extra_providers: impl IntoIterator<Item = String>,
 ) -> Result<i32> {
-    let (records, since, until) = filtered(store, &args)?;
-    // An explicit --provider filter means "only this one": do not add idle
-    // instances from the config back in.
-    let extra: &[String] = if args.provider.is_some() {
-        &[]
-    } else {
-        extra_providers
-    };
-    let rows = group_rows(&records, by, extra);
-
+    let (since, rows) = group_rows(store, &args, by, extra_providers)?;
+    if !json {
+        let text = rows
+            .iter()
+            .map(|(key, agg)| {
+                format!(
+                    "{:<32} {:>6} req  {:>10} in  {:>10} out  {:>10} total  avg {:.0} ms",
+                    key,
+                    agg.requests,
+                    agg.prompt_tokens,
+                    agg.completion_tokens,
+                    agg.total_tokens,
+                    agg.avg_duration_ms()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        println!("{text}");
+        return Ok(0);
+    }
+    let until = util::now_rfc3339();
     let dim = match by {
         GroupBy::Client => "client",
         GroupBy::Model => "model",
@@ -391,29 +407,14 @@ fn grouped(
         })
         .collect();
 
-    let value = json!({
+    let mut value = json!({
         "ok": true,
-        "since": since,
+        "since": util::utc_seconds(since),
         "until": until,
         "group_by": dim,
-        "rows": table,
     });
-    crate::commands::emit(json, value, || {
-        rows.iter()
-            .map(|(key, agg)| {
-                format!(
-                    "{:<32} {:>6} req  {:>10} in  {:>10} out  {:>10} total  avg {:.0} ms",
-                    key,
-                    agg.requests,
-                    agg.prompt_tokens,
-                    agg.completion_tokens,
-                    agg.total_tokens,
-                    agg.avg_duration_ms()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
+    value["rows"] = Value::Array(table);
+    crate::commands::emit_json(value);
     Ok(0)
 }
 
@@ -458,7 +459,6 @@ fn prune(store: &LogStore, args: PruneArgs, default_days: u32, json: bool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage::{LogStore, RequestRecord, aggregate};
 
     fn record(
         client: &str,
@@ -516,98 +516,133 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn filters_narrow_by_client_model_provider_and_protocol() {
-        let mut a = args();
-        a.provider = Some("od".into());
-        let kept = filter_records(fixture(), &a);
-        assert_eq!(kept.len(), 2);
-        assert!(kept.iter().all(|r| r.provider == "od"));
-
-        let mut a = args();
-        a.client = Some("wallpaper".into());
-        a.protocol = Some("responses".into());
-        assert_eq!(filter_records(fixture(), &a).len(), 1);
-
-        let mut a = args();
-        a.model = Some("deepseek/m".into());
-        assert_eq!(filter_records(fixture(), &a).len(), 1);
-
-        // All filters together are an AND, not an OR.
-        let mut a = args();
-        a.provider = Some("od".into());
-        a.client = Some("planner".into());
-        a.model = Some("deepseek/m".into());
-        assert!(filter_records(fixture(), &a).is_empty());
-    }
-
-    #[test]
-    fn groups_tokens_by_provider_instance() {
-        let rows = group_rows(&fixture(), GroupBy::Provider, &[]);
-        assert_eq!(rows.len(), 2);
-        let od = rows.iter().find(|(key, _)| key == "od").expect("od row");
-        assert_eq!(od.1.requests, 2);
-        assert_eq!(od.1.prompt_tokens, 17);
-        assert_eq!(od.1.completion_tokens, 8);
-        assert_eq!(od.1.total_tokens, 25);
-        let deepseek = rows
-            .iter()
-            .find(|(key, _)| key == "deepseek")
-            .expect("deepseek row");
-        assert_eq!(deepseek.1.requests, 1);
-        assert_eq!(deepseek.1.total_tokens, 1);
-    }
-
-    #[test]
-    fn by_provider_lists_configured_instances_with_zero_usage() {
-        let rows = group_rows(&fixture(), GroupBy::Provider, &["grok".to_string()]);
-        assert_eq!(rows.len(), 3);
-        let grok = rows
-            .iter()
-            .find(|(key, _)| key == "grok")
-            .expect("grok row");
-        assert_eq!(grok.1.requests, 0);
-        assert_eq!(grok.1.total_tokens, 0);
-    }
-
-    #[test]
-    fn aggregate_buckets_and_tokens_match_the_record_count() {
-        let records = fixture();
-        let mut by_client = args();
-        by_client.client = Some("planner".into());
-        let mut by_provider = args();
-        by_provider.provider = Some("od".into());
-        let mut by_chat = args();
-        by_chat.protocol = Some("chat".into());
-        let mut by_responses = args();
-        by_responses.protocol = Some("responses".into());
-        let mut by_model = args();
-        by_model.model = Some("deepseek/m".into());
-        let cases = vec![
-            args(),
-            by_client,
-            by_provider,
-            by_chat,
-            by_responses,
-            by_model,
-        ];
-        for a in cases {
-            let kept = filter_records(records.clone(), &a);
-            let agg = aggregate(&kept);
-            let sum = |map: &std::collections::BTreeMap<String, u64>| -> u64 {
-                map.values().copied().sum()
-            };
-            assert_eq!(sum(&agg.by_status), agg.requests);
-            assert_eq!(sum(&agg.by_protocol), agg.requests);
-            assert_eq!(sum(&agg.by_model), agg.requests);
-            assert_eq!(sum(&agg.by_client), agg.requests);
-            assert_eq!(sum(&agg.by_provider), agg.requests);
-            assert_eq!(agg.requests, kept.len() as u64);
-            assert_eq!(
-                agg.total_tokens,
-                kept.iter().map(|r| r.total_tokens()).sum::<u64>()
-            );
+    fn with_ledger(test: impl FnOnce(&LogStore)) {
+        let dir = std::env::temp_dir().join(format!("umsp-usage-{}", util::new_request_id()));
+        let store = LogStore::new(&dir);
+        for record in fixture() {
+            store.append(&record).unwrap();
         }
+        test(&store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn filtered_summaries_match_counts_and_tokens() {
+        with_ledger(|store| {
+            let cases = [
+                (args(), 3, 26),
+                (
+                    UsageFilterArgs {
+                        provider: Some("od".into()),
+                        ..args()
+                    },
+                    2,
+                    25,
+                ),
+                (
+                    UsageFilterArgs {
+                        model: Some("deepseek/m".into()),
+                        ..args()
+                    },
+                    1,
+                    1,
+                ),
+                (
+                    UsageFilterArgs {
+                        client: Some("planner".into()),
+                        ..args()
+                    },
+                    2,
+                    16,
+                ),
+                (
+                    UsageFilterArgs {
+                        protocol: Some("chat".into()),
+                        ..args()
+                    },
+                    2,
+                    16,
+                ),
+                (
+                    UsageFilterArgs {
+                        client: Some("wallpaper".into()),
+                        protocol: Some("responses".into()),
+                        ..args()
+                    },
+                    1,
+                    10,
+                ),
+                (
+                    UsageFilterArgs {
+                        provider: Some("od".into()),
+                        client: Some("planner".into()),
+                        model: Some("deepseek/m".into()),
+                        ..args()
+                    },
+                    0,
+                    0,
+                ),
+            ];
+            for (filters, requests, tokens) in cases {
+                let mut agg = Aggregate::default();
+                visit_filtered(store, &filters, |record| agg.record(&record)).unwrap();
+                assert_eq!(agg.requests, requests);
+                assert_eq!(agg.total_tokens, tokens);
+                for counts in [
+                    &agg.by_status,
+                    &agg.by_protocol,
+                    &agg.by_model,
+                    &agg.by_client,
+                    &agg.by_provider,
+                ] {
+                    assert_eq!(counts.values().sum::<u64>(), requests);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn groups_tokens_by_sorted_dimension() {
+        with_ledger(|store| {
+            for (by, expected) in [
+                (GroupBy::Client, [("planner", 16), ("wallpaper", 10)]),
+                (GroupBy::Model, [("deepseek/m", 1), ("od/m", 25)]),
+                (GroupBy::Protocol, [("chat", 16), ("responses", 10)]),
+                (GroupBy::Provider, [("deepseek", 1), ("od", 25)]),
+            ] {
+                let (_, rows) = group_rows(store, &args(), by, []).unwrap();
+                let totals: Vec<_> = rows
+                    .iter()
+                    .map(|(key, agg)| (key.as_str(), agg.total_tokens))
+                    .collect();
+                assert_eq!(totals, expected);
+                assert_eq!(rows.values().map(|agg| agg.errors).sum::<u64>(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn by_provider_only_includes_idle_instances_without_a_provider_filter() {
+        with_ledger(|store| {
+            let providers = || ["od".to_string(), "grok".to_string()];
+            let (_, rows) = group_rows(store, &args(), GroupBy::Provider, providers()).unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows["grok"].requests, 0);
+            assert_eq!(rows["grok"].total_tokens, 0);
+            assert_eq!(rows["od"].requests, 2);
+            assert_eq!(rows["od"].prompt_tokens, 17);
+            assert_eq!(rows["od"].completion_tokens, 8);
+
+            let mut filtered = args();
+            filtered.provider = Some("od".into());
+            let (_, rows) = group_rows(store, &filtered, GroupBy::Provider, providers()).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows["od"].total_tokens, 25);
+
+            filtered.provider = Some("grok".into());
+            let (_, rows) = group_rows(store, &filtered, GroupBy::Provider, providers()).unwrap();
+            assert!(rows.is_empty());
+        });
     }
 
     #[test]
