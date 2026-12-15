@@ -108,7 +108,7 @@ every field the target cannot carry in the ledger `quirks` list, including `top_
   record is reused until its window expires or the subscription cannot take a request. Failover
   happens only **before any response bytes have been sent to the client** (once SSE has returned 200,
   it no longer switches), and each backend is tried at most once.
-- **Retryable**: connection errors, timeouts, 429, 5xx, 402; **not retried**: 400/401/403/404/422
+- **Retryable**: connection errors, timeouts, 426, 429, 5xx, 402; **not retried**: 400/401/403/404/422
   (401 is an upstream key misconfiguration; switching backends would only burn through every vendor).
   If all backends fail, the gateway returns a neutral error. The ledger retains the upstream
   status and request ID. `count_tokens` only selects backends that implement it.
@@ -120,17 +120,20 @@ every field the target cannot carry in the ledger `quirks` list, including `top_
   `reasoning_effort=none`. `400/404/422` do not count as failures. A stream that already returned
   200 is judged when it ends: an upstream break or idle timeout after the headers counts as a
   retryable failure, a clean end counts as the success (a client disconnect counts as neither).
-- **Half-open probe slot**: the probe slot is held by an RAII guard — if the request is cancelled
-  (client disconnects) or the probe gets a non-retryable 4xx, it **only releases the slot and does
-  not count a failure**, so the next request can continue probing; a 4xx on the probe means the
-  provider is reachable, so it goes straight back to `closed`. A 15-minute safety net reclaims leaked
-  slots. Concurrent requests are still rejected while the probe is in flight.
+- **Half-open probe slot** — Only one probe can run at a time. Cancellation releases the slot
+  for another probe. A `401` restarts the authentication cooldown and a `402` applies the
+  provider's quota policy. Other non-retryable responses such as `400`, `404` and `422`
+  demonstrate reachability and close the circuit. Background probes follow the same rules.
+  Unreleased slots expire after 15 minutes.
 - When a backend's circuit is open, requests skip it and continue trying later closed backends; when
   all are unavailable, returns a protocol-native `503` + `X-UMSP-Code: temporarily_unavailable`,
   **without touching upstreams**.
-- `/healthz` includes `circuit` (`closed|open|half_open`), `failures`, `opened_at`, `reason` for each
-  provider; `?probe=1` checks the DS balance first (`is_available=false` goes straight to degraded,
-  no tokens spent), while other providers use a minimal reasoning probe (cached 30s).
+- `/healthz` reports circuit state, failures, open time and reason for each provider.
+  Transport failures degrade health, clear `last_status` to `null` and preserve `last_success`.
+  Only a 2xx response without an error advances `last_success`. With `?probe=1` the server
+  checks the DS balance first and skips inference when funds are unavailable. For inference
+  probes it selects a model and supported protocol from the live registry, including native
+  Messages. Probe results are cached for 30 seconds.
 - Ledger: `model` is the **logical model id**; `provider` / `upstream_model` record the backend that
   **actually responded**; `fallbacks` is the number of failovers (0 = the first backend succeeded on
   the first try), and `quirks` keeps `fallback_from:<primary provider>`. Log events: `fallback`,

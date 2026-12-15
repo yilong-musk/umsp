@@ -4,14 +4,14 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
 
-use super::client::Upstream;
+use super::accounting::RequestGuard;
 use super::error::{
     Protocol, circuit_open_response, client_response_headers, gateway_error,
-    mapped_upstream_status, no_backend_response, protocol_gateway_error, upstream_failure_response,
+    mapped_upstream_status, protocol_gateway_error, upstream_failure_response,
 };
 use super::failover::{
-    AttemptLoop, AttemptResult, AttemptTarget, AttemptsOutcome, attempt_candidates,
-    note_circuit_error, note_circuit_result, request_record, run_attempts,
+    AttemptLoop, AttemptResult, AttemptsOutcome, attempt_candidates, note_circuit_error,
+    note_circuit_result, run_attempts,
 };
 use super::log::plog;
 use super::prepare::Prepared;
@@ -57,64 +57,6 @@ impl NonStreamCall {
     }
 }
 
-/// Writes a 499 ledger row when a buffered request is dropped (the client went
-/// away) while an attempt is in flight. The normal path disarms it and writes
-/// its own row, so every request ends with exactly one row and one metric.
-pub(super) struct BufferedCancelGuard<'a> {
-    state: &'a AppState,
-    request_id: &'a str,
-    client: &'a str,
-    client_ip: &'a str,
-    protocol: &'a str,
-    bytes_in: u64,
-    started: Instant,
-    quirks: &'a [String],
-    /// `(model id, provider id, upstream model)` of the attempt in flight.
-    target: Option<(String, String, String)>,
-    fallbacks: u32,
-}
-
-impl BufferedCancelGuard<'_> {
-    pub(super) fn attempting(&mut self, target: &AttemptTarget, fallbacks: u32) {
-        self.target = Some((
-            target.model.id.clone(),
-            target.provider.id.clone(),
-            target.upstream.clone(),
-        ));
-        self.fallbacks = fallbacks;
-    }
-
-    pub(super) fn disarm(&mut self) {
-        self.target = None;
-    }
-}
-
-impl Drop for BufferedCancelGuard<'_> {
-    fn drop(&mut self) {
-        let Some((model, provider, upstream)) = self.target.take() else {
-            return;
-        };
-        let mut record = request_record(
-            self.request_id,
-            self.client,
-            self.client_ip,
-            self.protocol,
-            &model,
-            &provider,
-            &upstream,
-            false,
-            self.bytes_in,
-            self.started.elapsed().as_millis() as u64,
-            self.quirks.to_vec(),
-        );
-        record.status = 499;
-        record.client_disconnected = true;
-        record.error_code = Some("client_disconnected".to_string());
-        record.fallbacks = self.fallbacks;
-        self.state.finish_request(&record);
-    }
-}
-
 /// Shared non-streaming proxy path: one upstream call, one ledger row.
 ///
 /// A provider that speaks the client protocol relays the body. A mismatch
@@ -125,29 +67,24 @@ pub(super) async fn proxy_non_stream(
     request_quirks: Vec<String>,
     call: NonStreamCall,
 ) -> Response {
+    let protocol_kind = call.protocol();
+    let protocol = protocol_kind.as_str();
+    let count_tokens = matches!(call, NonStreamCall::MessagesCountTokens);
+    let mut request_quirks = request_quirks;
+    if let Some(quirk) = call.quirk() {
+        request_quirks.push(quirk.to_string());
+    }
+    let mut guard = RequestGuard::new(&state, &prepared, protocol, false, &request_quirks);
     let Prepared {
         cfg,
         client,
-        client_ip,
         request_id,
-        started,
-        bytes_in,
         model,
         payload,
         client_headers,
         ..
     } = prepared;
-    let up = Upstream::with_clients(
-        cfg.clone(),
-        state.env(),
-        state.http(),
-        state.stream_http().clone(),
-        state.sessions(),
-    );
-    let protocol_kind = call.protocol();
-    let protocol = protocol_kind.as_str();
-    let count_tokens = matches!(call, NonStreamCall::MessagesCountTokens);
-
+    let up = state.upstream();
     let candidates = attempt_candidates(
         &cfg,
         &model,
@@ -155,27 +92,9 @@ pub(super) async fn proxy_non_stream(
         count_tokens,
         &state.catalog_snapshot(),
     );
-    if candidates.is_empty() {
-        return no_backend_response(protocol, &model.id, &request_id);
-    }
-
-    let mut cancel_guard = BufferedCancelGuard {
-        state: &state,
-        request_id: &request_id,
-        client: &client.name,
-        client_ip: &client_ip,
-        protocol,
-        bytes_in,
-        started,
-        quirks: &request_quirks,
-        target: None,
-        fallbacks: 0,
-    };
-
     let AttemptsOutcome {
+        conversation,
         last,
-        fallbacks_used,
-        first_provider,
         translation_error,
         exhausted,
         ..
@@ -193,7 +112,7 @@ pub(super) async fn proxy_non_stream(
             translate_buffered_response: true,
         },
         &candidates,
-        |target, fallbacks| cancel_guard.attempting(target, fallbacks),
+        &mut guard,
         |target, attempt_body, attempt_headers, probe_gen| {
             let state = &state;
             let up = &up;
@@ -245,7 +164,7 @@ pub(super) async fn proxy_non_stream(
                     Err(err) => {
                         state.note_health(
                             &target.provider.id,
-                            0,
+                            None,
                             attempt_started.elapsed().as_millis() as u64,
                             Some(err.code().to_string()),
                         );
@@ -257,50 +176,17 @@ pub(super) async fn proxy_non_stream(
         },
     )
     .await;
-    // From here on the request runs to completion synchronously and writes its
-    // own row.
-    cancel_guard.disarm();
-    drop(cancel_guard);
-
-    let Some((result, target, _inflight, attempt_quirks)) = last else {
-        if exhausted {
-            return circuit_open_response(protocol, &request_id);
-        }
-        return no_backend_response(protocol, &model.id, &request_id);
+    let Some((result, target, _inflight)) = last else {
+        return guard.reject_plan(exhausted);
     };
-    drop(_inflight);
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let mut record = request_record(
-        &request_id,
-        &client.name,
-        &client_ip,
-        protocol,
-        &target.model.id,
-        &target.provider.id,
-        &target.upstream,
-        false,
-        bytes_in,
-        duration_ms,
-        attempt_quirks,
-    );
-    record.fallbacks = fallbacks_used;
-    if fallbacks_used > 0 {
-        if let Some(from) = &first_provider {
-            record.quirks.push(format!("fallback_from:{from}"));
-        }
-    }
-    if let Some(quirk) = call.quirk() {
-        record.quirks.push(quirk.to_string());
-    }
-
+    let record = guard.record_mut();
     match result {
         AttemptResult::Response(outcome) | AttemptResult::Failure(outcome) => {
             if translation_error.is_some() {
                 record.status = StatusCode::BAD_GATEWAY.as_u16();
                 record.upstream_status = Some(outcome.upstream_status);
                 record.error_code = Some("translation_failed".to_string());
-                record.duration_ms = outcome.duration_ms;
-                state.finish_request(&record);
+                guard.commit();
                 return protocol_gateway_error(
                     protocol,
                     StatusCode::BAD_GATEWAY,
@@ -313,7 +199,6 @@ pub(super) async fn proxy_non_stream(
             record.upstream_status = Some(outcome.upstream_status);
             record.bytes_out = outcome.body.len() as u64;
             record.upstream_request_id = outcome.upstream_request_id.clone();
-            record.duration_ms = outcome.duration_ms;
             record.quirks.extend(outcome.quirks.iter().cloned());
             if let Some(usage) = outcome.usage {
                 record.prompt_tokens = usage.input_tokens;
@@ -329,15 +214,13 @@ pub(super) async fn proxy_non_stream(
             if outcome.status >= 400 {
                 record.error_code = Some(format!("upstream_{}", outcome.status));
             }
-            state.finish_request(&record);
+            guard.commit();
 
-            if outcome.status < 400 && !count_tokens {
-                let conversation =
-                    crate::reasoning::conversation_key(&client.name, &model.id, &payload);
+            if let Some(key) = conversation.as_deref().filter(|_| outcome.status < 400) {
                 crate::reasoning::remember_carry_from_response(
                     protocol,
                     &outcome.body,
-                    &conversation,
+                    key,
                     &target.provider.id,
                 );
             }
@@ -366,7 +249,7 @@ pub(super) async fn proxy_non_stream(
             let (status, code, message) = (err.status(), err.code(), err.client_message());
             record.status = status.as_u16();
             record.error_code = Some(code.to_string());
-            state.finish_request(&record);
+            guard.commit();
             plog(
                 "warn",
                 "upstream_error",
@@ -380,7 +263,7 @@ pub(super) async fn proxy_non_stream(
         AttemptResult::CircuitOpen { reason } => {
             record.status = StatusCode::SERVICE_UNAVAILABLE.as_u16();
             record.error_code = Some("provider_circuit_open".to_string());
-            state.finish_request(&record);
+            guard.commit();
             plog(
                 "warn",
                 "circuit_open_reject",
@@ -394,7 +277,7 @@ pub(super) async fn proxy_non_stream(
         AttemptResult::Untranslatable { message } => {
             record.status = StatusCode::BAD_REQUEST.as_u16();
             record.error_code = Some("translation_failed".to_string());
-            state.finish_request(&record);
+            guard.commit();
             protocol_gateway_error(
                 protocol,
                 StatusCode::BAD_REQUEST,

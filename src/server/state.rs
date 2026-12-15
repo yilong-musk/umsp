@@ -48,6 +48,9 @@ pub(super) struct Runtime {
     pub(super) env: Arc<EnvFile>,
     pub(super) http: reqwest::Client,
     pub(super) logs: LogWriter,
+    budgets: Arc<crate::limits::BudgetStore>,
+    providers: Arc<ProviderState>,
+    pub(super) conversation_namespace: String,
     /// Last successful upstream model list, keyed by provider id.
     pub(super) catalog: Arc<HashMap<String, Vec<crate::catalog::ListedModel>>>,
     /// Precomputed logical models (`catalog::merge` over `cfg` + `catalog`).
@@ -69,34 +72,31 @@ fn compute_models(
     crate::catalog::merge(&cfg.models, &provider_ids, catalog)
 }
 
+#[derive(Clone)]
 pub struct AppState {
     inner: Arc<Inner>,
+    snapshot: Option<Arc<Runtime>>,
 }
 
 struct Inner {
     runtime: RwLock<Arc<Runtime>>,
     http_stream: reqwest::Client,
     started: Instant,
-    health: Mutex<HashMap<String, ProviderHealth>>,
-    probe_cache: Mutex<HashMap<String, ProbeCacheEntry>>,
-    circuits: CircuitBreaker,
-    routes: Mutex<RouteTable>,
-    /// When the catalog was last refreshed, automatic or manual.
-    catalog_refreshed_at: Mutex<Option<Instant>>,
     metrics: Metrics,
     sessions: SessionStore,
     /// Per-client in-flight model calls; process-local, survives reloads.
     concurrency: Arc<crate::limits::ConcurrencyLimiter>,
-    /// Per-client token consumption and reservations; re-read on reload.
-    budgets: Arc<crate::limits::BudgetStore>,
+    reload: Mutex<()>,
 }
 
-impl Clone for AppState {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
+#[derive(Default)]
+struct ProviderState {
+    health: Mutex<HashMap<String, ProviderHealth>>,
+    probe_cache: Mutex<HashMap<String, ProbeCacheEntry>>,
+    circuits: Arc<CircuitBreaker>,
+    routes: Mutex<RouteTable>,
+    /// When the catalog was last refreshed, automatic or manual.
+    catalog_refreshed_at: Mutex<Option<Instant>>,
 }
 
 impl AppState {
@@ -133,23 +133,22 @@ impl AppState {
             env: Arc::new(env),
             http,
             logs,
+            budgets: Arc::new(crate::limits::BudgetStore::load(&state_dir)),
+            providers: Arc::default(),
+            conversation_namespace: util::new_request_id(),
             catalog,
             models,
         });
         Ok(Self {
+            snapshot: None,
             inner: Arc::new(Inner {
                 runtime: RwLock::new(runtime),
                 http_stream,
                 started: Instant::now(),
-                health: Mutex::new(HashMap::new()),
-                probe_cache: Mutex::new(HashMap::new()),
-                circuits: CircuitBreaker::default(),
-                routes: Mutex::new(RouteTable::default()),
-                catalog_refreshed_at: Mutex::new(None),
                 metrics: Metrics::new(),
                 sessions,
                 concurrency: Arc::default(),
-                budgets: Arc::new(crate::limits::BudgetStore::load(&state_dir)),
+                reload: Mutex::new(()),
             }),
         })
     }
@@ -158,8 +157,8 @@ impl AppState {
         &self.inner.concurrency
     }
 
-    pub(super) fn budgets(&self) -> &Arc<crate::limits::BudgetStore> {
-        &self.inner.budgets
+    pub(super) fn budgets(&self) -> Arc<crate::limits::BudgetStore> {
+        Arc::clone(&self.runtime().budgets)
     }
 
     /// Charge a finished call to its client's token budget. Only clients
@@ -174,7 +173,8 @@ impl AppState {
         if record.quirks.iter().any(|q| q == "count_tokens") {
             return;
         }
-        let held = self.inner.budgets.settle(&record.request_id);
+        let budgets = self.budgets();
+        let held = budgets.settle(&record.request_id);
         let budgeted = self
             .cfg()
             .client(&record.client)
@@ -194,7 +194,7 @@ impl AppState {
         if tokens == 0 {
             return;
         }
-        if self.inner.budgets.charge(&record.client, tokens).is_err() {
+        if budgets.charge(&record.client, tokens).is_err() {
             plog(
                 "error",
                 "budget_persist_failed",
@@ -206,12 +206,21 @@ impl AppState {
         }
     }
 
-    pub(super) fn runtime(&self) -> Arc<Runtime> {
-        Arc::clone(&self.inner.runtime.read().expect("runtime lock poisoned"))
+    pub(super) fn snapshot(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            snapshot: Some(self.runtime()),
+        }
     }
 
-    pub fn circuits(&self) -> &CircuitBreaker {
-        &self.inner.circuits
+    pub(super) fn runtime(&self) -> Arc<Runtime> {
+        self.snapshot.clone().unwrap_or_else(|| {
+            Arc::clone(&self.inner.runtime.read().expect("runtime lock poisoned"))
+        })
+    }
+
+    pub fn circuits(&self) -> Arc<CircuitBreaker> {
+        Arc::clone(&self.runtime().providers.circuits)
     }
 
     /// Record a balance observation. `total` is the upstream's decimal string.
@@ -220,7 +229,8 @@ impl AppState {
             .total
             .as_deref()
             .and_then(|raw| raw.trim().parse::<f64>().ok());
-        self.inner
+        self.runtime()
+            .providers
             .routes
             .lock()
             .expect("route lock poisoned")
@@ -229,7 +239,8 @@ impl AppState {
 
     /// Read the tightest fresh usage window for admin output.
     pub fn route_usage(&self, provider: &str) -> Option<crate::route::UsageSnapshot> {
-        self.inner
+        self.runtime()
+            .providers
             .routes
             .lock()
             .expect("route lock poisoned")
@@ -239,7 +250,8 @@ impl AppState {
     /// Record fresh usage windows for `provider`. Selection reads them on
     /// the next request; a spent window makes the provider ineligible.
     pub fn note_provider_usage_windows(&self, provider: &str, windows: Vec<UsageWindow>) {
-        self.inner
+        self.runtime()
+            .providers
             .routes
             .lock()
             .expect("route lock poisoned")
@@ -255,7 +267,8 @@ impl AppState {
     /// Remember `provider` for `model` when the model has no live pin.
     /// Returns true when a new record was written.
     pub(super) fn remember_route(&self, model: &str, provider: &str) -> bool {
-        self.inner
+        self.runtime()
+            .providers
             .routes
             .lock()
             .expect("route lock poisoned")
@@ -264,7 +277,8 @@ impl AppState {
 
     /// Drop the model's pin only when it still names `provider`.
     pub(super) fn forget_route(&self, model: &str, provider: &str) -> bool {
-        self.inner
+        self.runtime()
+            .providers
             .routes
             .lock()
             .expect("route lock poisoned")
@@ -274,7 +288,8 @@ impl AppState {
     /// Remember which provider served this conversation. The key is a hash of
     /// the stable conversation prefix, not the whole request.
     pub(super) fn note_conversation(&self, conversation: &str, provider: &str) {
-        self.inner
+        self.runtime()
+            .providers
             .routes
             .lock()
             .expect("route lock poisoned")
@@ -283,7 +298,8 @@ impl AppState {
 
     /// Drop a conversation preference only when it still names `provider`.
     pub(super) fn forget_conversation(&self, conversation: &str, provider: &str) -> bool {
-        self.inner
+        self.runtime()
+            .providers
             .routes
             .lock()
             .expect("route lock poisoned")
@@ -317,7 +333,8 @@ impl AppState {
             backends.push((candidate.provider.id.clone(), candidate.upstream.clone()));
         }
         let (order, drop) = {
-            let routes = self.inner.routes.lock().expect("route lock poisoned");
+            let rt = self.runtime();
+            let routes = rt.providers.routes.lock().expect("route lock poisoned");
             let now = Instant::now();
             let preferred = conversation.and_then(|key| routes.conversation_provider(key, now));
             let plan = routes.plan_with_preference(
@@ -382,6 +399,13 @@ impl AppState {
 
     pub(super) fn note_catalog(&self, provider: &str, models: Vec<crate::catalog::ListedModel>) {
         let mut guard = self.inner.runtime.write().expect("runtime lock poisoned");
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|rt| !Arc::ptr_eq(&rt.cfg, &guard.cfg))
+        {
+            return;
+        }
         let mut next = (**guard).clone();
         let mut catalog = (*next.catalog).clone();
         catalog.insert(provider.to_string(), models);
@@ -391,7 +415,8 @@ impl AppState {
     }
 
     pub(super) fn catalog_due(&self) -> bool {
-        self.inner
+        self.runtime()
+            .providers
             .catalog_refreshed_at
             .lock()
             .expect("catalog clock poisoned")
@@ -401,7 +426,8 @@ impl AppState {
 
     pub(super) fn mark_catalog_refreshed(&self) {
         *self
-            .inner
+            .runtime()
+            .providers
             .catalog_refreshed_at
             .lock()
             .expect("catalog clock poisoned") = Some(Instant::now());
@@ -470,91 +496,96 @@ impl AppState {
         self.inner.started.elapsed().as_secs()
     }
 
-    /// Atomically replace the reloadable runtime snapshot (SIGHUP reload).
-    ///
-    /// Swaps the env file, switches the log store when `state_dir` changed,
-    /// rebuilds the HTTP client when `request_timeout_s` changed (keeping
-    /// existing pools when it did not), and recomputes the merged model list.
     pub fn reload(&self, cfg: Config, env: EnvFile) -> Result<()> {
+        self.swap_config(cfg, Some(env)).map(|_| ())
+    }
+
+    pub fn replace_config(&self, cfg: Config) -> Result<Arc<Config>> {
+        self.swap_config(cfg, None)
+    }
+
+    fn swap_config(&self, cfg: Config, env: Option<EnvFile>) -> Result<Arc<Config>> {
+        let _reload = self.inner.reload.lock().expect("reload lock poisoned");
         let current = self.runtime();
-        let next_http = if cfg.server.request_timeout_s != current.cfg.server.request_timeout_s {
-            Some(upstream::build_http_client(&cfg)?)
+        let http = if cfg.server.request_timeout_s != current.cfg.server.request_timeout_s {
+            upstream::build_http_client(&cfg)?
         } else {
-            None
+            current.http.clone()
         };
+        let env = env
+            .map(Arc::new)
+            .unwrap_or_else(|| Arc::clone(&current.env));
         let state_dir = cfg.server.state_path();
-        let next_logs = if state_dir != current.cfg.server.state_path() {
-            Some(LogWriter::new(&state_dir))
+        let (logs, budgets) = if state_dir == current.cfg.server.state_path() {
+            (current.logs.clone(), Arc::clone(&current.budgets))
         } else {
-            None
+            (
+                LogWriter::new(&state_dir),
+                Arc::new(crate::limits::BudgetStore::load(&state_dir)),
+            )
         };
-        self.inner
-            .budgets
+        budgets
             .reload(&state_dir)
             .map_err(|e| crate::error::UmspError::other("BUDGET_RELOAD", e.to_string()))?;
-        let next_cfg = Arc::new(cfg);
-        let next_env = Arc::new(env);
-
-        let mut guard = self.inner.runtime.write().expect("runtime lock poisoned");
-        let models = Arc::new(compute_models(&next_cfg, &guard.catalog));
-        let runtime = Runtime {
-            cfg: next_cfg,
-            env: next_env,
-            http: next_http.unwrap_or_else(|| guard.http.clone()),
-            logs: next_logs.unwrap_or_else(|| guard.logs.clone()),
-            catalog: Arc::clone(&guard.catalog),
-            models,
+        let same_provider = |provider: &crate::config::Provider| {
+            current.cfg.provider(&provider.id) == Some(provider)
+                && current.env.get(&provider.api_key_env) == env.get(&provider.api_key_env)
         };
-        *guard = Arc::new(runtime);
-        Ok(())
+        let unchanged = cfg.providers.len() == current.cfg.providers.len()
+            && cfg.providers.iter().all(same_provider);
+        let mut guard = self.inner.runtime.write().expect("runtime lock poisoned");
+        let (providers, catalog) = if unchanged {
+            (Arc::clone(&guard.providers), Arc::clone(&guard.catalog))
+        } else {
+            let mut catalog = (*guard.catalog).clone();
+            catalog.retain(|id, _| cfg.provider(id).is_some_and(same_provider));
+            (Arc::default(), Arc::new(catalog))
+        };
+        let models = Arc::new(compute_models(&cfg, &catalog));
+        *guard = Arc::new(Runtime {
+            conversation_namespace: if unchanged {
+                current.conversation_namespace.clone()
+            } else {
+                util::new_request_id()
+            },
+            cfg: Arc::new(cfg),
+            env,
+            http,
+            logs,
+            budgets,
+            providers,
+            catalog,
+            models,
+        });
+        Ok(Arc::clone(&current.cfg))
     }
 
-    /// Swap in a new config while keeping the current env file.
-    /// Returns the previous config.
-    pub fn replace_config(&self, cfg: Config) -> Arc<Config> {
-        let current = self.runtime();
-        let next_http = if cfg.server.request_timeout_s != current.cfg.server.request_timeout_s {
-            upstream::build_http_client(&cfg).ok()
-        } else {
-            None
-        };
-        let state_dir = cfg.server.state_path();
-        let next_logs = if state_dir != current.cfg.server.state_path() {
-            Some(LogWriter::new(&state_dir))
-        } else {
-            None
-        };
-        let mut guard = self.inner.runtime.write().expect("runtime lock poisoned");
-        let prev = Arc::clone(&guard.cfg);
-        let next_cfg = Arc::new(cfg);
-        let models = Arc::new(compute_models(&next_cfg, &guard.catalog));
-        let runtime = Runtime {
-            cfg: next_cfg,
-            env: Arc::clone(&guard.env),
-            http: next_http.unwrap_or_else(|| guard.http.clone()),
-            logs: next_logs.unwrap_or_else(|| guard.logs.clone()),
-            catalog: Arc::clone(&guard.catalog),
-            models,
-        };
-        *guard = Arc::new(runtime);
-        prev
-    }
-
-    pub fn note_health(&self, provider: &str, status: u16, latency_ms: u64, error: Option<String>) {
-        let mut health = self.inner.health.lock().expect("health lock poisoned");
+    pub fn note_health(
+        &self,
+        provider: &str,
+        status: impl Into<Option<u16>>,
+        latency_ms: u64,
+        error: Option<String>,
+    ) {
+        let rt = self.runtime();
+        let mut health = rt.providers.health.lock().expect("health lock poisoned");
         let entry = health.entry(provider.to_string()).or_default();
-        entry.last_status = Some(status);
+        entry.last_status = status.into().filter(|s| *s != 0);
         entry.last_latency_ms = Some(latency_ms);
-        if (200..300).contains(&status) && error.is_none() {
+        if matches!(entry.last_status, Some(200..=299)) && error.is_none() {
             entry.last_success = Some(util::now_rfc3339());
             entry.last_error = None;
         } else {
-            entry.last_error = error.or_else(|| Some(format!("http_{status}")));
+            entry.last_error = Some(error.unwrap_or_else(|| match entry.last_status {
+                Some(status) => format!("http_{status}"),
+                None => "transport_error".into(),
+            }));
         }
     }
 
     pub(super) fn provider_health(&self, provider: &str) -> ProviderHealth {
-        self.inner
+        self.runtime()
+            .providers
             .health
             .lock()
             .expect("health lock poisoned")
@@ -564,7 +595,12 @@ impl AppState {
     }
 
     pub(super) fn probe_cached(&self, provider: &str, ttl: Duration) -> Option<Value> {
-        let cache = self.inner.probe_cache.lock().expect("probe lock poisoned");
+        let rt = self.runtime();
+        let cache = rt
+            .providers
+            .probe_cache
+            .lock()
+            .expect("probe lock poisoned");
         cache
             .get(provider)
             .filter(|entry| entry.at.elapsed() < ttl)
@@ -572,7 +608,12 @@ impl AppState {
     }
 
     pub(super) fn probe_store(&self, provider: &str, value: Value) {
-        let mut cache = self.inner.probe_cache.lock().expect("probe lock poisoned");
+        let rt = self.runtime();
+        let mut cache = rt
+            .providers
+            .probe_cache
+            .lock()
+            .expect("probe lock poisoned");
         cache.insert(
             provider.to_string(),
             ProbeCacheEntry {

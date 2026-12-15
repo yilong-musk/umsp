@@ -254,7 +254,7 @@ pub struct ProviderAddArgs {
 #[derive(Debug, clap::Args)]
 pub struct ProviderTestArgs {
     pub id: String,
-    /// chat or responses
+    /// chat, responses, messages or pi
     #[arg(long, default_value = "chat")]
     pub protocol: String,
 }
@@ -481,7 +481,7 @@ pub struct PruneArgs {
 pub struct ProbeArgs {
     #[arg(long)]
     pub provider: String,
-    /// Protocol to probe: chat or responses (default: chat)
+    /// Protocol to probe: chat, responses, messages or pi (default: chat)
     #[arg(long, default_value = "chat")]
     pub protocol: String,
     /// Model id to probe with (default: first model of the provider)

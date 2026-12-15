@@ -421,13 +421,10 @@ fn prune_cutoff(args: &PruneArgs, default_days: u32) -> Result<chrono::DateTime<
     // `server.log_retention_days` provides the default. Only whole files with a
     // date stem strictly older than the cutoff date are removed, so today's
     // ledger is never touched.
-    if let Some(days) = args.days {
-        return Ok(chrono::Utc::now() - chrono::TimeDelta::days(i64::from(days)));
+    match (args.days, args.before.as_deref()) {
+        (None, Some(before)) => util::parse_since(before),
+        (days, _) => util::parse_since(&format!("{}d", days.unwrap_or(default_days))),
     }
-    if let Some(before) = &args.before {
-        return util::parse_since(before);
-    }
-    Ok(chrono::Utc::now() - chrono::TimeDelta::days(i64::from(default_days)))
 }
 
 fn prune(store: &LogStore, args: PruneArgs, default_days: u32, json: bool) -> Result<i32> {

@@ -15,6 +15,68 @@ use umsp::usage::LogStore;
 use crate::common::*;
 
 #[tokio::test]
+async fn reload_during_body_read_keeps_the_admitted_runtime_through_settlement() {
+    let dir = temp_dir("reload-admitted");
+    let (upstream, rec) = start_upstream().await;
+    let mut cfg = config(&dir, upstream, 1024 * 1024);
+    cfg.clients[0].budget_tokens = Some(100);
+    let state = AppState::new(cfg.clone(), env_file(&dir)).unwrap();
+    let app = build_router(state.clone());
+    let (started, reading) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let mut request = chat_request("normal");
+    *request.body_mut() = Body::from_stream(futures_util::stream::once(async move {
+        started.send(()).unwrap();
+        resume.await.unwrap();
+        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+            br#"{"model":"short","messages":[{"role":"user","content":"hello"}],"max_tokens":20}"#,
+        ))
+    }));
+    let pending = tokio::spawn(app.clone().oneshot(request));
+    reading.await.unwrap();
+    cfg.models[0].aliases.clear();
+    cfg.clients[0].budget_tokens = None;
+    let env = dir.join("env");
+    std::fs::write(&env, "TEST_OD_KEY=rotated\n").unwrap();
+    state.reload(cfg, EnvFile::load(&env)).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(pending.await.unwrap().unwrap().status(), StatusCode::OK);
+    assert_eq!(rec.last_headers()["authorization"], "Bearer sk-test");
+    assert_eq!(umsp::limits::BudgetStore::load(&dir).used("tester"), 30);
+    assert_eq!(
+        app.oneshot(chat_request("normal")).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(rec.last_headers()["authorization"], "Bearer rotated");
+}
+
+#[tokio::test]
+async fn transport_failure_degrades_health_without_an_http_status() {
+    let dir = temp_dir("health-unreachable");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    drop(listener);
+    let cfg = config(&dir, url, 1024 * 1024);
+    let state = AppState::new(cfg, env_file(&dir)).unwrap();
+    let app = build_router(state);
+    assert_eq!(
+        app.clone()
+            .oneshot(chat_request("normal"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_GATEWAY
+    );
+    let health = body_json(app.oneshot(healthz_request()).await.unwrap()).await;
+    assert_eq!(health["status"], "degraded");
+    let provider = &health["providers"]["od"];
+    assert_eq!(provider["status"], "degraded");
+    assert!(provider["last_status"].is_null());
+    assert!(provider["last_success"].is_null());
+    assert_eq!(provider["last_error"], "upstream_unreachable");
+}
+
+#[tokio::test]
 async fn reload_swaps_env_keys_logs_timeout_and_models_atomically() {
     let dir1 = temp_dir("reload-dir1");
     let dir2 = temp_dir("reload-dir2");

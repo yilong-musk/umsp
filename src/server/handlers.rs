@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Query, Request, State};
@@ -17,8 +16,7 @@ use crate::util;
 use super::VERSION;
 use super::background::{probe_provider, refresh_catalog};
 use super::buffered::{NonStreamCall, proxy_non_stream};
-use super::error::{Protocol, gateway_error, messages_error};
-use super::failover::attempt_candidates;
+use super::error::{Protocol, gateway_error};
 use super::prepare::{AuthedClient, prepare_request};
 use super::state::AppState;
 use super::stream_proxy::{StreamProtocol, proxy_stream};
@@ -27,7 +25,10 @@ pub(super) async fn hello_handler() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-pub(super) async fn models_handler(State(state): State<AppState>, req: Request) -> Response {
+pub(super) async fn models_handler(
+    axum::Extension(state): axum::Extension<AppState>,
+    req: Request,
+) -> Response {
     let request_id = util::new_request_id();
     let cfg = state.cfg();
     let models = state.models();
@@ -97,6 +98,7 @@ pub(super) async fn healthz_handler(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    let state = state.snapshot();
     let probe = params
         .get("probe")
         .map(|v| v == "1" || v == "true")
@@ -108,10 +110,9 @@ pub(super) async fn healthz_handler(
     let probe_results: HashMap<String, Value> = if probe {
         let futs = cfg.providers.iter().map(|provider| {
             let state = state.clone();
-            let cfg = Arc::clone(&cfg);
             let provider = provider.clone();
             async move {
-                let value = probe_provider(&state, &cfg, &provider).await;
+                let value = probe_provider(&state, &provider).await;
                 (provider.id, value)
             }
         });
@@ -131,7 +132,7 @@ pub(super) async fn healthz_handler(
             "failures": circuit.failures,
             "opened_at": circuit.opened_at,
             "reason": circuit.reason,
-            "models": cfg.models.iter().filter(|m| m.backends.iter().any(|b| b.provider == provider.id)).count(),
+            "models": state.models().iter().filter(|m| m.backends.iter().any(|b| b.provider == provider.id)).count(),
         });
         if circuit.state != CircuitState::Closed {
             entry["status"] = json!("degraded");
@@ -149,12 +150,12 @@ pub(super) async fn healthz_handler(
             }
         }
         let health = state.provider_health(&provider.id);
-        if let Some(status) = health.last_status {
-            entry["last_status"] = json!(status);
+        if health.last_latency_ms.is_some() {
+            entry["last_status"] = json!(health.last_status);
             entry["last_success"] = json!(health.last_success);
             entry["last_error"] = json!(health.last_error);
             entry["last_latency_ms"] = json!(health.last_latency_ms);
-            if status >= 400 {
+            if health.last_error.is_some() {
                 entry["status"] = json!("degraded");
                 overall_ok = false;
             }
@@ -164,6 +165,7 @@ pub(super) async fn healthz_handler(
                 entry["balance"] = balance.clone();
             }
             if probe_value["status"] != "ok" {
+                entry["status"] = json!("degraded");
                 overall_ok = false;
             }
             entry["probe"] = probe_value.clone();
@@ -189,6 +191,7 @@ pub(super) async fn healthz_handler(
 /// `GET /metrics` — Prometheus text exposition. Loopback only, no
 /// client key required, never triggers an upstream request.
 pub(super) async fn metrics_handler(State(state): State<AppState>) -> Response {
+    let state = state.snapshot();
     let cfg = state.cfg();
     let circuits: Vec<(String, bool)> = cfg
         .providers
@@ -209,7 +212,10 @@ pub(super) async fn metrics_handler(State(state): State<AppState>) -> Response {
         .expect("valid response")
 }
 
-pub(super) async fn chat_handler(State(state): State<AppState>, req: Request) -> Response {
+pub(super) async fn chat_handler(
+    axum::Extension(state): axum::Extension<AppState>,
+    req: Request,
+) -> Response {
     let mut prepared = match prepare_request(&state, req, Protocol::Chat).await {
         Ok(prepared) => prepared,
         Err(err) => return err.into_response(),
@@ -253,7 +259,10 @@ pub(super) async fn chat_handler(State(state): State<AppState>, req: Request) ->
 
 /// `POST /v1/responses` — OpenAI Responses (OD provider, non-streaming and
 /// streaming). Only `model` is rewritten; every other field is relayed as-is.
-pub(super) async fn responses_handler(State(state): State<AppState>, req: Request) -> Response {
+pub(super) async fn responses_handler(
+    axum::Extension(state): axum::Extension<AppState>,
+    req: Request,
+) -> Response {
     let prepared = match prepare_request(&state, req, Protocol::Responses).await {
         Ok(prepared) => prepared,
         Err(err) => return err.into_response(),
@@ -299,7 +308,10 @@ pub(super) fn with_default_anthropic_version(mut headers: HeaderMap) -> HeaderMa
 /// `POST /v1/messages` — Anthropic Messages (OD provider, non-streaming and
 /// streaming). Only `model` is rewritten; the query string, every header
 /// outside the deny list and every body field are relayed as-is.
-pub(super) async fn messages_handler(State(state): State<AppState>, req: Request) -> Response {
+pub(super) async fn messages_handler(
+    axum::Extension(state): axum::Extension<AppState>,
+    req: Request,
+) -> Response {
     let mut prepared = match prepare_request(&state, req, Protocol::Messages).await {
         Ok(prepared) => prepared,
         Err(err) => return err.into_response(),
@@ -328,7 +340,10 @@ pub(super) async fn messages_handler(State(state): State<AppState>, req: Request
 
 /// `POST /v1/pi/messages` — Pi-native `pi-messages` ingress. Pi has no
 /// non-streaming mode, so this always returns SSE.
-pub(super) async fn pi_messages_handler(State(state): State<AppState>, req: Request) -> Response {
+pub(super) async fn pi_messages_handler(
+    axum::Extension(state): axum::Extension<AppState>,
+    req: Request,
+) -> Response {
     let prepared = match prepare_request(&state, req, Protocol::Pi).await {
         Ok(prepared) => prepared,
         Err(err) => return err.into_response(),
@@ -342,37 +357,15 @@ pub(super) async fn pi_messages_handler(State(state): State<AppState>, req: Requ
 /// proxied to `{anthropic_base_url}/v1/messages/count_tokens` and its answer
 /// (`{"input_tokens": N}`) relayed. OpenDesign 404s on it, so the gateway
 /// answers a protocol-native 501 instead of leaking that 404 — no upstream call
-/// and no ledger row in that case (the `/v1/responses/*` 501 convention).
+/// and the ledger records a local rejection.
 pub(super) async fn messages_count_tokens_handler(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<AppState>,
     req: Request,
 ) -> Response {
     let mut prepared = match prepare_request(&state, req, Protocol::Messages).await {
         Ok(prepared) => prepared,
         Err(err) => return err.into_response(),
     };
-
-    if attempt_candidates(
-        &prepared.cfg,
-        &prepared.model,
-        Protocol::Messages.as_str(),
-        true,
-        &state.catalog_snapshot(),
-    )
-    .is_empty()
-    {
-        let message = format!(
-            "count_tokens is not supported by any backend of model '{}'",
-            prepared.model.id
-        );
-        return messages_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "not_supported_error",
-            "not_supported_error",
-            &message,
-            &prepared.request_id,
-        );
-    }
 
     prepared.client_headers = with_default_anthropic_version(prepared.client_headers);
     proxy_non_stream(
