@@ -176,13 +176,13 @@ pub(super) fn emit_request(
                     content.push(json!({"type": "text", "text": output}));
                 }
                 for url in images {
-                    if let Some(rest) = url.strip_prefix("data:") {
-                        if let Some((media, data)) = rest.split_once(";base64,") {
-                            content.push(json!({
-                                "type": "image",
-                                "source": {"type": "base64", "media_type": media, "data": data},
-                            }));
-                        }
+                    if let Some(rest) = url.strip_prefix("data:")
+                        && let Some((media, data)) = rest.split_once(";base64,")
+                    {
+                        content.push(json!({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": media, "data": data},
+                        }));
                     }
                 }
                 let mut block = json!({
@@ -427,10 +427,10 @@ fn push_user_blocks(content: Option<&Value>, turns: &mut Vec<Turn>) {
             let mut images = Vec::new();
             if let Some(Value::Array(blocks)) = obj.get("content") {
                 for block in blocks {
-                    if block.get("type").and_then(Value::as_str) == Some("image") {
-                        if let Some(Part::ImageUrl(url)) = part_of(block, Proto::Messages) {
-                            images.push(url);
-                        }
+                    if block.get("type").and_then(Value::as_str) == Some("image")
+                        && let Some(Part::ImageUrl(url)) = part_of(block, Proto::Messages)
+                    {
+                        images.push(url);
                     }
                 }
             }
@@ -513,13 +513,13 @@ fn messages_part(part: &Part) -> Value {
     match part {
         Part::Text(text) => json!({"type": "text", "text": text}),
         Part::ImageUrl(url) => {
-            if let Some(rest) = url.strip_prefix("data:") {
-                if let Some((media, data)) = rest.split_once(";base64,") {
-                    return json!({
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": media, "data": data},
-                    });
-                }
+            if let Some(rest) = url.strip_prefix("data:")
+                && let Some((media, data)) = rest.split_once(";base64,")
+            {
+                return json!({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": media, "data": data},
+                });
             }
             json!({
                 "type": "image",
@@ -548,13 +548,12 @@ fn push_messages_turn(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>)
     if blocks.is_empty() {
         return;
     }
-    if let Some(Value::Object(last)) = messages.last_mut() {
-        if last.get("role").and_then(Value::as_str) == Some(role) {
-            if let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) {
-                content.extend(blocks);
-                return;
-            }
-        }
+    if let Some(Value::Object(last)) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some(role)
+        && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
+    {
+        content.extend(blocks);
+        return;
     }
     messages.push(json!({"role": role, "content": blocks}));
 }

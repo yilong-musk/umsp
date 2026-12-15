@@ -8,7 +8,7 @@ Thanks for taking the time to contribute.
   localized copies are `README.de.md`, `README.es.md`, `README.fr.md`,
   `README.ja.md`, `README.ko.md`, `README.pt.md`, `README.ru.md`,
   `README.zh-CN.md` and `README.zh-TW.md`.
-- Rust 1.85 or newer (edition 2024).
+- Rust 1.88 or newer (edition 2024).
 - For a behaviour change, open an issue first so the design can be discussed
   before code is written.
 
@@ -19,7 +19,11 @@ make check     # fmt + clippy -D warnings + tests + language check
 make build     # static musl binary and release archive under dist/
 ```
 
-`make check` must be green before a pull request is opened.
+`make check` must be green before a pull request is opened. CI also runs the workspace tests
+with the exact minimum compiler declared in `Cargo.toml`. To reproduce that check locally, run
+`cargo +1.88.0 test --workspace --locked` after installing the toolchain with rustup.
+
+For dependency changes, run `cargo deny --locked check` and review the lockfile diff.
 
 ## Tests
 

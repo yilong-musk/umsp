@@ -10,7 +10,7 @@ TARGET=x86_64-unknown-linux-musl
 
 if [[ "${SKIP_CHECKS:-0}" != "1" ]]; then
   cargo fmt --all -- --check
-  cargo clippy --workspace --all-targets -- -D warnings
+  cargo clippy --workspace --all-targets --locked -- -D warnings
   cargo test --workspace --locked
 fi
 cargo build --release --locked -p umsp --target "$TARGET"

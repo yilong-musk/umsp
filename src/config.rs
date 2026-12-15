@@ -561,16 +561,16 @@ impl Config {
                     ),
                 ));
             }
-            if let Some(responses) = &p.responses_base_url {
-                if !(responses.starts_with("http://") || responses.starts_with("https://")) {
-                    issues.push(err(
-                        "provider_responses_base_url",
-                        format!(
-                            "provider '{}' responses_base_url must start with http:// or https://",
-                            p.id
-                        ),
-                    ));
-                }
+            if let Some(responses) = &p.responses_base_url
+                && !(responses.starts_with("http://") || responses.starts_with("https://"))
+            {
+                issues.push(err(
+                    "provider_responses_base_url",
+                    format!(
+                        "provider '{}' responses_base_url must start with http:// or https://",
+                        p.id
+                    ),
+                ));
             }
             if p.auth != AUTH_API_KEY && p.auth != AUTH_OAUTH {
                 issues.push(err(
@@ -638,13 +638,13 @@ impl Config {
                     ));
                 }
             }
-            if let Some(q) = &p.quirks {
-                if !["opendesign", "deepseek", "none"].contains(&q.as_str()) {
-                    issues.push(warn(
-                        "provider_quirks_unknown",
-                        format!("provider '{}' has unknown quirks '{q}'", p.id),
-                    ));
-                }
+            if let Some(q) = &p.quirks
+                && !["opendesign", "deepseek", "none"].contains(&q.as_str())
+            {
+                issues.push(warn(
+                    "provider_quirks_unknown",
+                    format!("provider '{}' has unknown quirks '{q}'", p.id),
+                ));
             }
         }
 
@@ -737,13 +737,13 @@ impl Config {
                         ),
                     ));
                 }
-                if let Some(owner) = alias_owner.insert(alias.as_str(), m.id.as_str()) {
-                    if owner != m.id {
-                        issues.push(err(
-                            "alias_duplicate",
-                            format!("alias '{alias}' is used by both '{owner}' and '{}'", m.id),
-                        ));
-                    }
+                if let Some(owner) = alias_owner.insert(alias.as_str(), m.id.as_str())
+                    && owner != m.id
+                {
+                    issues.push(err(
+                        "alias_duplicate",
+                        format!("alias '{alias}' is used by both '{owner}' and '{}'", m.id),
+                    ));
                 }
             }
         }
@@ -776,27 +776,27 @@ impl Config {
                     ));
                 }
             }
-            if let Some(raw) = &c.expires_at {
-                if parse_expiry(raw).is_none() {
-                    issues.push(err(
-                        "client_expires_at",
-                        format!(
-                            "client '{}' expires_at must be an RFC3339 timestamp, got '{raw}'",
-                            c.name
-                        ),
-                    ));
-                }
+            if let Some(raw) = &c.expires_at
+                && parse_expiry(raw).is_none()
+            {
+                issues.push(err(
+                    "client_expires_at",
+                    format!(
+                        "client '{}' expires_at must be an RFC3339 timestamp, got '{raw}'",
+                        c.name
+                    ),
+                ));
             }
-            if let Some(limit) = c.max_concurrency {
-                if !crate::limits::MAX_CONCURRENCY_RANGE.contains(&limit) {
-                    issues.push(err(
-                        "client_max_concurrency",
-                        format!(
-                            "client '{}' max_concurrency must be between 1 and 9, got {limit}",
-                            c.name
-                        ),
-                    ));
-                }
+            if let Some(limit) = c.max_concurrency
+                && !crate::limits::MAX_CONCURRENCY_RANGE.contains(&limit)
+            {
+                issues.push(err(
+                    "client_max_concurrency",
+                    format!(
+                        "client '{}' max_concurrency must be between 1 and 9, got {limit}",
+                        c.name
+                    ),
+                ));
             }
             if c.budget_tokens == Some(0) {
                 issues.push(err(

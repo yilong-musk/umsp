@@ -284,12 +284,12 @@ fn parse_request(body: &Value, from: Proto) -> Result<CanonRequest, String> {
     if canon.turns.is_empty() && canon.system.is_empty() {
         return Err("request has no messages".into());
     }
-    if let Some(ToolChoice::Named(name)) = &canon.tool_choice {
-        if !canon.tools.iter().any(|tool| &tool.name == name) {
-            let name = name.clone();
-            canon.tool_choice = None;
-            canon.notes.push(format!("dropped_tool_choice:{name}"));
-        }
+    if let Some(ToolChoice::Named(name)) = &canon.tool_choice
+        && !canon.tools.iter().any(|tool| &tool.name == name)
+    {
+        let name = name.clone();
+        canon.tool_choice = None;
+        canon.notes.push(format!("dropped_tool_choice:{name}"));
     }
     Ok(canon)
 }
@@ -319,14 +319,13 @@ fn emit_request(
         let Some(value) = value else {
             continue;
         };
-        if to == Proto::Messages {
-            if let Some(number) = value.as_f64() {
-                if !(0.0..=1.0).contains(&number) {
-                    obj.insert(name.into(), json!(number.clamp(0.0, 1.0)));
-                    notes.push(format!("clamped_{name}"));
-                    continue;
-                }
-            }
+        if to == Proto::Messages
+            && let Some(number) = value.as_f64()
+            && !(0.0..=1.0).contains(&number)
+        {
+            obj.insert(name.into(), json!(number.clamp(0.0, 1.0)));
+            notes.push(format!("clamped_{name}"));
+            continue;
         }
         obj.insert(name.into(), value.clone());
     }

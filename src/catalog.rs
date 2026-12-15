@@ -46,17 +46,17 @@ pub fn parse_models(body: &Value) -> Option<Vec<ListedModel>> {
     let mut models: Vec<ListedModel> = Vec::new();
     let mut seen = HashSet::new();
     for row in rows {
-        if let Some(visibility) = row.get("visibility").and_then(Value::as_str) {
-            if visibility != "list" {
-                continue;
-            }
+        if let Some(visibility) = row.get("visibility").and_then(Value::as_str)
+            && visibility != "list"
+        {
+            continue;
         }
         // Radius `/config` carries image/decision models and disabled entries;
         // the gateway catalog is a chat-model list.
-        if let Some(kind) = row.get("type").and_then(Value::as_str) {
-            if kind != "chat" {
-                continue;
-            }
+        if let Some(kind) = row.get("type").and_then(Value::as_str)
+            && kind != "chat"
+        {
+            continue;
         }
         if row.get("enabled").and_then(Value::as_bool) == Some(false) {
             continue;
@@ -304,10 +304,10 @@ fn listed_tiers(row: &Value, singular: u64) -> Vec<u64> {
             continue;
         };
         for item in items {
-            if let Some(tier) = number_of(Some(item)) {
-                if !tiers.contains(&tier) {
-                    tiers.push(tier);
-                }
+            if let Some(tier) = number_of(Some(item))
+                && !tiers.contains(&tier)
+            {
+                tiers.push(tier);
             }
         }
     }
@@ -336,10 +336,10 @@ pub fn normalize_context(model: &mut Model) {
         if let Some(largest) = tiers.iter().copied().max() {
             model.context_length = largest;
         }
-    } else if model.context_length == 0 {
-        if let Some(only) = tiers.first().copied() {
-            model.context_length = only;
-        }
+    } else if model.context_length == 0
+        && let Some(only) = tiers.first().copied()
+    {
+        model.context_length = only;
     }
     model.context_lengths = tiers;
 }

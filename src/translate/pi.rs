@@ -579,10 +579,10 @@ fn parse_arguments(arguments: &str) -> Value {
 /// Pi user content accepts a plain string, or text/image blocks. URL images
 /// cannot be fetched by the upstream, so only `data:` URLs are kept.
 fn pi_user_content(parts: &[Part], notes: &mut Vec<String>) -> Value {
-    if parts.len() == 1 {
-        if let Part::Text(text) = &parts[0] {
-            return json!(text);
-        }
+    if parts.len() == 1
+        && let Part::Text(text) = &parts[0]
+    {
+        return json!(text);
     }
     let mut blocks = Vec::new();
     for part in parts {
@@ -644,10 +644,10 @@ pub(super) fn parse_sse_response(bytes: &[u8]) -> Result<CanonResponse, String> 
                 });
             }
             "thinking_delta" => {
-                if let Some(index) = thinking_slots.get(&content_index).copied() {
-                    if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                        thinking[index].text.push_str(delta);
-                    }
+                if let Some(index) = thinking_slots.get(&content_index).copied()
+                    && let Some(delta) = event.get("delta").and_then(Value::as_str)
+                {
+                    thinking[index].text.push_str(delta);
                 }
             }
             "thinking_end" => {
@@ -668,10 +668,10 @@ pub(super) fn parse_sse_response(bytes: &[u8]) -> Result<CanonResponse, String> 
                 text_seen.insert(content_index, false);
             }
             "text_end" => {
-                if !text_seen.get(&content_index).copied().unwrap_or(false) {
-                    if let Some(content) = event.get("content").and_then(Value::as_str) {
-                        text.push_str(content);
-                    }
+                if !text_seen.get(&content_index).copied().unwrap_or(false)
+                    && let Some(content) = event.get("content").and_then(Value::as_str)
+                {
+                    text.push_str(content);
                 }
                 text_seen.remove(&content_index);
             }

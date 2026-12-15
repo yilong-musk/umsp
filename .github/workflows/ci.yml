@@ -23,11 +23,26 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo test
         run: cargo test --workspace --locked
       - name: language check
         run: cargo run --quiet --locked -p langcheck
+
+  msrv:
+    name: test minimum supported Rust
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the compiler declared in Cargo.toml
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - run: cargo test --workspace --locked
 
   deny:
     name: cargo deny (licenses, bans, sources, advisories)
@@ -41,7 +56,7 @@ jobs:
   build-musl:
     name: release (x86_64-unknown-linux-musl)
     runs-on: ubuntu-24.04
-    needs: [test, deny]
+    needs: [test, msrv, deny]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -471,10 +471,10 @@ impl SessionStore {
         session: &Session,
     ) -> std::result::Result<Session, SessionError> {
         let updated = self.exchange_refresh(provider_id, session).await?;
-        if let Ok(current) = self.read(path) {
-            if current.refresh_token != session.refresh_token {
-                return Ok(current);
-            }
+        if let Ok(current) = self.read(path)
+            && current.refresh_token != session.refresh_token
+        {
+            return Ok(current);
         }
         self.write(path, &updated)
             .map_err(|err| SessionError::Refresh {

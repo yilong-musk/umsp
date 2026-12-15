@@ -324,13 +324,11 @@ impl AppState {
             }
             (order, plan.drop)
         };
-        if use_pin {
-            if let Some((provider, reason)) = drop {
-                // An expired pin stays in place so `remember` can step its
-                // streak; a provider that actually failed is forgotten.
-                if reason != crate::route::PinDrop::Expired && self.forget_route(model, &provider) {
-                    plog_route("route_unpin", model, &provider, reason.as_str());
-                }
+        if use_pin && let Some((provider, reason)) = drop {
+            // An expired pin stays in place so `remember` can step its
+            // streak; a provider that actually failed is forgotten.
+            if reason != crate::route::PinDrop::Expired && self.forget_route(model, &provider) {
+                plog_route("route_unpin", model, &provider, reason.as_str());
             }
         }
         let pairs = crate::route::expand_backends(&order, &backends, skipped);

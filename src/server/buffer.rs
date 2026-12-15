@@ -14,11 +14,22 @@ impl Lease {
     pub(super) fn cover(&mut self, size: usize, limit: usize) -> Result<(), ProxyError> {
         let additional = size.saturating_sub(self.0);
         if additional > 0 {
-            BUFFERED
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.checked_add(additional).filter(|&n| n <= limit)
-                })
-                .map_err(|_| ProxyError::Capacity)?;
+            let mut used = BUFFERED.load(Ordering::Relaxed);
+            loop {
+                let total = used
+                    .checked_add(additional)
+                    .filter(|&n| n <= limit)
+                    .ok_or(ProxyError::Capacity)?;
+                match BUFFERED.compare_exchange_weak(
+                    used,
+                    total,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => used = current,
+                }
+            }
             self.0 = size;
         }
         Ok(())

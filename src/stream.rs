@@ -119,11 +119,12 @@ impl SseScanner {
         let done = &mut self.done;
         let usage = &mut self.usage;
         self.framer.push(chunk, |piece| {
-            if let LinePiece::Line(line) = piece {
-                if handle_chat_line(line, *saw_data, done, usage) && !*saw_data {
-                    *saw_data = true;
-                    first_data = true;
-                }
+            if let LinePiece::Line(line) = piece
+                && handle_chat_line(line, *saw_data, done, usage)
+                && !*saw_data
+            {
+                *saw_data = true;
+                first_data = true;
             }
         });
         first_data
@@ -318,18 +319,16 @@ fn handle_responses_line(
         out.extend_from_slice(line);
         return false;
     };
-    if needs_event_line {
-        if let Some(kind) = value.get("type").and_then(|v| v.as_str()) {
-            // Event names are ASCII tokens; refuse to synthesize anything else.
-            let printable = !kind.is_empty()
-                && kind
-                    .bytes()
-                    .all(|b| b.is_ascii_graphic() || b == b' ' || b == b'.' || b == b'_');
-            if printable {
-                out.extend_from_slice(b"event: ");
-                out.extend_from_slice(kind.as_bytes());
-                out.push(b'\n');
-            }
+    if needs_event_line && let Some(kind) = value.get("type").and_then(|v| v.as_str()) {
+        // Event names are ASCII tokens; refuse to synthesize anything else.
+        let printable = !kind.is_empty()
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_graphic() || b == b' ' || b == b'.' || b == b'_');
+        if printable {
+            out.extend_from_slice(b"event: ");
+            out.extend_from_slice(kind.as_bytes());
+            out.push(b'\n');
         }
     }
     if let Some(found) = Usage::from_responses(&value) {
@@ -378,11 +377,12 @@ impl MessagesPatcher {
         let done = &mut self.done;
         let usage = &mut self.usage;
         self.framer.push(chunk, |piece| {
-            if let LinePiece::Line(line) = piece {
-                if handle_messages_line(line, *saw_data, done, usage) && !*saw_data {
-                    *saw_data = true;
-                    first_data = true;
-                }
+            if let LinePiece::Line(line) = piece
+                && handle_messages_line(line, *saw_data, done, usage)
+                && !*saw_data
+            {
+                *saw_data = true;
+                first_data = true;
             }
         });
         first_data
@@ -478,12 +478,12 @@ impl PiPatcher {
             if payload.is_empty() {
                 return;
             }
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) {
-                if let Some("done" | "error") = value.get("type").and_then(|v| v.as_str()) {
-                    *done = true;
-                    if let Some(found) = value.get("usage") {
-                        *usage = crate::translate::pi_usage_of(found);
-                    }
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload)
+                && let Some("done" | "error") = value.get("type").and_then(|v| v.as_str())
+            {
+                *done = true;
+                if let Some(found) = value.get("usage") {
+                    *usage = crate::translate::pi_usage_of(found);
                 }
             }
             if !*saw_data {
@@ -654,11 +654,11 @@ impl NativeStream {
         };
         let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
         let content = sse::trim_eol(line);
-        if let Some((field, _)) = sse::parse_field(content) {
-            if !matches!(field, b"event" | b"data" | b"id" | b"retry") {
-                self.fail(out);
-                return;
-            }
+        if let Some((field, _)) = sse::parse_field(content)
+            && !matches!(field, b"event" | b"data" | b"id" | b"retry")
+        {
+            self.fail(out);
+            return;
         }
         self.raw.extend_from_slice(line);
         let mut event = None;
@@ -714,14 +714,15 @@ impl NativeStream {
             Native::Chat => {}
             Native::Responses { emit, sequence } => {
                 *sequence = (*sequence).max(value["sequence_number"].as_u64());
-                if *emit && name.is_none() {
-                    if let Some(kind) = kind.filter(|s| {
+                if *emit
+                    && name.is_none()
+                    && let Some(kind) = kind.filter(|s| {
                         !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
-                    }) {
-                        out.extend_from_slice(b"event: ");
-                        out.extend_from_slice(kind.as_bytes());
-                        out.push(b'\n');
-                    }
+                    })
+                {
+                    out.extend_from_slice(b"event: ");
+                    out.extend_from_slice(kind.as_bytes());
+                    out.push(b'\n');
                 }
                 if matches!(kind, Some("response.completed" | "response.incomplete")) {
                     self.raw.extend_from_slice(DONE_EVENT);

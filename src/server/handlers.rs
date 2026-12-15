@@ -238,10 +238,10 @@ pub(super) async fn chat_handler(
     if non_boolean_stream {
         request_quirks.push("stream_non_boolean".to_string());
     }
-    if let Some(obj) = prepared.payload.as_object_mut() {
-        if non_boolean_stream {
-            obj.insert("stream".to_string(), Value::Bool(false));
-        }
+    if let Some(obj) = prepared.payload.as_object_mut()
+        && non_boolean_stream
+    {
+        obj.insert("stream".to_string(), Value::Bool(false));
     }
     if stream_requested {
         let force = prepared.client.budget_tokens.is_some();

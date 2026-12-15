@@ -82,13 +82,13 @@ fn tail(store: &LogStore, lines: usize, follow: bool, json: bool) -> Result<i32>
         cursors.retain(|path, _| files.binary_search(path).is_ok());
         for file in files {
             let cursor = cursors.entry(file.clone()).or_default();
-            if let Err(err) = cursor.read(&file, &mut batch, first_pass.then_some(lines)) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    return Err(UmspError::other(
-                        "LOGS",
-                        format!("cannot read {}: {err}", file.display()),
-                    ));
-                }
+            if let Err(err) = cursor.read(&file, &mut batch, first_pass.then_some(lines))
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(UmspError::other(
+                    "LOGS",
+                    format!("cannot read {}: {err}", file.display()),
+                ));
             }
         }
 

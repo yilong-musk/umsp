@@ -176,10 +176,10 @@ pub fn apply_chat_response_quirks(resp: &mut Value, effective_max: Option<u64>) 
             {
                 let mut stripped = false;
                 for call in tool_calls.iter_mut() {
-                    if let Some(call_obj) = call.as_object_mut() {
-                        if call_obj.remove("index").is_some() {
-                            stripped = true;
-                        }
+                    if let Some(call_obj) = call.as_object_mut()
+                        && call_obj.remove("index").is_some()
+                    {
+                        stripped = true;
                     }
                 }
                 if stripped {
