@@ -17,7 +17,7 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,7 +37,7 @@ pub const GROK_CLI_VERSION: &str = "1.0.46";
 const DEVICE_PATH: &str = "/oauth2/device/code";
 const TOKEN_PATH: &str = "/oauth2/token";
 /// Refresh this long before the access token's expiry, matching the CLI.
-const REFRESH_SKEW: Duration = Duration::from_secs(300);
+const REFRESH_SKEW: SignedDuration = SignedDuration::from_mins(5);
 const DEFAULT_EXPIRES_IN: u64 = 6 * 60 * 60;
 
 #[derive(Debug)]
@@ -109,12 +109,8 @@ impl std::fmt::Debug for Session {
 
 impl Session {
     fn expires_soon(&self) -> bool {
-        match DateTime::parse_from_rfc3339(&self.expires_at) {
-            Ok(when) => {
-                when <= Utc::now() + chrono::Duration::seconds(REFRESH_SKEW.as_secs() as i64)
-            }
-            Err(_) => true,
-        }
+        crate::util::parse_rfc3339(&self.expires_at)
+            .is_none_or(|when| when.duration_since(crate::util::now_utc()) <= REFRESH_SKEW)
     }
 }
 
@@ -288,6 +284,11 @@ impl SessionStore {
             .unwrap_or_else(|| verification_uri.clone());
         let interval = json_u64(&started, "interval").unwrap_or(5).clamp(1, 30);
         let expires_in = json_u64(&started, "expires_in").unwrap_or(600);
+        let deadline = std::time::Instant::now()
+            .checked_add(Duration::from_secs(expires_in))
+            .ok_or_else(|| {
+                UmspError::upstream("oauth_device_code", "invalid device authorization lifetime")
+            })?;
         eprintln!("Sign in provider '{provider_id}' with the Grok subscription.");
         if !open_url.is_empty() {
             eprintln!("Open: {open_url}");
@@ -302,7 +303,6 @@ impl SessionStore {
         }
         eprintln!("Waiting for approval...");
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(expires_in);
         let mut wait = interval;
         loop {
             if std::time::Instant::now() >= deadline {
@@ -707,12 +707,13 @@ fn session_from_token(value: &Value, previous: Option<&Session>) -> Option<Sessi
         return None;
     }
     let expires_in = json_u64(value, "expires_in").unwrap_or(DEFAULT_EXPIRES_IN);
-    let expires_at = (Utc::now() + chrono::Duration::seconds(expires_in as i64))
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let expires_at = crate::util::now_utc()
+        .checked_add(Duration::from_secs(expires_in))
+        .ok()?;
     Some(Session {
         access_token,
         refresh_token,
-        expires_at,
+        expires_at: crate::util::utc_seconds(expires_at),
         token_type: json_str(value, "token_type").unwrap_or_else(|| "Bearer".into()),
         scope: json_str(value, "scope")
             .or_else(|| previous.map(|session| session.scope.clone()))
@@ -808,6 +809,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn token_lifetime_must_fit_a_timestamp() {
+        let mut token = serde_json::json!({
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "expires_in": u64::MAX
+        });
+        assert!(session_from_token(&token, None).is_none());
+        token["expires_in"] = 3600.into();
+        assert!(!session_from_token(&token, None).unwrap().expires_soon());
     }
 
     #[test]

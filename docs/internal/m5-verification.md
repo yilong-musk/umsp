@@ -26,7 +26,7 @@ advisories ok, bans ok, licenses ok, sources ok
 $ systemd-analyze verify deploy/umsp.service   # exit 0
 ```
 
-`cargo deny` exception (recorded in `deny.toml`): `RUSTSEC-2026-0543` marks chrono as unmaintained (no CVE, no security upgrade). Replacing it with jiff/time would touch ledger/CLI/stream-parsing timestamps, so it is left as a separate change.
+At M5 verification, `deny.toml` exempted `chrono` from `RUSTSEC-2026-0543` (unmaintained). The subsequent migration to `jiff` removed that exception.
 
 ## 3. `/metrics`
 

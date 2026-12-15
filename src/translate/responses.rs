@@ -310,7 +310,7 @@ pub(super) fn emit_response(
     json!({
         "id": if canon.id.starts_with("resp_") { canon.id.clone() } else { format!("resp_{}", canon.id) },
         "object": "response",
-        "created_at": chrono::Utc::now().timestamp(),
+        "created_at": crate::util::now_utc().as_second(),
         "status": status,
         "model": model_id,
         "output": output,

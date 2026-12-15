@@ -312,16 +312,14 @@ pub fn normalize_retry_after(headers: &mut [(HeaderName, HeaderValue)]) {
 /// (already past) values clamp to 0.
 fn http_date_seconds_from_now(text: &str) -> Option<i64> {
     let text = text.trim();
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(text) {
-        return Some(
-            (dt.with_timezone(&chrono::Utc) - chrono::Utc::now())
-                .num_seconds()
-                .max(0),
-        );
-    }
-    let stripped = text.strip_suffix(" GMT").unwrap_or(text).trim();
-    let naive = chrono::NaiveDateTime::parse_from_str(stripped, "%a, %d %b %Y %H:%M:%S").ok()?;
-    Some((naive.and_utc() - chrono::Utc::now()).num_seconds().max(0))
+    let at = jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(text)
+        .ok()
+        .or_else(|| {
+            let civil = jiff::civil::DateTime::strptime("%a, %d %b %Y %H:%M:%S", text).ok()?;
+            jiff::tz::Offset::UTC.to_timestamp(civil).ok()
+        })?;
+    Some(at.duration_since(crate::util::now_utc()).as_secs().max(0))
 }
 
 /// Upstream URL for a protocol entry point.
@@ -532,6 +530,14 @@ mod tests {
         assert!(seconds > 0);
         assert_eq!(headers[0].0.as_str(), "retry-after");
         assert_eq!(headers[1].1, "true");
+        assert_eq!(
+            http_date_seconds_from_now("Wed, 21 Oct 2015 07:28:00"),
+            Some(0)
+        );
+        assert_eq!(
+            http_date_seconds_from_now("Wed, 21 Oct 2015 07:28:00 +0000"),
+            Some(0)
+        );
     }
 
     #[test]

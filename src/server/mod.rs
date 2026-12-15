@@ -19,7 +19,6 @@ use std::net::SocketAddr;
 use axum::Router;
 use axum::middleware;
 use axum::routing::{any, get, head, post};
-use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::config::{Config, Model, Provider};
@@ -239,7 +238,7 @@ pub fn resolve_target(cfg: &Config, requested: &str) -> Result<(Model, Provider,
 
 /// Timestamp helper for the CLI.
 pub fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    crate::util::utc_millis(crate::util::now_utc())
 }
 
 #[cfg(test)]

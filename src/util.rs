@@ -3,20 +3,69 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::error::{Result, UmspError};
-use chrono::{DateTime, Local, NaiveDate, SecondsFormat, TimeDelta, TimeZone, Utc};
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::Date,
+    tz::{AmbiguousOffset, Offset, TimeZone},
+};
 
 pub fn now_rfc3339() -> String {
-    Local::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    let now = now_utc();
+    let offset = TimeZone::system().to_offset(now);
+    if offset == Offset::UTC {
+        utc_millis(now)
+    } else {
+        format!("{:.3}", now.display_with_offset(offset))
+    }
 }
 
-pub fn now_utc() -> DateTime<Utc> {
-    Utc::now()
+pub fn now_utc() -> Timestamp {
+    Timestamp::now()
+}
+
+pub fn parse_rfc3339(raw: &str) -> Option<Timestamp> {
+    // Jiff also accepts abbreviated times, compact offsets and zone annotations.
+    if !matches!(
+        raw.as_bytes().get(10..19),
+        Some([b'T' | b't' | b' ', _, _, b':', _, _, b':', _, _])
+    ) {
+        return None;
+    }
+    let (datetime, tail) = raw.split_at_checked(19)?;
+    let offset_len = match tail.as_bytes() {
+        [.., b'Z' | b'z'] => 1,
+        [.., b'+' | b'-', h1, h2, b':', _, _] if (*h1, *h2) <= (b'2', b'3') => 6,
+        _ => return None,
+    };
+    let (fraction, offset) = tail.split_at_checked(tail.len() - offset_len)?;
+    if !fraction.is_empty() {
+        let digits = fraction.strip_prefix('.')?;
+        if digits.is_empty() || !digits.as_bytes().iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        if digits.len() > 9 {
+            return format!("{datetime}.{}{offset}", &digits[..9]).parse().ok();
+        }
+    }
+    raw.parse().ok()
+}
+
+pub fn utc_seconds(at: Timestamp) -> String {
+    format!("{at:.0}")
+}
+
+pub fn utc_millis(at: Timestamp) -> String {
+    format!("{at:.3}")
+}
+
+pub fn local_date(at: Timestamp) -> Date {
+    TimeZone::system().to_datetime(at).date()
 }
 
 /// ULID-shaped request id: 26 chars, Crockford base32 (48-bit ms timestamp + 80 random bits).
 pub fn new_request_id() -> String {
     let mut buf = [0u8; 16];
-    let millis = Utc::now().timestamp_millis() as u64;
+    let millis = now_utc().as_millisecond() as u64;
     buf[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
     if getrandom::fill(&mut buf[6..]).is_err() {
         // Extremely unlikely; fall back to a counter-ish value rather than panicking.
@@ -82,30 +131,39 @@ fn hex_val(c: u8) -> Option<u8> {
     }
 }
 
-/// Parse a `--since` value: `24h`, `90m`, `7d`, `30d`, or an RFC3339 timestamp.
-pub fn parse_since(raw: &str) -> Result<DateTime<Utc>> {
+fn midnight_in(date: Date, zone: &TimeZone) -> Option<Timestamp> {
+    let midnight = zone.to_ambiguous_timestamp(date.at(0, 0, 0, 0));
+    if let AmbiguousOffset::Gap { before, .. } = midnight.offset() {
+        // Preserve the old cutoff only when the clock jumps exactly at midnight.
+        let cutoff = midnight.later().ok()?;
+        let prior = cutoff.checked_sub(SignedDuration::from_secs(1)).ok()?;
+        return (zone.to_offset(prior) == before).then_some(cutoff);
+    }
+    midnight.unambiguous().ok()
+}
+
+/// Parse an elapsed duration, local date or RFC3339 timestamp.
+pub fn parse_since(raw: &str) -> Result<Timestamp> {
     let s = raw.trim();
     let invalid = || UmspError::usage(format!("invalid --since value: {s}"));
-    let date = if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        date.and_hms_opt(0, 0, 0)
-            .and_then(|local| Local.from_local_datetime(&local).single())
-            .map(|dt| dt.with_timezone(&Utc))
-    } else if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        Some(dt.with_timezone(&Utc))
+    let date = if let Ok(date) = Date::strptime("%Y-%m-%d", s) {
+        midnight_in(date, &TimeZone::system())
+    } else if let Some(dt) = parse_rfc3339(s) {
+        Some(dt)
     } else {
         let delta = relative_duration(s, true).map_err(|_| invalid())?;
-        Utc::now().checked_sub_signed(delta)
+        now_utc().checked_sub(delta).ok()
     };
-    date.filter(|dt| (1..=9999).contains(&chrono::Datelike::year(dt)))
+    date.filter(|dt| (1..=9999).contains(&Offset::UTC.to_datetime(*dt).year()))
         .ok_or_else(invalid)
 }
 
 /// Parse a positive relative duration: `90m`, `24h`, `30d`, `2w` (also `s`).
-pub fn parse_duration(raw: &str) -> Result<TimeDelta> {
+pub fn parse_duration(raw: &str) -> Result<SignedDuration> {
     relative_duration(raw.trim(), false)
 }
 
-fn relative_duration(s: &str, allow_zero: bool) -> Result<TimeDelta> {
+fn relative_duration(s: &str, allow_zero: bool) -> Result<SignedDuration> {
     let invalid = || {
         UmspError::usage(format!(
             "invalid duration '{s}' (use a positive number followed by s/m/h/d/w, e.g. 30d)"
@@ -119,25 +177,28 @@ fn relative_duration(s: &str, allow_zero: bool) -> Result<TimeDelta> {
     if amount < 0 || (!allow_zero && amount == 0) {
         return Err(invalid());
     }
-    let delta = match unit {
-        "s" => TimeDelta::try_seconds(amount),
-        "m" => TimeDelta::try_minutes(amount),
-        "h" => TimeDelta::try_hours(amount),
-        "d" => TimeDelta::try_days(amount),
-        "w" => TimeDelta::try_weeks(amount),
-        _ => None,
+    let millis = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        "w" => 604_800_000,
+        _ => return Err(invalid()),
     };
-    delta.ok_or_else(invalid)
+    amount
+        .checked_mul(millis)
+        .map(SignedDuration::from_millis)
+        .ok_or_else(invalid)
 }
 
 /// Absolute expiry for a `--expires-in` value, as a whole-second UTC RFC3339
 /// string (the form stored in `config.toml`).
 pub fn expiry_from_now(raw: &str) -> Result<String> {
     let delta = parse_duration(raw)?;
-    let at = Utc::now()
-        .checked_add_signed(delta)
-        .ok_or_else(|| UmspError::usage(format!("duration '{}' is too large", raw.trim())))?;
-    Ok(at.to_rfc3339_opts(SecondsFormat::Secs, true))
+    let at = now_utc()
+        .checked_add(delta)
+        .map_err(|_| UmspError::usage(format!("duration '{}' is too large", raw.trim())))?;
+    Ok(utc_seconds(at))
 }
 
 /// Minimal glob: `*` matches any run of characters (including `/`), `?` matches one char.
@@ -258,7 +319,7 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8], mode: u32) -> std::io:
     for _ in 0..16 {
         let mut suffix = [0u8; 8];
         if getrandom::fill(&mut suffix).is_err() {
-            let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64;
+            let nanos = now_utc().as_nanosecond() as u64;
             suffix = (nanos ^ u64::from(std::process::id())).to_le_bytes();
         }
         let tmp = dir.join(format!(".{name}.{}.tmp", hex_encode(&suffix)));
@@ -403,17 +464,40 @@ mod tests {
     }
 
     #[test]
+    fn rfc3339_parsing_and_precision() {
+        let at = parse_rfc3339("2024-02-29T05:30:00.9876543210+05:30").unwrap();
+        assert_eq!(at.subsec_nanosecond(), 987_654_321);
+        assert_eq!(utc_millis(at), "2024-02-29T00:00:00.987Z");
+        assert_eq!(utc_seconds(at), "2024-02-29T00:00:00Z");
+        for invalid in [
+            "2024-02-29",
+            "2024-02-29T00:00Z",
+            "2024-02-29T00:00:00+24:00",
+            "2024-02-29T00:00:00+0530",
+            "2024-02-29T00:00:00Z[UTC]",
+        ] {
+            assert!(parse_rfc3339(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn since_parsing() {
         assert!(parse_since("24h").is_ok());
         assert!(parse_since("7d").is_ok());
         assert!(parse_since("2026-11-01T00:00:00Z").is_ok());
         // A bare date means local midnight.
-        let expected = Local
-            .with_ymd_and_hms(2026, 11, 1, 0, 0, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(parse_since("2026-11-01").unwrap(), expected);
+        let at = parse_since("2026-11-15").unwrap();
+        assert_eq!(
+            TimeZone::system().to_datetime(at),
+            jiff::civil::date(2026, 11, 15).at(0, 0, 0, 0)
+        );
+        let zone = TimeZone::posix("CST5CDT,M3.2.0/0,M11.1.0/1").unwrap();
+        assert_eq!(
+            midnight_in(jiff::civil::date(2025, 3, 9), &zone),
+            Some("2025-03-09T05:00:00Z".parse().unwrap())
+        );
+        assert!(midnight_in(jiff::civil::date(2025, 11, 2), &zone).is_none());
+        assert!(parse_since("0000-12-31T23:59:59Z").is_err());
         assert!(parse_since("nope").is_err());
         assert!(parse_since("12x").is_err());
         assert!(parse_since("0d").is_ok());
@@ -424,10 +508,22 @@ mod tests {
 
     #[test]
     fn duration_parsing() {
-        assert_eq!(parse_duration("30d").unwrap(), TimeDelta::days(30));
-        assert_eq!(parse_duration(" 12h ").unwrap(), TimeDelta::hours(12));
-        assert_eq!(parse_duration("2w").unwrap(), TimeDelta::weeks(2));
-        assert_eq!(parse_duration("90m").unwrap(), TimeDelta::minutes(90));
+        assert_eq!(
+            parse_duration("30d").unwrap(),
+            SignedDuration::from_hours(30 * 24)
+        );
+        assert_eq!(
+            parse_duration(" 12h ").unwrap(),
+            SignedDuration::from_hours(12)
+        );
+        assert_eq!(
+            parse_duration("2w").unwrap(),
+            SignedDuration::from_hours(14 * 24)
+        );
+        assert_eq!(
+            parse_duration("90m").unwrap(),
+            SignedDuration::from_mins(90)
+        );
         // A multi-byte trailing char must be rejected, not split mid-codepoint.
         for bad in ["", "d", "0d", "-1d", "12x", "1.5d", "30", "3\u{00e9}"] {
             assert!(parse_duration(bad).is_err(), "{bad:?} should be rejected");
@@ -440,9 +536,10 @@ mod tests {
         let raw = expiry_from_now("1h").unwrap();
         assert!(raw.ends_with('Z'), "{raw}");
         assert!(!raw.contains('.'), "{raw}");
-        let at = DateTime::parse_from_rfc3339(&raw).unwrap();
-        let ahead = at.with_timezone(&Utc) - Utc::now();
-        assert!(ahead > TimeDelta::minutes(59) && ahead <= TimeDelta::hours(1));
+        let at = parse_rfc3339(&raw).unwrap();
+        let ahead = at.duration_since(now_utc());
+        assert!(ahead > SignedDuration::from_mins(59) && ahead <= SignedDuration::from_hours(1));
+        assert!(expiry_from_now("4294967295d").is_err());
     }
 
     #[test]

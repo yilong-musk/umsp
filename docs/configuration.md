@@ -329,7 +329,8 @@ umsp client update hermes --no-expiry             # never expires
 
 - Only relative durations are accepted on the CLI; they are stored as an
   absolute whole-second UTC timestamp, `expires_at = "2026-12-25T02:00:00Z"`.
-  No `expires_at` means the key never expires.
+  Omit `expires_at` for a key that never expires. A placeholder such as
+  `9999-12-31T23:59:59Z` exceeds the supported timestamp range and fails validation.
 - From that instant every request with the key gets `401 key_expired`
   (`authentication_error` on `/v1/messages`).
 - A malformed `expires_at` fails `umsp check` and is treated as expired at

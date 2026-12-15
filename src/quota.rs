@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{Timestamp, civil::DateTime, tz::Offset};
 use serde_json::Value;
 
 use crate::capacity::UsageWindow;
@@ -26,19 +26,19 @@ const MONTH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub struct QuotaWindow {
     pub duration: Duration,
     pub remaining_fraction: f64,
-    pub reset_at: Option<DateTime<Utc>>,
+    pub reset_at: Option<Timestamp>,
 }
 
 impl QuotaWindow {
     /// A window whose reset already passed yields `None`, so stale data cannot
     /// keep a provider in the usage class until the next poll.
     pub fn into_usage_window(self) -> Option<UsageWindow> {
-        let now_wall = Utc::now();
+        let now_wall = crate::util::now_utc();
         let now = Instant::now();
         let reset_at = match self.reset_at {
             Some(reset) => {
-                let delta = reset.signed_duration_since(now_wall).to_std().ok()?;
-                Some(now + delta)
+                let delta = Duration::try_from(reset.duration_since(now_wall)).ok()?;
+                Some(now.checked_add(delta)?)
             }
             None => None,
         };
@@ -93,28 +93,23 @@ fn fraction(remaining: f64, total: f64) -> Option<f64> {
     (total > 0.0).then(|| (remaining / total).clamp(0.0, 1.0))
 }
 
-fn timestamp_rfc3339(value: Option<&Value>) -> Option<DateTime<Utc>> {
-    let text = value?.as_str()?;
-    DateTime::parse_from_rfc3339(text)
-        .ok()
-        .map(|value| value.with_timezone(&Utc))
+fn timestamp_rfc3339(value: Option<&Value>) -> Option<Timestamp> {
+    crate::util::parse_rfc3339(value?.as_str()?)
 }
 
-fn timestamp_millis(value: Option<&Value>) -> Option<DateTime<Utc>> {
+fn timestamp_millis(value: Option<&Value>) -> Option<Timestamp> {
     let number = number(value)?;
     let millis = if number.abs() >= 1_000_000_000_000.0 {
         number
     } else {
         number * 1000.0
     };
-    DateTime::<Utc>::from_timestamp_millis(millis as i64)
+    Timestamp::from_millisecond(millis as i64).ok()
 }
 
-fn timestamp_text(value: Option<&Value>) -> Option<DateTime<Utc>> {
-    let text = value?.as_str()?;
-    NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .map(|value| value.and_utc())
+fn timestamp_text(value: Option<&Value>) -> Option<Timestamp> {
+    let civil = DateTime::strptime("%Y-%m-%d %H:%M:%S", value?.as_str()?).ok()?;
+    Offset::UTC.to_timestamp(civil).ok()
 }
 
 /// Kimi Code: `usage` is the weekly pool and `limits[]` carries the rolling
@@ -155,7 +150,7 @@ pub fn parse_kimi(value: &Value) -> Vec<QuotaWindow> {
             };
             windows.push(QuotaWindow {
                 duration: if minutes > 0.0 {
-                    Duration::from_secs((minutes * 60.0) as u64)
+                    Duration::try_from_secs_f64((minutes * 60.0).trunc()).unwrap_or(SESSION)
                 } else {
                     SESSION
                 },
@@ -238,7 +233,7 @@ pub fn parse_stepfun(value: &Value) -> Vec<QuotaWindow> {
     };
     let mut total = 0.0;
     let mut remaining = 0.0;
-    let mut reset_at: Option<DateTime<Utc>> = None;
+    let mut reset_at: Option<Timestamp> = None;
     for bucket in buckets {
         let (Some(bucket_total), Some(bucket_remaining)) =
             (number(bucket.get("total")), number(bucket.get("remaining")))
@@ -282,7 +277,7 @@ pub fn parse_mimo(value: &Value) -> Vec<QuotaWindow> {
     let end = timestamp_text(period.and_then(|period| period.get("end_at")));
     let duration = start
         .zip(end)
-        .and_then(|(start, end)| end.signed_duration_since(start).to_std().ok())
+        .and_then(|(start, end)| Duration::try_from(end.duration_since(start)).ok())
         .unwrap_or(MONTH);
     vec![QuotaWindow {
         duration,
@@ -485,15 +480,17 @@ mod tests {
                 "end_time": 4070908800000i64,
                 "current_weekly_used_percent": "19%",
                 "current_weekly_status": 2,
-                "weekly_end_time": 4071513600000i64
+                "weekly_end_time": 4071513600i64
             }],
             "base_resp": {"status_code": 0}
         });
         let windows = parse_minimax(&value);
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].duration, SESSION);
+        assert_eq!(windows[0].reset_at.unwrap().as_second(), 4070908800);
         assert!((windows[0].remaining_fraction - 0.92).abs() < 1e-9);
         assert_eq!(windows[1].duration, WEEK);
+        assert_eq!(windows[1].reset_at.unwrap().as_second(), 4071513600);
         assert_eq!(windows[1].remaining_fraction, 0.0);
 
         let unlimited = json!({
@@ -541,7 +538,11 @@ mod tests {
         let windows = parse_mimo(&value);
         assert_eq!(windows.len(), 1);
         assert!((windows[0].remaining_fraction - 0.85).abs() < 1e-9);
-        assert!(windows[0].duration > MONTH);
+        assert_eq!(windows[0].duration, Duration::from_secs(365 * 86400));
+        assert_eq!(
+            windows[0].reset_at.unwrap().to_string(),
+            "2027-09-21T23:59:59Z"
+        );
     }
 
     #[test]

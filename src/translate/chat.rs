@@ -253,7 +253,7 @@ pub(super) fn emit_response(canon: &CanonResponse, model_id: &str) -> Value {
     json!({
         "id": format!("chatcmpl-{}", canon.id),
         "object": "chat.completion",
-        "created": chrono::Utc::now().timestamp(),
+        "created": crate::util::now_utc().as_second(),
         "model": model_id,
         "choices": [{
             "index": 0,

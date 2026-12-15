@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use jiff::{Timestamp, ToSpan};
 use serde_json::{Value, json};
 
 use crate::cli::{PruneArgs, UsageCmd, UsageFilterArgs, UsageGranularity, UsageHistoryArgs};
@@ -42,7 +43,7 @@ fn filtered(
 ) -> Result<(Vec<RequestRecord>, String, String)> {
     let since = util::parse_since(&args.since)?;
     let records = filter_records(store.read_since(since), args);
-    let since_s = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let since_s = util::utc_seconds(since);
     let until_s = util::now_rfc3339();
     Ok((records, since_s, until_s))
 }
@@ -174,11 +175,11 @@ fn history(cfg: &Config, args: UsageHistoryArgs, json: bool) -> Result<i32> {
         |e: std::io::Error| crate::error::UmspError::other("ARCHIVE", e.to_string());
     usage_archive::refresh(&state_dir).map_err(archive_error)?;
 
-    let now = chrono::Utc::now();
+    let now = util::now_utc();
     let from = if args.since.trim().eq_ignore_ascii_case("all") {
         usage_archive::try_earliest(&state_dir)
             .map_err(archive_error)?
-            .unwrap_or(now - chrono::Duration::hours(1))
+            .unwrap_or_else(|| now - 1.hour())
     } else {
         util::parse_since(&args.since)?
     };
@@ -297,8 +298,8 @@ fn history(cfg: &Config, args: UsageHistoryArgs, json: bool) -> Result<i32> {
     };
     let value = json!({
         "ok": true,
-        "since": from.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "until": until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "since": util::utc_seconds(from),
+        "until": util::utc_seconds(until),
         "granularity": granularity,
         "rows": table,
     });
@@ -416,7 +417,7 @@ fn grouped(
     Ok(0)
 }
 
-fn prune_cutoff(args: &PruneArgs, default_days: u32) -> Result<chrono::DateTime<chrono::Utc>> {
+fn prune_cutoff(args: &PruneArgs, default_days: u32) -> Result<Timestamp> {
     // `--days N` is the same cutoff as `--before Nd`. When neither is passed,
     // `server.log_retention_days` provides the default. Only whole files with a
     // date stem strictly older than the cutoff date are removed, so today's
@@ -443,7 +444,7 @@ fn prune(store: &LogStore, args: PruneArgs, default_days: u32, json: bool) -> Re
         .or_else(|| args.before.is_none().then_some(default_days));
     let value = json!({
         "ok": true,
-        "before": cutoff.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "before": util::utc_seconds(cutoff),
         "keep_days": keep_days,
         "removed": paths,
         "removed_count": paths.len(),
@@ -468,7 +469,7 @@ mod tests {
         tokens: (u64, u64),
     ) -> RequestRecord {
         RequestRecord {
-            ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            ts: util::utc_millis(util::now_utc()),
             request_id: "req".into(),
             client: client.into(),
             client_ip: None,
@@ -621,10 +622,8 @@ mod tests {
         ));
         let store = LogStore::new(&dir);
         std::fs::create_dir_all(store.dir()).unwrap();
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let ancient = (chrono::Local::now() - chrono::TimeDelta::days(40))
-            .format("%Y-%m-%d")
-            .to_string();
+        let today = util::local_date(util::now_utc());
+        let ancient = today - 40.days();
         std::fs::write(store.dir().join(format!("{today}.jsonl")), "{}\n").unwrap();
         std::fs::write(store.dir().join(format!("{ancient}.jsonl")), "{}\n").unwrap();
 
@@ -640,11 +639,7 @@ mod tests {
         assert!(store.prune_before(cutoff).is_err());
         assert!(old.exists());
         std::fs::write(&old, serde_json::to_vec(&fixture()[0]).unwrap()).unwrap();
-        assert!(
-            store
-                .prune_before(chrono::Utc::now() + chrono::TimeDelta::days(1))
-                .is_err()
-        );
+        assert!(store.prune_before(util::now_utc() + 24.hours()).is_err());
         assert!(old.exists());
         let removed = store.prune_before(cutoff).unwrap();
         assert!(
@@ -678,7 +673,7 @@ mod tests {
             30,
         )
         .unwrap();
-        let delta = (by_days - by_before).num_seconds().abs();
+        let delta = by_days.duration_since(by_before).as_secs().abs();
         assert!(delta < 5, "7 days either way, got {delta}s apart");
     }
 
@@ -700,7 +695,7 @@ mod tests {
             30,
         )
         .unwrap();
-        let delta = (from_config - explicit).num_seconds().abs();
+        let delta = from_config.duration_since(explicit).as_secs().abs();
         assert!(
             delta < 5,
             "default must honor config retention, got {delta}s"
