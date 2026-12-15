@@ -149,7 +149,7 @@ pub fn plan_claims_ok(
         return Err("id token nonce does not match this login".into());
     }
     let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0);
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::util::now_utc().as_second();
     if exp <= now {
         return Err("id token is expired".into());
     }
@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn plan_claims_accept_a_matching_token_and_reject_none() {
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
-        let exp = chrono::Utc::now().timestamp() + 600;
+        let exp = crate::util::now_utc().as_second() + 600;
         let payload = URL_SAFE_NO_PAD.encode(
             format!(
                 r#"{{"iss":"{ISSUER}","aud":"oaiapp_1","nonce":"nonce","exp":{exp},"sub":"user"}}"#

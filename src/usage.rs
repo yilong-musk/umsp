@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use chrono::{DateTime, Local, TimeDelta, Utc};
+use jiff::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::util;
 
 /// Normalized usage across protocols.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -284,8 +286,8 @@ impl LogStore {
         &self.dir
     }
 
-    fn file_for(&self, when: DateTime<Local>) -> PathBuf {
-        self.dir.join(format!("{}.jsonl", when.format("%Y-%m-%d")))
+    fn file_for(&self, when: Timestamp) -> PathBuf {
+        self.dir.join(format!("{}.jsonl", util::local_date(when)))
     }
 
     pub fn append(&self, record: &RequestRecord) -> std::io::Result<()> {
@@ -299,7 +301,7 @@ impl LogStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::fs::create_dir_all(&self.dir)?;
-        let path = self.file_for(Local::now());
+        let path = self.file_for(util::now_utc());
         let mut file = open_ledger(&path)?;
         file.write_all(&buf)?;
         Ok(())
@@ -320,10 +322,9 @@ impl LogStore {
     }
 
     /// Files that could contain records since `since` (one day of slack for timezones).
-    pub fn files_since(&self, since: DateTime<Utc>) -> Vec<PathBuf> {
-        let cutoff = (since.with_timezone(&Local) - TimeDelta::days(1))
-            .format("%Y-%m-%d")
-            .to_string();
+    pub fn files_since(&self, since: Timestamp) -> Vec<PathBuf> {
+        let cutoff =
+            util::local_date(since.checked_sub(24.hours()).unwrap_or(Timestamp::MIN)).to_string();
         self.files()
             .into_iter()
             .filter(|p| {
@@ -334,7 +335,7 @@ impl LogStore {
             .collect()
     }
 
-    pub fn read_since(&self, since: DateTime<Utc>) -> Vec<RequestRecord> {
+    pub fn read_since(&self, since: Timestamp) -> Vec<RequestRecord> {
         let mut out = Vec::new();
         for path in self.files_since(since) {
             let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -347,10 +348,10 @@ impl LogStore {
                 let Ok(record) = serde_json::from_str::<RequestRecord>(line) else {
                     continue;
                 };
-                let Ok(ts) = DateTime::parse_from_rfc3339(&record.ts) else {
+                let Some(ts) = util::parse_rfc3339(&record.ts) else {
                     continue;
                 };
-                if ts.with_timezone(&Utc) >= since {
+                if ts >= since {
                     out.push(record);
                 }
             }
@@ -359,7 +360,7 @@ impl LogStore {
         out
     }
 
-    pub fn prune_before(&self, cutoff: DateTime<Utc>) -> std::io::Result<Vec<PathBuf>> {
+    pub fn prune_before(&self, cutoff: Timestamp) -> std::io::Result<Vec<PathBuf>> {
         crate::usage_archive::prune(
             self.dir.parent().expect("logs have a state directory"),
             cutoff,
@@ -475,7 +476,7 @@ fn writer_loop(dir: PathBuf, rx: mpsc::Receiver<WriterCmd>) {
                     continue;
                 }
                 buf.push(b'\n');
-                let stem = Local::now().format("%Y-%m-%d").to_string();
+                let stem = util::local_date(util::now_utc()).to_string();
                 write_line(&dir, &mut open, &stem, &buf);
             }
             WriterCmd::Flush(ack) => {
@@ -754,8 +755,7 @@ mod tests {
 
     fn record(status: u16, tokens: (u64, u64)) -> RequestRecord {
         RequestRecord {
-            ts: (chrono::Utc::now() - TimeDelta::minutes(5))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            ts: util::utc_millis(util::now_utc() - 5.minutes()),
             request_id: "x".into(),
             client: "c".into(),
             client_ip: None,
@@ -806,7 +806,7 @@ mod tests {
         let rec = record(200, (1, 2));
         store.append(&rec).unwrap();
         // Force the file name to today's local date.
-        let since = Utc::now() - TimeDelta::hours(1);
+        let since = util::now_utc() - 1.hour();
         let back = store.read_since(since);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].request_id, "x");
@@ -821,7 +821,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "umsp-log-race-{}-{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            util::now_utc().as_nanosecond()
         ));
         let store = LogStore::new(&dir);
         let threads = 50;
@@ -838,7 +838,7 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
-        let since = Utc::now() - TimeDelta::hours(1);
+        let since = util::now_utc() - 1.hour();
         assert_eq!(store.read_since(since).len(), threads * per_thread);
         let files = store.files();
         assert_eq!(files.len(), 1);
@@ -856,7 +856,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "umsp-log-writer-{}-{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            util::now_utc().as_nanosecond()
         ));
         let writer = LogWriter::new(&dir);
         let threads = 32;
@@ -873,7 +873,7 @@ mod tests {
         });
         writer.flush();
         assert_eq!(writer.dropped(), 0);
-        let since = Utc::now() - TimeDelta::hours(1);
+        let since = util::now_utc() - 1.hour();
         assert_eq!(writer.store().read_since(since).len(), threads * per_thread);
         let files = writer.store().files();
         assert_eq!(files.len(), 1);
@@ -889,7 +889,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "umsp-log-writer-drop-{}-{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            util::now_utc().as_nanosecond()
         ));
         {
             let writer = LogWriter::new(&dir);
@@ -898,7 +898,7 @@ mod tests {
             }
         }
         let store = LogStore::new(&dir);
-        let since = Utc::now() - TimeDelta::hours(1);
+        let since = util::now_utc() - 1.hour();
         assert_eq!(store.read_since(since).len(), 25);
         std::fs::remove_dir_all(&dir).ok();
     }

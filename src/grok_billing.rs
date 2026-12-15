@@ -8,13 +8,14 @@
 //! The gateway stores only the remaining fraction; request and token counts
 //! from different vendors are not comparable units.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::capacity::UsageWindow;
 use crate::config::Provider;
+use crate::quota::QuotaWindow;
 use crate::sessions::{CLI_TOKEN_AUTH, SessionStore};
 
 /// How long one billing call may take before the health loop gives up on it.
@@ -26,7 +27,7 @@ const DEFAULT_PERIOD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub struct BillingUsage {
     pub remaining_fraction: f64,
     pub used_percent: f64,
-    pub reset_at: Option<DateTime<Utc>>,
+    pub reset_at: Option<Timestamp>,
     pub period_duration: Option<Duration>,
     pub period_type: Option<String>,
 }
@@ -36,21 +37,12 @@ impl BillingUsage {
     /// already ended yields `None`, so a stale response cannot keep a provider
     /// in the usage class until the next poll.
     pub fn into_window(self) -> Option<UsageWindow> {
-        let now_wall = Utc::now();
-        let now = Instant::now();
-        let reset_at = match self.reset_at {
-            Some(reset) => {
-                let delta = reset.signed_duration_since(now_wall).to_std().ok()?;
-                Some(now + delta)
-            }
-            None => None,
-        };
-        Some(UsageWindow {
+        QuotaWindow {
             duration: self.period_duration.unwrap_or(DEFAULT_PERIOD),
-            remaining_fraction: self.remaining_fraction.clamp(0.0, 1.0),
-            reset_at,
-            observed_at: now,
-        })
+            remaining_fraction: self.remaining_fraction,
+            reset_at: self.reset_at,
+        }
+        .into_usage_window()
     }
 }
 
@@ -75,10 +67,8 @@ fn number(value: Option<&Value>) -> Option<f64> {
     value?.as_f64().filter(|value| value.is_finite())
 }
 
-fn timestamp(value: Option<&Value>) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value?.as_str()?)
-        .ok()
-        .map(|value| value.with_timezone(&Utc))
+fn timestamp(value: Option<&Value>) -> Option<Timestamp> {
+    crate::util::parse_rfc3339(value?.as_str()?)
 }
 
 fn product_usage_percent(config: &Value) -> Option<f64> {
@@ -102,7 +92,7 @@ pub fn parse_billing(value: &Value) -> Option<BillingUsage> {
     let end = timestamp(period.and_then(|period| period.get("end")));
     let period_duration = start
         .zip(end)
-        .and_then(|(start, end)| end.signed_duration_since(start).to_std().ok());
+        .and_then(|(start, end)| Duration::try_from(end.duration_since(start)).ok());
     Some(BillingUsage {
         remaining_fraction: (1.0 - used_percent / 100.0).clamp(0.0, 1.0),
         used_percent,

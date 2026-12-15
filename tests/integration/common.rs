@@ -10,6 +10,7 @@ use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use jiff::ToSpan;
 use serde_json::{Value, json};
 
 use umsp::config::{Backend, Client, Config, Model, PROTOCOLS, Provider, ServerConfig};
@@ -935,7 +936,7 @@ pub(crate) async fn wait_until(
     let store = LogStore::new(dir);
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        let records = store.read_since(chrono::Utc::now() - chrono::TimeDelta::minutes(5));
+        let records = store.read_since(umsp::util::now_utc() - 5.minutes());
         if let Some(found) = records.iter().find(|r| pred(r)) {
             return Some(found.clone());
         }
@@ -949,13 +950,13 @@ pub(crate) async fn wait_until(
 pub(crate) async fn wait_records(dir: &Path, want: usize) -> Vec<RequestRecord> {
     let store = LogStore::new(dir);
     for _ in 0..200 {
-        let records = store.read_since(chrono::Utc::now() - chrono::TimeDelta::minutes(5));
+        let records = store.read_since(umsp::util::now_utc() - 5.minutes());
         if records.len() >= want {
             return records;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    store.read_since(chrono::Utc::now() - chrono::TimeDelta::minutes(5))
+    store.read_since(umsp::util::now_utc() - 5.minutes())
 }
 
 // Anthropic Messages

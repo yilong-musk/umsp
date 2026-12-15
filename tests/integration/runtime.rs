@@ -4,6 +4,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
+use jiff::ToSpan;
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -129,8 +130,7 @@ async fn reload_swaps_env_keys_logs_timeout_and_models_atomically() {
     );
 
     state.flush_logs();
-    let rows1_after =
-        LogStore::new(&dir1).read_since(chrono::Utc::now() - chrono::TimeDelta::minutes(5));
+    let rows1_after = LogStore::new(&dir1).read_since(umsp::util::now_utc() - 5.minutes());
     let rows2 = wait_records(&dir2, 1).await;
     assert_eq!(
         rows1_after.len(),

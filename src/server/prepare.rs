@@ -36,7 +36,7 @@ pub(super) async fn auth_middleware(
     let matched = presented.and_then(|key| keys::authenticate(&cfg.clients, &key).cloned());
     match matched {
         Some(client) => {
-            if client.is_expired(chrono::Utc::now()) {
+            if client.is_expired(util::now_utc()) {
                 let request_id = util::new_request_id();
                 plog(
                     "warn",

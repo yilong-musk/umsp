@@ -197,10 +197,7 @@ fn unique_provider_id(cfg: &Config, base: &str) -> String {
             return candidate;
         }
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = util::now_utc().as_nanosecond();
     format!("{base}-{nanos}")
 }
 
@@ -1086,7 +1083,7 @@ fn client_list(path: &Path, json: bool) -> Result<i32> {
             "cannot read client usage",
         ));
     }
-    let now = chrono::Utc::now();
+    let now = util::now_utc();
     let rows: Vec<Value> = cfg
         .clients
         .iter()

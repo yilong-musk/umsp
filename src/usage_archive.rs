@@ -16,7 +16,7 @@
 //! the next day's ledger file; its `hour` therefore predates the file stem.
 //! Queries read one day of slack on both sides, so those rows are found.
 
-use crate::util::{UsageFileLock, atomic_write};
+use crate::util::{self, UsageFileLock, atomic_write};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,7 +24,7 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, Local, SecondsFormat, Timelike, Utc};
+use jiff::{RoundMode, Timestamp, TimestampRound, ToSpan, Unit, civil::Date, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::usage::RequestRecord;
@@ -111,11 +111,14 @@ fn write_state(state_dir: &Path, state: &SourceState) -> io::Result<()> {
     atomic_write(&path, raw.as_bytes(), 0o600)
 }
 
-fn hour_of(ts: &str) -> Option<DateTime<Utc>> {
-    let ts = DateTime::parse_from_rfc3339(ts).ok()?.with_timezone(&Utc);
-    ts.with_minute(0)
-        .and_then(|t| t.with_second(0))
-        .and_then(|t| t.with_nanosecond(0))
+fn hour_of(ts: &str) -> Option<Timestamp> {
+    util::parse_rfc3339(ts)?
+        .round(
+            TimestampRound::new()
+                .smallest(Unit::Hour)
+                .mode(RoundMode::Floor),
+        )
+        .ok()
 }
 
 fn boundary(file: &mut fs::File, offset: u64) -> io::Result<String> {
@@ -197,10 +200,7 @@ fn update_day(
         let Some(hour) = hour else {
             continue;
         };
-        let key = (
-            hour.to_rfc3339_opts(SecondsFormat::Secs, true),
-            record.provider.clone(),
-        );
+        let key = (util::utc_seconds(hour), record.provider.clone());
         let row = buckets.entry(key.clone()).or_insert_with(|| HourRow {
             hour: key.0,
             provider: key.1,
@@ -257,15 +257,15 @@ pub fn refresh(state_dir: &Path) -> io::Result<usize> {
     refresh_locked(state_dir, None).map(|(count, _)| count)
 }
 
-pub(crate) fn prune(state_dir: &Path, cutoff: DateTime<Utc>) -> io::Result<Vec<PathBuf>> {
-    if cutoff > Utc::now() {
+pub(crate) fn prune(state_dir: &Path, cutoff: Timestamp) -> io::Result<Vec<PathBuf>> {
+    if cutoff > util::now_utc() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "prune cutoff cannot be in the future",
         ));
     }
     let _lock = UsageFileLock::acquire(&sources_path(state_dir))?;
-    let cutoff = cutoff.with_timezone(&Local).date_naive();
+    let cutoff = util::local_date(cutoff);
     let (_, candidates) = refresh_locked(state_dir, Some(cutoff))?;
     if candidates.is_empty() {
         return Ok(Vec::new());
@@ -293,10 +293,7 @@ pub(crate) fn prune(state_dir: &Path, cutoff: DateTime<Utc>) -> io::Result<Vec<P
 
 type PruneCandidates = Vec<(PathBuf, SourceMeta)>;
 
-fn refresh_locked(
-    state_dir: &Path,
-    cutoff: Option<chrono::NaiveDate>,
-) -> io::Result<(usize, PruneCandidates)> {
+fn refresh_locked(state_dir: &Path, cutoff: Option<Date>) -> io::Result<(usize, PruneCandidates)> {
     let mut candidates = Vec::new();
     let logs = state_dir.join("logs");
     let dir = archive_dir(state_dir);
@@ -323,12 +320,13 @@ fn refresh_locked(
         else {
             continue;
         };
-        let Ok(date) = chrono::NaiveDate::parse_from_str(&stem, "%Y-%m-%d") else {
+        let Ok(date) = stem.parse::<Date>() else {
             continue;
         };
-        if date.format("%Y-%m-%d").to_string() != stem
+        if stem.len() != 10
+            || date.to_string() != stem
             || !entry.file_type()?.is_file()
-            || cutoff.is_some_and(|cut| date >= cut || date >= Local::now().date_naive())
+            || cutoff.is_some_and(|cut| date >= cut || date >= util::local_date(util::now_utc()))
         {
             continue;
         }
@@ -366,21 +364,17 @@ fn refresh_locked(
 }
 
 /// Read archive rows whose hour falls in `[from, to)`.
-pub fn read_range(state_dir: &Path, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<HourRow> {
+pub fn read_range(state_dir: &Path, from: Timestamp, to: Timestamp) -> Vec<HourRow> {
     try_read_range(state_dir, from, to).unwrap_or_default()
 }
 
 pub(crate) fn try_read_range(
     state_dir: &Path,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: Timestamp,
+    to: Timestamp,
 ) -> io::Result<Vec<HourRow>> {
-    let start = (from.with_timezone(&Local).date_naive() - Duration::days(1))
-        .format("%Y-%m-%d")
-        .to_string();
-    let end = (to.with_timezone(&Local).date_naive() + Duration::days(1))
-        .format("%Y-%m-%d")
-        .to_string();
+    let start = util::local_date(from).saturating_sub(1.day()).to_string();
+    let end = util::local_date(to).saturating_add(1.day()).to_string();
     let mut rows = Vec::new();
     visit_archive(
         state_dir,
@@ -398,7 +392,7 @@ pub(crate) fn try_read_range(
 fn visit_archive(
     state_dir: &Path,
     include: impl Fn(&str) -> bool,
-    mut visit: impl FnMut(DateTime<Utc>, HourRow),
+    mut visit: impl FnMut(Timestamp, HourRow),
 ) -> io::Result<()> {
     for entry in fs::read_dir(archive_dir(state_dir))? {
         let path = entry?.path();
@@ -423,8 +417,8 @@ fn visit_archive(
                 )
             };
             let row: HourRow = serde_json::from_str(&line).map_err(|_| invalid())?;
-            let hour = DateTime::parse_from_rfc3339(&row.hour).map_err(|_| invalid())?;
-            visit(hour.with_timezone(&Utc), row);
+            let hour = util::parse_rfc3339(&row.hour).ok_or_else(invalid)?;
+            visit(hour, row);
         }
     }
     Ok(())
@@ -496,12 +490,12 @@ pub fn totals(rows: &[HourRow]) -> BTreeMap<String, ProviderTotal> {
 }
 
 /// Earliest archived hour, for `--since all` reporting.
-pub fn earliest(state_dir: &Path) -> Option<DateTime<Utc>> {
+pub fn earliest(state_dir: &Path) -> Option<Timestamp> {
     try_earliest(state_dir).unwrap_or_default()
 }
 
-pub(crate) fn try_earliest(state_dir: &Path) -> io::Result<Option<DateTime<Utc>>> {
-    let mut earliest: Option<DateTime<Utc>> = None;
+pub(crate) fn try_earliest(state_dir: &Path) -> io::Result<Option<Timestamp>> {
+    let mut earliest: Option<Timestamp> = None;
     visit_archive(
         state_dir,
         |_| true,
@@ -514,20 +508,18 @@ pub(crate) fn try_earliest(state_dir: &Path) -> io::Result<Option<DateTime<Utc>>
 
 /// Local date key for a UTC hour, used by `--granularity day`.
 pub fn local_date(hour: &str) -> Option<String> {
-    let hour = DateTime::parse_from_rfc3339(hour).ok()?;
-    Some(
-        hour.with_timezone(&Local)
-            .date_naive()
-            .format("%Y-%m-%d")
-            .to_string(),
-    )
+    Some(util::local_date(util::parse_rfc3339(hour)?).to_string())
 }
 
 /// Local-hour label for humans; JSON keeps the UTC hour.
 pub fn local_hour_label(hour: &str) -> String {
-    DateTime::parse_from_rfc3339(hour)
-        .map(|h| h.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|_| hour.to_string())
+    util::parse_rfc3339(hour)
+        .map(|h| {
+            h.to_zoned(TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| hour.to_string())
 }
 
 #[cfg(test)]
@@ -590,7 +582,7 @@ mod tests {
             "2026-12-10",
             &[
                 record("2026-12-10T01:10:00Z", "od", 200, (10, 5)),
-                record("2026-12-10T01:50:00Z", "od", 502, (7, 3)),
+                record("2026-12-10T07:20:00.999+05:30", "od", 502, (7, 3)),
                 RequestRecord {
                     error_code: Some("upstream_stream_error".to_string()),
                     stream: true,
@@ -601,8 +593,8 @@ mod tests {
         assert_eq!(refresh(&dir).unwrap(), 1);
         let rows = read_range(
             &dir,
-            "2026-12-10T00:00:00Z".parse::<DateTime<Utc>>().unwrap(),
-            "2026-12-11T00:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+            "2026-12-10T00:00:00Z".parse::<Timestamp>().unwrap(),
+            "2026-12-11T00:00:00Z".parse::<Timestamp>().unwrap(),
         );
         assert_eq!(rows.len(), 2);
         let od = rows.iter().find(|r| r.provider == "od").unwrap();
@@ -643,8 +635,8 @@ mod tests {
 
         let rows = read_range(
             &dir,
-            "2026-12-10T02:00:00Z".parse::<DateTime<Utc>>().unwrap(),
-            "2026-12-10T04:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+            "2026-12-10T02:00:00Z".parse::<Timestamp>().unwrap(),
+            "2026-12-10T04:00:00Z".parse::<Timestamp>().unwrap(),
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].hour, "2026-12-10T03:00:00Z");
@@ -700,8 +692,8 @@ mod tests {
         refresh(&dir).unwrap();
         let rows = read_range(
             &dir,
-            "2026-12-10T00:00:00Z".parse::<DateTime<Utc>>().unwrap(),
-            "2026-12-11T00:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+            "2026-12-10T00:00:00Z".parse::<Timestamp>().unwrap(),
+            "2026-12-11T00:00:00Z".parse::<Timestamp>().unwrap(),
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].provider, "od");
@@ -723,8 +715,8 @@ mod tests {
         refresh(&dir).unwrap();
         let rows = read_range(
             &dir,
-            "2026-12-10T00:00:00Z".parse::<DateTime<Utc>>().unwrap(),
-            "2026-12-11T00:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+            "2026-12-10T00:00:00Z".parse::<Timestamp>().unwrap(),
+            "2026-12-11T00:00:00Z".parse::<Timestamp>().unwrap(),
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].requests, 1);

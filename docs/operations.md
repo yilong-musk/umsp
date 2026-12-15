@@ -144,6 +144,10 @@ umsp usage history --provider open-design --since 2026-11-01T00:00:00+08:00 --un
   accepts an RFC3339 timestamp, a bare `YYYY-MM-DD` (local midnight), or a duration measured back
   from now (`--until 1d` = up to one day ago). Granularity is `hour`, `day`, or `total` (the
   default).
+- For `--since`, `--until` and `--before`, a bare date starts at local midnight. If the
+  clock jumps forward at midnight, the cutoff is the instant of the jump. For a repeated
+  midnight, specify an RFC3339 timestamp with an explicit offset. Relative durations use
+  elapsed time, so `1d` always means 24 hours.
 - Hour buckets are UTC in `--json` and rendered in local time in the human output; day buckets use
   local dates. `--granularity total` includes configured providers with zero traffic and reports
   each provider's `first_hour` / `last_hour`. Provider ids are the identity: removing a provider
@@ -347,9 +351,6 @@ for local commands.
 - `umsp usage` scans JSONL synchronously; at the million-lines-per-day level it gets slow (measured
   about 0.4 s for 128k lines). Log retention relies on manually/scheduled
   `umsp usage prune --days N`.
-- `cargo deny` has one documented exception: `RUSTSEC-2026-0543` (chrono marked unmaintained, no CVE,
-  no security upgrade); replacing it with jiff/time touches timestamps in the ledger, CLI, and stream
-  parsing, so it is a separate project.
 - The gateway does not terminate TLS or enforce request-rate limits (RPM); put it behind a reverse
   proxy (see [source IP attribution](configuration.md#source-ip-attribution) for the
   `X-Forwarded-For` requirements). Multi-replica/Redis aggregation and a UI are not implemented.

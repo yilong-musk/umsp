@@ -897,7 +897,7 @@ impl EncoderCommon {
         Self {
             model_id: model_id.to_string(),
             response_id: "umsp".into(),
-            created: chrono::Utc::now().timestamp(),
+            created: crate::util::now_utc().as_second(),
             usage: None,
             finish: None,
             tools_seen: 0,

@@ -126,7 +126,7 @@ fn export(store: &LogStore, since: &str, out: &Path, json: bool) -> Result<i32> 
     let value = json!({
         "out": out,
         "records": records.len(),
-        "since": since_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "since": util::utc_seconds(since_dt),
     });
     crate::commands::emit(json, value, || {
         format!("wrote {} record(s) to {}", records.len(), out.display())

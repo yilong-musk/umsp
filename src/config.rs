@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, UmspError};
@@ -332,24 +333,15 @@ pub struct Client {
 impl Client {
     /// Parsed `expires_at`. `None` when unset or malformed (`validate`
     /// reports the malformed case).
-    pub fn expires_at_utc(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.expires_at.as_deref().and_then(parse_expiry)
+    pub fn expires_at_utc(&self) -> Option<Timestamp> {
+        crate::util::parse_rfc3339(self.expires_at.as_deref()?.trim())
     }
 
     /// True once `now` reaches `expires_at`. A malformed value counts as
     /// expired: an unreadable limit must fail closed, not open.
-    pub fn is_expired(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
-        match self.expires_at.as_deref() {
-            None => false,
-            Some(raw) => parse_expiry(raw).is_none_or(|at| now >= at),
-        }
+    pub fn is_expired(&self, now: Timestamp) -> bool {
+        self.expires_at.is_some() && self.expires_at_utc().is_none_or(|at| now >= at)
     }
-}
-
-fn parse_expiry(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(raw.trim())
-        .ok()
-        .map(|dt| dt.with_timezone(&chrono::Utc))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -777,7 +769,7 @@ impl Config {
                 }
             }
             if let Some(raw) = &c.expires_at
-                && parse_expiry(raw).is_none()
+                && c.expires_at_utc().is_none()
             {
                 issues.push(err(
                     "client_expires_at",
@@ -1117,14 +1109,17 @@ mod tests {
     #[test]
     fn client_expiry_parses_validates_and_fails_closed() {
         let mut cfg = base_config();
-        let now = chrono::Utc::now();
+        let now: Timestamp = "2026-03-01T00:00:00Z".parse().unwrap();
         assert!(!cfg.clients[0].is_expired(now), "no expiry = never expires");
 
         cfg.clients[0].expires_at = Some("2999-01-01T00:00:00Z".into());
         assert!(!cfg.clients[0].is_expired(now));
         assert!(cfg.validate().iter().all(|i| i.code != "client_expires_at"));
 
-        cfg.clients[0].expires_at = Some("2020-01-01T00:00:00+08:00".into());
+        cfg.clients[0].expires_at = Some("2026-03-01T08:00:00.001+08:00".into());
+        assert!(!cfg.clients[0].is_expired(now));
+        cfg.clients[0].expires_at = Some("2026-03-01T08:00:00+08:00".into());
+        assert_eq!(cfg.clients[0].expires_at_utc(), Some(now));
         assert!(cfg.clients[0].is_expired(now));
 
         cfg.clients[0].expires_at = Some("tomorrow".into());
