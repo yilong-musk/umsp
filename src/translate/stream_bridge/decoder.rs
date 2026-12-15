@@ -80,7 +80,7 @@ impl StreamDecoder {
             out.push(StreamEvent::Terminal);
             return;
         }
-        let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+        let Ok(mut value) = serde_json::from_str::<Value>(&event.data) else {
             if !event.data.trim().is_empty() || stream::is_error_kind(event.name.as_deref()) {
                 out.push(StreamEvent::Error);
             }
@@ -106,7 +106,7 @@ impl StreamDecoder {
             .or_else(|| value.get("type").and_then(Value::as_str))
             .unwrap_or("");
         match self.from {
-            Proto::Chat => self.decode_chat(&value, out),
+            Proto::Chat => self.decode_chat(&mut value, out),
             Proto::Responses => self.decode_responses(kind, &value, out),
             Proto::Messages => self.decode_messages(kind, &value, out),
             Proto::Pi => self.decode_pi(kind, &value, out),
@@ -117,7 +117,10 @@ impl StreamDecoder {
         match self.from {
             Proto::Messages => {
                 let mut changed = false;
-                if let Some(u) = value.pointer("/message/usage") {
+                if let Some(u) = value
+                    .get("message")
+                    .and_then(|message| message.get("usage"))
+                {
                     self.messages_usage.merge(MessagesUsageFields::parse(u));
                     changed = true;
                 }
@@ -160,32 +163,30 @@ impl StreamDecoder {
         }
     }
 
-    fn decode_chat(&mut self, value: &Value, out: &mut Vec<StreamEvent>) {
-        let Some(choice) = value.pointer("/choices/0").and_then(Value::as_object) else {
+    fn decode_chat(&mut self, value: &mut Value, out: &mut Vec<StreamEvent>) {
+        let choice = match value.get_mut("choices") {
+            Some(Value::Array(choices)) => choices.first_mut(),
+            Some(Value::Object(choices)) => choices.get_mut("0"),
+            _ => None,
+        };
+        let Some(choice) = choice.and_then(Value::as_object_mut) else {
             return;
         };
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             out.push(StreamEvent::Finish(map_finish(reason, false)));
         }
-        let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+        let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) else {
             return;
         };
-        if let Some(text) = delta
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-        {
-            out.push(StreamEvent::TextDelta(text.to_string()));
+        let mut take_text = |key: &str| match delta.get_mut(key) {
+            Some(Value::String(text)) if !text.is_empty() => Some(std::mem::take(text)),
+            _ => None,
+        };
+        if let Some(text) = take_text("content") {
+            out.push(StreamEvent::TextDelta(text));
         }
-        for key in ["reasoning", "reasoning_content"] {
-            if let Some(text) = delta
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-            {
-                out.push(StreamEvent::ThinkingDelta(text.to_string()));
-                break;
-            }
+        if let Some(text) = take_text("reasoning").or_else(|| take_text("reasoning_content")) {
+            out.push(StreamEvent::ThinkingDelta(text));
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
@@ -677,8 +678,8 @@ impl StreamDecoder {
 fn extract_response_id(value: &Value) -> Option<String> {
     value
         .get("id")
-        .or_else(|| value.pointer("/response/id"))
-        .or_else(|| value.pointer("/message/id"))
+        .or_else(|| value.get("response")?.get("id"))
+        .or_else(|| value.get("message")?.get("id"))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_string)

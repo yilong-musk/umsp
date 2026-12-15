@@ -93,7 +93,7 @@ pub(super) fn parse_request(
 }
 
 pub(super) fn emit_request(
-    canon: &CanonRequest,
+    canon: CanonRequest,
     obj: &mut Map<String, Value>,
     notes: &mut Vec<String>,
 ) {
@@ -131,17 +131,21 @@ pub(super) fn emit_request(
     if let Some(choice) = &canon.tool_choice {
         obj.insert("tool_choice".into(), chat_tool_choice(choice));
     }
-    let mut messages = Vec::new();
+    let mut messages =
+        Vec::with_capacity(canon.turns.len() + usize::from(!canon.system.is_empty()));
     if !canon.system.is_empty() {
-        messages.push(json!({"role": "system", "content": canon.system.join("\n\n")}));
+        let mut message = json!({"role": "system"});
+        message["content"] = Value::String(canon.system.join("\n\n"));
+        messages.push(message);
     }
-    for turn in &canon.turns {
+    for turn in canon.turns {
         match turn {
-            Turn::User { parts } => messages.push(json!({
-                "role": "user",
-                "content": chat_content(parts),
-            })),
-            Turn::Assistant { parts, calls } => {
+            Turn::User { parts } => {
+                let mut message = json!({"role": "user"});
+                message["content"] = chat_content(parts);
+                messages.push(message);
+            }
+            Turn::Assistant { mut parts, calls } => {
                 if parts.iter().any(|part| matches!(part, Part::ImageUrl(_))) {
                     notes.push("dropped_assistant_image".into());
                 }
@@ -164,9 +168,10 @@ pub(super) fn emit_request(
                     .join("\n");
                 let mut message = Map::new();
                 message.insert("role".into(), json!("assistant"));
-                message.insert("content".into(), chat_assistant_content(parts));
+                parts.retain(|part| matches!(part, Part::Text(_)));
+                message.insert("content".into(), chat_content(parts));
                 if !reasoning.is_empty() {
-                    message.insert("reasoning_content".into(), json!(reasoning));
+                    message.insert("reasoning_content".into(), Value::String(reasoning));
                 }
                 if !calls.is_empty() {
                     message.insert(
@@ -186,20 +191,19 @@ pub(super) fn emit_request(
                 if !images.is_empty() {
                     notes.push("dropped_tool_result_image".into());
                 }
-                let content = if *is_error {
+                let content = if is_error {
                     if output.is_empty() {
                         "error".to_string()
                     } else {
                         format!("error: {output}")
                     }
                 } else {
-                    output.clone()
+                    output
                 };
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": id,
-                    "content": content,
-                }));
+                let mut message = json!({"role": "tool"});
+                message["tool_call_id"] = Value::String(id);
+                message["content"] = Value::String(content);
+                messages.push(message);
             }
         }
     }
@@ -425,26 +429,6 @@ fn chat_response_format(format: &Value) -> Value {
     }
 }
 
-fn chat_assistant_content(parts: &[Part]) -> Value {
-    let texts: Vec<&str> = parts
-        .iter()
-        .filter_map(|part| match part {
-            Part::Text(text) => Some(text.as_str()),
-            Part::ImageUrl(_) | Part::Thinking { .. } => None,
-        })
-        .collect();
-    match texts.as_slice() {
-        [] => json!(""),
-        [text] => json!(text),
-        _ => Value::Array(
-            texts
-                .iter()
-                .map(|text| json!({"type": "text", "text": text}))
-                .collect(),
-        ),
-    }
-}
-
 fn chat_tool(tool: &ToolDef) -> Value {
     let mut function = Map::new();
     function.insert("name".into(), json!(tool.name));
@@ -467,11 +451,9 @@ fn chat_tool_choice(choice: &ToolChoice) -> Value {
     }
 }
 
-fn chat_content(parts: &[Part]) -> Value {
-    if parts.len() == 1
-        && let Part::Text(text) = &parts[0]
-    {
-        return json!(text);
+fn chat_content(mut parts: Vec<Part>) -> Value {
+    if let [Part::Text(text)] = parts.as_mut_slice() {
+        return Value::String(std::mem::take(text));
     }
     if parts.is_empty() {
         return json!("");

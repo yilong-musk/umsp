@@ -50,6 +50,7 @@ pub struct StreamBridge {
     framer: EventFramer,
     decoder: StreamDecoder,
     encoder: StreamEncoder,
+    events: Vec<StreamEvent>,
 }
 
 impl StreamBridge {
@@ -65,6 +66,7 @@ impl StreamBridge {
             framer: EventFramer::new(MAX_EVENT_BYTES),
             decoder: StreamDecoder::new(from),
             encoder: StreamEncoder::new(from, to, model_id, emit_event_lines),
+            events: Vec::new(),
         })
     }
 
@@ -75,15 +77,14 @@ impl StreamBridge {
             return false;
         }
         let before = out.len();
-        let mut events = Vec::new();
+        let events = &mut self.events;
         let decoder = &mut self.decoder;
         let encoder = &mut self.encoder;
         let framed = self.framer.push(chunk, |sse| {
             if encoder.done() {
                 return;
             }
-            events.clear();
-            decoder.decode(sse, &mut events);
+            decoder.decode(sse, events);
             for event in events.drain(..) {
                 encoder.encode(event, out);
                 if encoder.done() {
@@ -91,6 +92,10 @@ impl StreamBridge {
                 }
             }
         });
+        if encoder.done() {
+            // Release the final tool batch before a downstream write can stall.
+            *events = Vec::new();
+        }
         if framed.is_err() {
             let bytes = self.error_event("upstream sent an oversized stream event");
             out.extend_from_slice(&bytes);
@@ -107,7 +112,7 @@ impl StreamBridge {
         if self.encoder.done() {
             return;
         }
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.events);
         let decoder = &mut self.decoder;
         let encoder = &mut self.encoder;
         let framed = self.framer.finish(|sse| {

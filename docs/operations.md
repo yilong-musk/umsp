@@ -20,6 +20,11 @@ Authentication accepts the Bearer scheme in the `Authorization` header, or the `
 (both values are the same client key); client keys are stored only as `sha256:<hex>` + prefix,
 comparison is constant-time, and plaintext never appears in logs.
 
+UMSP requests `TCP_NODELAY` on each accepted client connection. This lets the gateway send
+small SSE frames promptly when a client delays acknowledgments, at the cost of potentially
+sending more small packets. The gateway continues with the socket defaults if the option
+fails. This setting leaves connections to upstream providers unchanged.
+
 ### Prometheus `/metrics`
 
 ```bash
@@ -346,6 +351,61 @@ Now a single line is one `write_all` plus an in-process mutex. See
 
 ---
 
+## Gateway request benchmark
+
+The phase 6C comparison used a local Chat mock with `--nodelay`, synthetic credentials and
+eight persistent HTTP/1.1 connections over loopback. Each client sent 16 warmup requests
+followed by 1,000 timed JSON requests or 125 timed SSE requests per case. Requests carried
+63 alternating messages (about 65 KiB). The mock returned a short JSON reply or 128 text
+deltas without artificial delays. Chat used the native protocol. Messages required translation
+in both directions.
+
+Each of three paired rounds started fresh gateway processes and alternated build order.
+Both the gateway and mock used four Tokio workers. Temporary ledgers used memory-backed
+storage. The comparison checked HTTP status, response content, output token counts, event
+order and identical response bytes across clients, builds and rounds.
+
+TTFT covered the interval from sending the request to parsing the first nonempty text delta.
+Total time included reading the full reply. Peak RSS came from the gateway process's Linux
+`VmHWM`, including startup and warmup.
+
+The following medians of per-round measurements came from an Intel Core i5-12400 running
+Linux x86-64 under WSL2 with Rust 1.94.1. The candidate included the listener and translation
+changes, before the final adjustment to release scratch space at stream termination. All
+108,000 timed requests returned HTTP 200 and matched the expected responses.
+
+| Client / format | Build | Requests/s | TTFT p50 / p95 / p99 (ms) | Total p50 / p95 / p99 (ms) | Peak RSS (KiB) |
+|---|---|---:|---:|---:|---:|
+| Chat JSON | `ad51ef7` | 1,514 | — | 1.64 / 17.99 / 89.76 | 21,580 |
+| Chat JSON | Candidate | 1,843 | — | 1.85 / 7.32 / 60.27 | 21,904 |
+| Messages JSON | `ad51ef7` | 3,366 | — | 1.91 / 4.90 / 8.23 | 19,380 |
+| Messages JSON | Candidate | 1,830 | — | 1.96 / 4.74 / 75.27 | 21,896 |
+| Chat SSE | `ad51ef7` | 186 | 2.50 / 47.81 / 48.18 | 44.07 / 48.22 / 52.05 | 14,048 |
+| Chat SSE | Candidate | 1,741 | 1.76 / 3.26 / 4.33 | 4.25 / 6.89 / 8.66 | 15,692 |
+| Messages SSE | `ad51ef7` | 202 | 2.34 / 44.79 / 48.07 | 44.04 / 48.27 / 51.65 | 13,820 |
+| Messages SSE | Candidate | 1,652 | 1.98 / 4.00 / 5.48 | 4.54 / 7.49 / 9.42 | 16,116 |
+
+The large SSE difference depends on socket behavior. In a separate single-connection control
+with 20 timed Chat streams, enabling only the listener's `TCP_NODELAY` on the candidate lowered
+median completion time from 44.45 to 2.49 ms. Real upstream token delays can dominate this effect.
+Peak RSS increased for all four cases. Concurrent builds caused host stalls during the JSON
+tests. Messages JSON throughput fell and p99 rose in this run, but the direction changed across
+repeats.
+
+A separate JSON check ran on the same host after competing builds finished. Each of eight
+clients sent 500 timed requests per case in each of three paired rounds. All 48,000 timed
+requests passed the same checks. The table shows medians across those rounds.
+
+| Client | Build | Requests/s | Total p50 / p95 / p99 (ms) | Peak RSS (KiB) |
+|---|---|---:|---:|---:|
+| Chat | `ad51ef7` | 5,713 | 1.291 / 2.167 / 2.950 | 16,944 |
+| Chat | Candidate | 5,914 | 1.255 / 2.014 / 2.622 | 17,080 |
+| Messages | `ad51ef7` | 5,150 | 1.435 / 2.289 / 2.984 | 16,812 |
+| Messages | Candidate | 5,507 | 1.335 / 2.130 / 2.801 | 16,472 |
+
+The Messages JSON slowdown did not recur in this shorter run. The variation across runs
+limits what these measurements can predict for other workloads.
+
 ## Usage query benchmark
 
 The table shows medians from three runs on an Intel Core i5-12400 under Linux x86-64
@@ -357,28 +417,10 @@ The table shows medians from three runs on an Intel Core i5-12400 under Linux x8
 | `usage summary --json` | 1,002,112 KiB | 6,272 KiB | 99.4% | 1.66 s / 0.89 s |
 | `usage by-client --json` | 1,002,240 KiB | 6,144 KiB | 99.4% | 2.86 s / 0.80 s |
 
-To reproduce on Linux, run these commands from the repository root with Python 3 and GNU time
-at `/usr/bin/time`. The first comparison uses 10,000 rows. For the million-row run, allow
-350 MiB for the temporary ledger and at least 1 GiB of free memory for the baseline query.
-
-```bash
-(
-  set -eu
-  base=$(mktemp -d)
-  trap 'rm -rf "$base"' EXIT
-  git archive 4f69e58 | tar -x -C "$base"
-  cargo build --release --locked --manifest-path "$base/Cargo.toml" --target-dir "$base/target"
-  cargo build --release --locked --target-dir target
-  python3 scripts/bench-usage.py "$base/target/release/umsp" target/release/umsp
-  for run in 1 2 3; do
-    python3 scripts/bench-usage.py "$base/target/release/umsp" target/release/umsp --rows 1000000
-  done
-)
-```
-
-The script runs both binaries against the same temporary JSONL file. It checks the request
-and client counts, then compares the JSON responses after removing only `until`. Both queries
-matched at both sizes. Timings exclude data generation and depend on the host and file cache.
+The phase 6A comparison used GNU time to measure each binary against the same temporary
+JSONL file. Request and client counts matched at both 10,000 and 1,000,000 rows. Both queries
+returned equivalent JSON after excluding the dynamic `until` timestamp. Timings excluded data
+generation and depended on the host and file cache.
 
 ## Build verification
 
