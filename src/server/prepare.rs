@@ -10,7 +10,6 @@ use serde_json::Value;
 
 use crate::config::{Client, Config, Model};
 use crate::keys;
-use crate::registry;
 use crate::usage::RequestRecord;
 use crate::util;
 
@@ -167,6 +166,8 @@ pub(super) fn auth_error(
 
 /// Everything a protocol handler needs after auth, body parsing and routing.
 pub(super) struct Prepared {
+    pub(super) input_lease: super::buffer::Lease,
+    pub(super) charge: Option<super::accounting::BudgetCharge>,
     pub(super) cfg: Arc<Config>,
     pub(super) client: Client,
     /// Effective source IP resolved by the auth layer (ledger attribution only).
@@ -267,9 +268,43 @@ pub(super) async fn prepare_request(
         }
     }
 
-    let bytes = match axum::body::to_bytes(body, max_body).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
+    use super::buffer::{ReadError, collect};
+    let read = collect(
+        body.into_data_stream(),
+        max_body,
+        cfg.server.max_buffered_bytes,
+    );
+    let timeout = std::time::Duration::from_secs(cfg.server.body_read_timeout_s);
+    let (bytes, input_lease) = match tokio::time::timeout(timeout, read).await {
+        Ok(Ok(body)) => body,
+        Err(_) => {
+            return Err(reject(
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "",
+                0,
+                "request body read timed out".into(),
+            ));
+        }
+        Ok(Err(ReadError::TooLarge)) => {
+            return Err(reject(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+                "",
+                0,
+                "request body exceeds byte limit".into(),
+            ));
+        }
+        Ok(Err(ReadError::Capacity)) => {
+            return Err(reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "buffer_capacity",
+                "",
+                0,
+                "gateway buffer capacity exceeded".into(),
+            ));
+        }
+        Ok(Err(ReadError::Read(err))) => {
             let (status, code) = body_read_failure(&err.to_string());
             return Err(reject(status, code, "", 0, err.to_string()));
         }
@@ -289,6 +324,7 @@ pub(super) async fn prepare_request(
         }
     };
 
+    drop(bytes);
     let requested_model = payload
         .get("model")
         .and_then(Value::as_str)
@@ -324,8 +360,7 @@ pub(super) async fn prepare_request(
         ));
     }
 
-    let models = state.models();
-    let Some(model) = registry::resolve_models(&models, &requested_model).cloned() else {
+    let Some(model) = state.runtime().resolve(&requested_model).cloned() else {
         return Err(reject(
             StatusCode::NOT_FOUND,
             "model_not_found",
@@ -363,6 +398,7 @@ pub(super) async fn prepare_request(
 
     // Token budget: reserve the output the call may produce. Only model-call routes
     // carry a slot (count_tokens is free and never reserves).
+    let mut charge = None;
     if let (Some(budget), Some(slot)) = (client.budget_tokens, budget_slot) {
         let Some(amount) = apply_output_cap(protocol, &mut payload, model.max_completion_tokens)
         else {
@@ -374,8 +410,19 @@ pub(super) async fn prepare_request(
                 "specify positive integer output limits and a valid choice count".into(),
             ));
         };
-        match state
-            .budgets()
+        let rt = state.runtime();
+        charge = Some(rt.budgets.reserve(slot.clone()).ok_or_else(|| {
+            reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "budget_unavailable",
+                &requested_model,
+                bytes_in,
+                "token usage writer is busy".into(),
+            )
+        })?);
+        match rt
+            .budgets
+            .store
             .try_reserve(&client.name, budget, amount, &request_id)
         {
             Ok(reservation) => slot.fill(reservation),
@@ -401,6 +448,8 @@ pub(super) async fn prepare_request(
     }
 
     Ok(Prepared {
+        input_lease,
+        charge,
         cfg,
         client,
         client_ip: req_ip,

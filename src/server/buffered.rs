@@ -63,7 +63,7 @@ impl NonStreamCall {
 /// translates the successful body back into the client's protocol.
 pub(super) async fn proxy_non_stream(
     state: AppState,
-    prepared: Prepared,
+    mut prepared: Prepared,
     request_quirks: Vec<String>,
     call: NonStreamCall,
 ) -> Response {
@@ -74,8 +74,9 @@ pub(super) async fn proxy_non_stream(
     if let Some(quirk) = call.quirk() {
         request_quirks.push(quirk.to_string());
     }
-    let mut guard = RequestGuard::new(&state, &prepared, protocol, false, &request_quirks);
+    let mut guard = RequestGuard::new(&state, &mut prepared, protocol, false, &request_quirks);
     let Prepared {
+        input_lease: _input_lease,
         cfg,
         client,
         request_id,
@@ -161,6 +162,10 @@ pub(super) async fn proxy_non_stream(
                         note_circuit_result(state, &target, outcome.status, probe_gen);
                         AttemptResult::Response(outcome)
                     }
+                    Err(
+                        err @ (super::client::ProxyError::Capacity
+                        | super::client::ProxyError::ResponseTooLarge),
+                    ) => AttemptResult::Error(err),
                     Err(err) => {
                         state.note_health(
                             &target.provider.id,
@@ -177,7 +182,7 @@ pub(super) async fn proxy_non_stream(
     )
     .await;
     let Some((result, target, _inflight)) = last else {
-        return guard.reject_plan(exhausted);
+        return guard.reject_plan(exhausted).await;
     };
     let record = guard.record_mut();
     match result {
@@ -186,7 +191,7 @@ pub(super) async fn proxy_non_stream(
                 record.status = StatusCode::BAD_GATEWAY.as_u16();
                 record.upstream_status = Some(outcome.upstream_status);
                 record.error_code = Some("translation_failed".to_string());
-                guard.commit();
+                guard.commit().await;
                 return protocol_gateway_error(
                     protocol,
                     StatusCode::BAD_GATEWAY,
@@ -214,7 +219,7 @@ pub(super) async fn proxy_non_stream(
             if outcome.status >= 400 {
                 record.error_code = Some(format!("upstream_{}", outcome.status));
             }
-            guard.commit();
+            guard.commit().await;
 
             if let Some(key) = conversation.as_deref().filter(|_| outcome.status < 400) {
                 crate::reasoning::remember_carry_from_response(
@@ -235,7 +240,7 @@ pub(super) async fn proxy_non_stream(
             }
             builder
                 .header("x-umsp-request-id", &request_id)
-                .body(Body::from(outcome.body))
+                .body(Body::from(outcome.lease.into_bytes(outcome.body)))
                 .unwrap_or_else(|_| {
                     gateway_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -249,7 +254,7 @@ pub(super) async fn proxy_non_stream(
             let (status, code, message) = (err.status(), err.code(), err.client_message());
             record.status = status.as_u16();
             record.error_code = Some(code.to_string());
-            guard.commit();
+            guard.commit().await;
             plog(
                 "warn",
                 "upstream_error",
@@ -263,7 +268,7 @@ pub(super) async fn proxy_non_stream(
         AttemptResult::CircuitOpen { reason } => {
             record.status = StatusCode::SERVICE_UNAVAILABLE.as_u16();
             record.error_code = Some("provider_circuit_open".to_string());
-            guard.commit();
+            guard.commit().await;
             plog(
                 "warn",
                 "circuit_open_reject",
@@ -277,7 +282,7 @@ pub(super) async fn proxy_non_stream(
         AttemptResult::Untranslatable { message } => {
             record.status = StatusCode::BAD_REQUEST.as_u16();
             record.error_code = Some("translation_failed".to_string());
-            guard.commit();
+            guard.commit().await;
             protocol_gateway_error(
                 protocol,
                 StatusCode::BAD_REQUEST,

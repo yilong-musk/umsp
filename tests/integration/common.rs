@@ -54,6 +54,7 @@ pub(crate) fn config(dir: &Path, upstream_url: String, max_body: usize) -> Confi
             state_dir: dir.display().to_string(),
             responses_emit_event_lines: true,
             log_retention_days: 30,
+            ..ServerConfig::default()
         },
         providers: vec![Provider {
             id: "od".into(),

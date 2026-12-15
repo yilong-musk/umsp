@@ -118,7 +118,11 @@ configuration intact. A PID file left by a crashed server is unlocked and is nev
 ```toml
 [server]
 listen = "127.0.0.1:3460"          # loopback only; doctor warns on non-loopback
-max_body_bytes = 52428800          # 50 MiB; 413 if exceeded
+max_body_bytes = 52428800          # 50 MiB per request
+max_response_bytes = 16777216      # 16 MiB per buffered upstream response
+max_buffered_bytes = 134217728     # 128 MiB shared payload budget
+body_read_timeout_s = 60           # maximum time to receive the request body
+stream_write_timeout_s = 30        # maximum wait to enqueue a stream chunk
 request_timeout_s = 600            # total duration for non-streaming
 stream_idle_timeout_s = 300        # streaming: max gap between two upstream data chunks
 stream_header_timeout_s = 300      # streaming: max wait for upstream response headers (OD)
@@ -248,6 +252,28 @@ Conventions:
 - `/v1/models` shows exactly one entry per logical model, with no provider / upstream fields; view
   aliases with `umsp model list --aliases`.
 
+## Request and response limits
+
+All byte and time limits must be positive. The gateway returns HTTP 408 for an upload that
+exceeds `body_read_timeout_s` and HTTP 413 for a request over `max_body_bytes`. It checks
+the cumulative bytes even when the sender omits `Content-Length`.
+
+`max_response_bytes` covers buffered inference, buffered Pi streams, error bodies and catalog
+downloads. An oversized successful inference response returns HTTP 502 with
+`upstream_response_too_large`. The gateway preserves an upstream error status when it discards
+an oversized error body.
+
+`max_buffered_bytes` limits the total payload bytes held for requests, buffered responses
+and queued stream data across the process. Allow extra memory for parsed JSON, translations,
+protocol state, HTTP buffers and caches. Capacity exhaustion before response headers returns
+HTTP 503 with `buffer_capacity`. A local buffer limit does not trigger a second inference call.
+
+An active stream ends if the gateway cannot queue a chunk within `stream_write_timeout_s`
+or reserve its bytes. The ledger records `downstream_write_timeout` or `buffer_capacity`.
+Final stream frames have a maximum wait of five seconds. The upstream idle deadline is separate.
+
+---
+
 ## Source IP attribution
 
 Requests are not restricted by source IP. The effective client IP is resolved
@@ -349,6 +375,11 @@ umsp client update hermes --no-budget               # lift it (forgets consumpti
   Messages uses `max_tokens`, and Pi uses `options.maxTokens`. The configured model limit
   supplies the default and caps larger requests. If the model limit is unknown, supply an
   explicit limit. Invalid or missing limits return `400 output_limit_required`.
+- Each budgeted call reserves one of 1,024 writer slots before contacting the provider.
+  When all slots are taken, new budgeted calls receive `503 budget_unavailable`. A dedicated
+  writer batches pending charges under the usage file lock. Buffered calls wait for the
+  write result before returning. Streams wait before closing. Disconnects leave queued charges
+  with the writer. A failed write logs `budget_persist_failed`.
 - A missing usage file starts a new budget history. An unreadable or invalid file or a failed
   write blocks budgeted calls with `503 budget_unavailable`. Restore access and send SIGHUP
   before restarting. The running process retains pending charges in memory and retries them on

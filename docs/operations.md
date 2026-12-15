@@ -46,8 +46,8 @@ Accounting rules (aligned with `umsp usage`):
   streaming); the sum of `requests_total` series == number of ledger lines.
 - When failover succeeds, the skipped backend's failure is not recorded as another request, only in
   `upstream_errors_total`; therefore `upstream_errors_total` can exceed `requests_total`.
-- Low-cardinality labels: no `request_id`, client name, or key; `model` is the logical model id
-  (without provider prefix); upstream model names appear only in the ledger and runtime logs.
+- The `model` label uses the canonical logical model ID. Missing and unrecognized names share
+  `unknown`. Request IDs, client names, keys and upstream model names stay out of metrics.
 - `prompt_tokens` is the **full input** on every protocol. Anthropic reports `input_tokens`
   without the cached parts, so the gateway adds `cache_read_input_tokens` and
   `cache_creation_input_tokens` into `prompt_tokens` while keeping them as the `cached` and
@@ -149,9 +149,11 @@ umsp usage history --provider open-design --since 2026-11-01T00:00:00+08:00 --un
   each provider's `first_hour` / `last_hour`. Provider ids are the identity: removing a provider
   keeps its archive, and re-adding the same id continues that history (use a new id for a fresh
   bucket).
-- The archive is built from the ledger; only ledger days that still exist are backfilled on first
-  run, and it grows forward from then on. It is derived data: deleting `usage/hourly/` rebuilds the
-  days the ledger still covers.
+- Refresh resumes from the last complete record in an append-only ledger. The checkpoint in
+  `.sources.json` binds each offset to its ledger and published archive file. A replacement,
+  truncation or mismatched archive causes a full rebuild. An unfinished last record waits for
+  the next refresh and blocks pruning. Keep the hourly archive backed up because a rebuild
+  can recover only days still present in the ledger.
 
 - In `summary`, `requests` / `by_status` / `by_protocol` / `by_model` / `by_client` / `by_provider`
   all aggregate the same set of records, and the sum of buckets always equals `requests` (unit test

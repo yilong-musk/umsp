@@ -58,6 +58,7 @@ impl AttemptResult {
                 upstream::status_is_retryable(outcome.status)
             }
             AttemptResult::Stream(stream) => upstream::status_is_retryable(stream.status),
+            AttemptResult::Error(ProxyError::Capacity | ProxyError::ResponseTooLarge) => false,
             AttemptResult::Error(_)
             | AttemptResult::CircuitOpen { .. }
             | AttemptResult::Untranslatable { .. } => true,
@@ -814,7 +815,20 @@ where
                         protocol_name,
                         &target.model.id,
                     ) {
-                        Ok(body) => outcome.body = body,
+                        Ok(body) => {
+                            let cfg = ctx.state.cfg();
+                            if body.len() > cfg.server.max_response_bytes {
+                                result = AttemptResult::Error(ProxyError::ResponseTooLarge);
+                            } else if outcome
+                                .lease
+                                .cover(body.len(), cfg.server.max_buffered_bytes)
+                                .is_err()
+                            {
+                                result = AttemptResult::Error(ProxyError::Capacity);
+                            } else {
+                                outcome.body = body;
+                            }
+                        }
                         Err(message) => {
                             cursor.skip_backend(&target.provider.id, &target.upstream);
                             previous_reason = Some("translation_failed".to_string());

@@ -295,6 +295,7 @@ pub fn run_call(path: &Path, args: CallArgs, json: bool) -> Result<i32> {
         Err(ProxyError::Auth(msg)) => Err(UmspError::upstream("upstream_auth_failed", msg)),
         Err(ProxyError::Timeout(msg)) => Err(UmspError::network(msg)),
         Err(ProxyError::Network(msg)) => Err(UmspError::network(msg)),
+        Err(err) => Err(UmspError::upstream(err.code(), err.client_message())),
     }
 }
 

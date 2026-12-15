@@ -58,9 +58,16 @@ async fn metrics_need_no_key_and_match_the_ledger() {
 
     let response = app.clone().oneshot(chat_request("normal")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let records = wait_records(&dir, 1).await;
-
+    for model in ["unlisted-a", "unlisted-b"] {
+        let denied = app.clone().oneshot(chat_model(model, false)).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    }
+    let records = wait_records(&dir, 3).await;
     let text = metrics_text(app).await;
+    assert!(!text.contains("unlisted-"));
+    assert!(
+        text.contains("model=\"unknown\",protocol=\"chat\",status=\"404\",stream=\"false\"} 2")
+    );
     assert!(text.contains(
         "umsp_requests_total{provider=\"od\",model=\"upstream-model\",protocol=\"chat\",status=\"200\",stream=\"false\"} 1"
     ));
@@ -82,7 +89,7 @@ async fn metrics_need_no_key_and_match_the_ledger() {
         counter_sum(&text, "umsp_requests_total"),
         records.len() as u64
     );
-    assert_eq!(records.len(), 1);
+    assert_eq!(records.len(), 3);
 }
 
 #[tokio::test]
@@ -482,7 +489,8 @@ async fn grok_billing_reads_the_weekly_pool_and_user_id() {
         "2099-01-01T00:00:00Z",
     )
     .unwrap();
-    let store = umsp::sessions::SessionStore::new(sessions_dir, reqwest::Client::new());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let store = umsp::sessions::SessionStore::new(sessions_dir, http.clone());
     let provider = Provider {
         id: "grok".into(),
         vendor: Some("grok".into()),
@@ -497,7 +505,7 @@ async fn grok_billing_reads_the_weekly_pool_and_user_id() {
     };
 
     let (usage, user_id) =
-        umsp::grok_billing::fetch_usage(&reqwest::Client::new(), &store, &provider, "1.0.46", None)
+        umsp::grok_billing::fetch_usage(&http, &store, &provider, "1.0.46", None)
             .await
             .unwrap();
     assert!((usage.remaining_fraction - 0.56).abs() < 1e-9);

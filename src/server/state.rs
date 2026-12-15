@@ -16,6 +16,7 @@ use crate::upstream;
 use crate::usage::{LogStore, LogWriter, RequestRecord};
 use crate::util;
 
+use super::accounting::BudgetWriter;
 use super::background::CATALOG_INTERVAL;
 use super::client::Upstream;
 use super::failover::AttemptTarget;
@@ -48,13 +49,33 @@ pub(super) struct Runtime {
     pub(super) env: Arc<EnvFile>,
     pub(super) http: reqwest::Client,
     pub(super) logs: LogWriter,
-    budgets: Arc<crate::limits::BudgetStore>,
+    pub(super) budgets: Arc<BudgetWriter>,
     providers: Arc<ProviderState>,
     pub(super) conversation_namespace: String,
     /// Last successful upstream model list, keyed by provider id.
     pub(super) catalog: Arc<HashMap<String, Vec<crate::catalog::ListedModel>>>,
     /// Precomputed logical models (`catalog::merge` over `cfg` + `catalog`).
     pub(super) models: Arc<Vec<Model>>,
+    model_index: Arc<HashMap<String, usize>>,
+}
+
+impl Runtime {
+    pub(super) fn resolve(&self, requested: &str) -> Option<&Model> {
+        self.model_index.get(requested).map(|&i| &self.models[i])
+    }
+}
+
+fn index_models(models: &[Model]) -> Arc<HashMap<String, usize>> {
+    let mut index = HashMap::new();
+    for (i, model) in models.iter().enumerate() {
+        index.entry(model.id.clone()).or_insert(i);
+    }
+    for (i, model) in models.iter().enumerate() {
+        for alias in &model.aliases {
+            index.entry(alias.clone()).or_insert(i);
+        }
+    }
+    Arc::new(index)
 }
 
 fn compute_models(
@@ -133,10 +154,11 @@ impl AppState {
             env: Arc::new(env),
             http,
             logs,
-            budgets: Arc::new(crate::limits::BudgetStore::load(&state_dir)),
+            budgets: BudgetWriter::new(&state_dir)?,
             providers: Arc::default(),
             conversation_namespace: util::new_request_id(),
             catalog,
+            model_index: index_models(&models),
             models,
         });
         Ok(Self {
@@ -155,55 +177,6 @@ impl AppState {
 
     pub(super) fn concurrency(&self) -> &Arc<crate::limits::ConcurrencyLimiter> {
         &self.inner.concurrency
-    }
-
-    pub(super) fn budgets(&self) -> Arc<crate::limits::BudgetStore> {
-        Arc::clone(&self.runtime().budgets)
-    }
-
-    /// Charge a finished call to its client's token budget. Only clients
-    /// with a budget are tracked, and `count_tokens` is free.
-    ///
-    /// A call that reached the upstream but whose usage is missing or
-    /// incomplete — the client disconnected, or a successful upstream
-    /// reported none — is charged at least what it reserved: the upstream
-    /// has usually billed it, and otherwise disconnecting just before the
-    /// final usage frame would make every call free.
-    fn charge_budget(&self, record: &RequestRecord) {
-        if record.quirks.iter().any(|q| q == "count_tokens") {
-            return;
-        }
-        let budgets = self.budgets();
-        let held = budgets.settle(&record.request_id);
-        let budgeted = self
-            .cfg()
-            .client(&record.client)
-            .is_some_and(|c| c.budget_tokens.is_some());
-        if !budgeted {
-            return;
-        }
-        let reported = record.total_tokens();
-        let reached_upstream = !record.provider.is_empty();
-        let usage_unreliable = record.client_disconnected
-            || (reported == 0 && record.upstream_status.is_some_and(|s| s < 400));
-        let tokens = if reached_upstream && usage_unreliable {
-            reported.max(held)
-        } else {
-            reported
-        };
-        if tokens == 0 {
-            return;
-        }
-        if budgets.charge(&record.client, tokens).is_err() {
-            plog(
-                "error",
-                "budget_persist_failed",
-                &record.request_id,
-                Some(&record.client),
-                Some(&record.provider),
-                None,
-            );
-        }
     }
 
     pub(super) fn snapshot(&self) -> Self {
@@ -397,21 +370,27 @@ impl AppState {
         Arc::clone(&self.runtime().catalog)
     }
 
-    pub(super) fn note_catalog(&self, provider: &str, models: Vec<crate::catalog::ListedModel>) {
+    pub(super) fn publish_catalog(
+        &self,
+        updates: HashMap<String, Vec<crate::catalog::ListedModel>>,
+    ) -> bool {
+        let source = self.runtime();
+        let mut catalog = (*source.catalog).clone();
+        catalog.extend(updates);
+        let models = Arc::new(compute_models(&source.cfg, &catalog));
+        let next = Arc::new(Runtime {
+            model_index: index_models(&models),
+            models,
+            catalog: Arc::new(catalog),
+            ..(*source).clone()
+        });
+        let _reload = self.inner.reload.lock().expect("reload lock poisoned");
         let mut guard = self.inner.runtime.write().expect("runtime lock poisoned");
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|rt| !Arc::ptr_eq(&rt.cfg, &guard.cfg))
-        {
-            return;
+        if !Arc::ptr_eq(&guard, &source) {
+            return false;
         }
-        let mut next = (**guard).clone();
-        let mut catalog = (*next.catalog).clone();
-        catalog.insert(provider.to_string(), models);
-        next.models = Arc::new(compute_models(&next.cfg, &catalog));
-        next.catalog = Arc::new(catalog);
-        *guard = Arc::new(next);
+        *guard = next;
+        true
     }
 
     pub(super) fn catalog_due(&self) -> bool {
@@ -452,7 +431,11 @@ impl AppState {
 
     /// Block until every queued ledger row has been written to disk.
     pub fn flush_logs(&self) {
-        self.runtime().logs.flush();
+        let rt = self.runtime();
+        rt.logs.flush();
+        if rt.budgets.store.flush().is_err() {
+            plog("error", "budget_flush_failed", "-", None, None, None);
+        }
     }
 
     pub fn metrics(&self) -> &Metrics {
@@ -478,9 +461,12 @@ impl AppState {
     /// Single exit point for a finished request: one ledger row *and* one
     /// metrics observation, so `/metrics` and `umsp usage` cannot diverge.
     pub fn finish_request(&self, record: &RequestRecord) {
-        self.charge_budget(record);
-        self.inner.metrics.observe(record);
-        if !self.runtime().logs.enqueue(record.clone()) {
+        let rt = self.runtime();
+        let model = rt
+            .resolve(&record.requested_model)
+            .map_or("unknown", |model| model.id.as_str());
+        self.inner.metrics.observe_model(record, model);
+        if !rt.logs.enqueue(record.clone()) {
             plog(
                 "warn",
                 "ledger_queue_full",
@@ -519,12 +505,10 @@ impl AppState {
         let (logs, budgets) = if state_dir == current.cfg.server.state_path() {
             (current.logs.clone(), Arc::clone(&current.budgets))
         } else {
-            (
-                LogWriter::new(&state_dir),
-                Arc::new(crate::limits::BudgetStore::load(&state_dir)),
-            )
+            (LogWriter::new(&state_dir), BudgetWriter::new(&state_dir)?)
         };
         budgets
+            .store
             .reload(&state_dir)
             .map_err(|e| crate::error::UmspError::other("BUDGET_RELOAD", e.to_string()))?;
         let same_provider = |provider: &crate::config::Provider| {
@@ -533,16 +517,15 @@ impl AppState {
         };
         let unchanged = cfg.providers.len() == current.cfg.providers.len()
             && cfg.providers.iter().all(same_provider);
-        let mut guard = self.inner.runtime.write().expect("runtime lock poisoned");
         let (providers, catalog) = if unchanged {
-            (Arc::clone(&guard.providers), Arc::clone(&guard.catalog))
+            (Arc::clone(&current.providers), Arc::clone(&current.catalog))
         } else {
-            let mut catalog = (*guard.catalog).clone();
+            let mut catalog = (*current.catalog).clone();
             catalog.retain(|id, _| cfg.provider(id).is_some_and(same_provider));
             (Arc::default(), Arc::new(catalog))
         };
         let models = Arc::new(compute_models(&cfg, &catalog));
-        *guard = Arc::new(Runtime {
+        let next = Arc::new(Runtime {
             conversation_namespace: if unchanged {
                 current.conversation_namespace.clone()
             } else {
@@ -555,8 +538,10 @@ impl AppState {
             budgets,
             providers,
             catalog,
+            model_index: index_models(&models),
             models,
         });
+        *self.inner.runtime.write().expect("runtime lock poisoned") = next;
         Ok(Arc::clone(&current.cfg))
     }
 

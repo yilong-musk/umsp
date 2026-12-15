@@ -9,17 +9,18 @@
 //! Layout: `state_dir/usage/hourly/YYYY-MM-DD.jsonl`, one file per ledger
 //! day (local date, same stem as `logs/YYYY-MM-DD.jsonl`). Each line:
 //! `{hour, provider, requests, errors, prompt_tokens, ...}` where `hour` is
-//! the UTC top of the hour. A ledger day is rebuilt whenever its size or
-//! mtime changes; unchanged days are skipped via `.sources.json`.
+//! the UTC top of the hour. Each checkpoint binds a complete ledger prefix
+//! to the exact archive file published by atomic rename.
 //!
 //! A request that starts before midnight and finishes after it is written to
 //! the next day's ledger file; its `hour` therefore predates the file stem.
 //! Queries read one day of slack on both sides, so those rows are found.
 
 use crate::util::{UsageFileLock, atomic_write};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -64,8 +65,17 @@ struct SourceMeta {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Checkpoint {
+    source: SourceMeta,
+    archive: SourceMeta,
+    offset: u64,
+    terminated: bool,
+    boundary: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct SourceState {
-    files: BTreeMap<String, SourceMeta>,
+    files: BTreeMap<String, Checkpoint>,
 }
 
 pub fn archive_dir(state_dir: &Path) -> PathBuf {
@@ -108,31 +118,85 @@ fn hour_of(ts: &str) -> Option<DateTime<Utc>> {
         .and_then(|t| t.with_nanosecond(0))
 }
 
-fn build_day(log_path: &Path) -> io::Result<Vec<HourRow>> {
-    let reader = io::BufReader::new(fs::File::open(log_path)?);
-    let mut buckets: BTreeMap<(String, String), HourRow> = BTreeMap::new();
-    for (index, line) in reader.lines().enumerate() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+fn boundary(file: &mut fs::File, offset: u64) -> io::Result<String> {
+    let mut buf = [0u8; 4096];
+    let len = offset.min(buf.len() as u64) as usize;
+    let mut digest = Sha256::new();
+    for start in [0, offset - len as u64] {
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf[..len])?;
+        digest.update(&buf[..len]);
+    }
+    Ok(crate::util::hex_encode(&digest.finalize()))
+}
+
+fn update_day(
+    log_path: &Path,
+    archive: &Path,
+    source: SourceMeta,
+    prior: Option<&Checkpoint>,
+    pruning: bool,
+) -> io::Result<Checkpoint> {
+    let mut file = fs::File::open(log_path)?;
+    let mut buckets = BTreeMap::new();
+    let mut offset = 0;
+    let prior = prior.filter(|p| {
+        p.terminated
+            && p.source.device == source.device
+            && p.source.inode == source.inode
+            && source.len > p.source.len
+            && p.offset <= p.source.len
+    });
+    if let Some(previous) = prior {
+        if boundary(&mut file, previous.offset)? == previous.boundary {
+            for line in io::BufReader::new(fs::File::open(archive)?).lines() {
+                let row: HourRow = serde_json::from_str(&line?).map_err(io::Error::other)?;
+                buckets.insert((row.hour.clone(), row.provider.clone()), row);
+            }
+            offset = previous.offset;
+        }
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = io::BufReader::new((&mut file).take(source.len - offset));
+    let mut line = Vec::new();
+    let mut terminated = true;
+    loop {
+        line.clear();
+        let count = reader.read_until(b'\n', &mut line)?;
+        if count == 0 {
+            break;
         }
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "invalid ledger record at {}:{}",
+                    "invalid ledger record at {} byte {}",
                     log_path.display(),
-                    index + 1
+                    offset
                 ),
             )
         };
-        let record: RequestRecord = serde_json::from_str(&line).map_err(|_| invalid())?;
-        // Pre-routing failures have no provider: they never reached an
-        // upstream, so they are not part of any provider's lifetime.
-        if record.provider.is_empty() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            offset += count as u64;
             continue;
         }
-        let hour = hour_of(&record.ts).ok_or_else(invalid)?;
+        let record: RequestRecord = match serde_json::from_slice(&line) {
+            Ok(record) => record,
+            Err(err) if !pruning && !line.ends_with(b"\n") && err.is_eof() => break,
+            Err(_) => return Err(invalid()),
+        };
+        terminated = line.ends_with(b"\n");
+        let hour = if record.provider.is_empty() {
+            None
+        } else {
+            Some(hour_of(&record.ts).ok_or_else(invalid)?)
+        };
+        offset += count as u64;
+        // Pre-routing failures have no provider: they never reached an
+        // upstream, so they are not part of any provider's lifetime.
+        let Some(hour) = hour else {
+            continue;
+        };
         let key = (
             hour.to_rfc3339_opts(SecondsFormat::Secs, true),
             record.provider.clone(),
@@ -155,19 +219,39 @@ fn build_day(log_path: &Path) -> io::Result<Vec<HourRow>> {
         row.bytes_out += record.bytes_out;
         row.duration_ms_total += record.duration_ms;
     }
-    Ok(buckets.into_values().collect())
+    let end = source_meta(&fs::symlink_metadata(log_path)?);
+    if end != source
+        && (pruning
+            || end.len <= source.len
+            || end.device != source.device
+            || end.inode != source.inode)
+    {
+        return Err(io::Error::other(format!(
+            "ledger changed during archive: {}",
+            log_path.display()
+        )));
+    }
+    let boundary = boundary(&mut file, offset)?;
+    write_day(archive, buckets.into_values())?;
+    Ok(Checkpoint {
+        source,
+        offset,
+        terminated,
+        boundary,
+        archive: source_meta(&fs::metadata(archive)?),
+    })
 }
 
-fn write_day(path: &Path, rows: &[HourRow]) -> io::Result<()> {
+fn write_day(path: &Path, rows: impl Iterator<Item = HourRow>) -> io::Result<()> {
     let mut out = String::new();
     for row in rows {
-        out.push_str(&serde_json::to_string(row).map_err(io::Error::other)?);
+        out.push_str(&serde_json::to_string(&row).map_err(io::Error::other)?);
         out.push('\n');
     }
     atomic_write(path, out.as_bytes(), 0o600)
 }
 
-/// Rebuild every ledger day whose size or mtime changed since the last run.
+/// Resume append-only days and rebuild changed or replaced ledgers.
 pub fn refresh(state_dir: &Path) -> io::Result<usize> {
     let _lock = UsageFileLock::acquire(&sources_path(state_dir))?;
     refresh_locked(state_dir, None).map(|(count, _)| count)
@@ -251,30 +335,33 @@ fn refresh_locked(
         let meta = entry.metadata()?;
         let current = source_meta(&meta);
         let archived = dir.join(format!("{stem}.jsonl"));
-        if cutoff.is_none() && state.files.get(&stem) == Some(&current) && archived.exists() {
+        // After a crash between the two renames the archive identity differs.
+        // Never apply an older offset to newer counters.
+        let prior = state.files.get(&stem).filter(|checkpoint| {
+            cutoff.is_none()
+                && fs::symlink_metadata(&archived)
+                    .is_ok_and(|meta| source_meta(&meta) == checkpoint.archive)
+        });
+        if prior.is_some_and(|p| p.source == current) {
             continue;
         }
-        let rows = build_day(&path)?;
-        if cutoff.is_some() && source_meta(&fs::symlink_metadata(&path)?) != current {
-            return Err(io::Error::other(format!(
-                "ledger changed during archive: {}",
-                path.display()
-            )));
-        }
-        write_day(&archived, &rows)?;
+        let checkpoint = update_day(&path, &archived, current, prior, cutoff.is_some())?;
         if cutoff.is_some() {
-            candidates.push((path, current.clone()));
+            candidates.push((path, checkpoint.source.clone()));
         }
-        state.files.insert(stem, current);
+        state.files.insert(stem, checkpoint);
         rebuilt += 1;
     }
 
     // Forget sources that no longer exist (pruned ledgers); their archive
     // files stay in place.
+    let previous_count = state.files.len();
     state
         .files
         .retain(|stem, _| logs.join(format!("{stem}.jsonl")).exists());
-    write_state(state_dir, &state)?;
+    if rebuilt != 0 || previous_count != state.files.len() {
+        write_state(state_dir, &state)?;
+    }
     Ok((rebuilt, candidates))
 }
 
@@ -562,6 +649,41 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].hour, "2026-12-10T03:00:00Z");
         assert_eq!(rows[0].total_tokens(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_survives_partial_appends_and_an_interrupted_publication() {
+        use std::io::Write;
+        let dir = temp_state("checkpoint");
+        let path = dir.join("logs/2026-12-10.jsonl");
+        let row = record("2026-12-10T01:00:00Z", "od", 200, (10, 5));
+        write_log(&dir, "2026-12-10", std::slice::from_ref(&row));
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let raw = fs::read(&path).unwrap();
+        file.write_all(&raw[..10]).unwrap();
+        refresh(&dir).unwrap();
+        let checkpoint = fs::read(sources_path(&dir)).unwrap();
+        let count = || {
+            let bytes = fs::read(archive_dir(&dir).join("2026-12-10.jsonl")).unwrap();
+            serde_json::from_slice::<HourRow>(&bytes).unwrap().requests
+        };
+        assert_eq!(count(), 1);
+        file.write_all(&raw[10..]).unwrap();
+        refresh(&dir).unwrap();
+        assert_eq!(count(), 2);
+        fs::write(sources_path(&dir), checkpoint).unwrap();
+        file.write_all(&raw).unwrap();
+        refresh(&dir).unwrap();
+        assert_eq!(count(), 3);
+        fs::write(&path, &raw).unwrap();
+        refresh(&dir).unwrap();
+        assert_eq!(count(), 1);
+        let replacement = path.with_extension("tmp");
+        fs::write(&replacement, raw.repeat(2)).unwrap();
+        fs::rename(replacement, path).unwrap();
+        refresh(&dir).unwrap();
+        assert_eq!(count(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -4,7 +4,7 @@
 //! provider. A later listing or a configured `[[models]]` entry fills only
 //! fields that are still empty; the merge rules are in `docs/model-routing.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -44,6 +44,7 @@ pub fn parse_models(body: &Value) -> Option<Vec<ListedModel>> {
         .and_then(Value::as_array)
         .or_else(|| body.get("models").and_then(Value::as_array))?;
     let mut models: Vec<ListedModel> = Vec::new();
+    let mut seen = HashSet::new();
     for row in rows {
         if let Some(visibility) = row.get("visibility").and_then(Value::as_str) {
             if visibility != "list" {
@@ -68,7 +69,7 @@ pub fn parse_models(body: &Value) -> Option<Vec<ListedModel>> {
             continue;
         };
         let id = id.trim();
-        if id.is_empty() || models.iter().any(|seen| seen.id == id) {
+        if id.is_empty() || !seen.insert(id) {
             continue;
         }
         let (reasoning, reasoning_known) = reasoning_state(row);
@@ -131,15 +132,17 @@ pub fn merge(
     listings: &HashMap<String, Vec<ListedModel>>,
 ) -> Vec<Model> {
     let mut models: Vec<Model> = Vec::new();
-    let mut gaps: HashMap<String, GapFlags> = HashMap::new();
+    let mut indices = HashMap::<&str, usize>::new();
+    let mut gaps: Vec<GapFlags> = Vec::new();
     for provider in provider_ids {
         let Some(listed) = listings.get(provider) else {
             continue;
         };
         for entry in listed {
-            if let Some(existing) = models.iter_mut().find(|model| model.id == entry.id) {
+            if let Some(&index) = indices.get(entry.id.as_str()) {
+                let existing = &mut models[index];
                 fill_gaps(existing, entry);
-                let flags = gaps.entry(entry.id.clone()).or_default();
+                let flags = &mut gaps[index];
                 flags.modalities_known |= entry.modalities_known;
                 flags.reasoning_known |= entry.reasoning_known;
                 push_backend(
@@ -150,28 +153,25 @@ pub fn merge(
                     },
                 );
             } else {
-                gaps.insert(
-                    entry.id.clone(),
-                    GapFlags {
-                        modalities_known: entry.modalities_known,
-                        reasoning_known: entry.reasoning_known,
-                    },
-                );
+                indices.insert(&entry.id, models.len());
+                gaps.push(GapFlags {
+                    modalities_known: entry.modalities_known,
+                    reasoning_known: entry.reasoning_known,
+                });
                 models.push(from_listed(entry, provider));
             }
         }
     }
 
-    for model in &mut models {
-        let flags = gaps.get(&model.id).copied().unwrap_or_default();
+    for (model, flags) in models.iter_mut().zip(gaps) {
         crate::model_defaults::apply(model, flags.modalities_known, flags.reasoning_known);
         normalize_context(model);
     }
 
     let mut configured_only = Vec::new();
     for configured in static_models {
-        if let Some(existing) = models.iter_mut().find(|model| model.id == configured.id) {
-            fill_from_static(existing, configured);
+        if let Some(&index) = indices.get(configured.id.as_str()) {
+            fill_from_static(&mut models[index], configured);
         } else {
             let mut created = Model {
                 id: configured.id.clone(),
