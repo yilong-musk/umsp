@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use axum::Router;
 use axum::middleware;
 use axum::routing::{any, get, head, post};
+use axum::serve::ListenerExt;
 use serde_json::{Value, json};
 
 use crate::config::{Config, Model, Provider};
@@ -160,6 +161,10 @@ pub async fn serve(config_path: &std::path::Path, listen_override: Option<String
     let health_task = tokio::spawn(health_loop(state.clone()));
 
     let shutdown = shutdown_signal();
+    // Send small SSE frames promptly even when the client delays its ACK.
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     let result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),

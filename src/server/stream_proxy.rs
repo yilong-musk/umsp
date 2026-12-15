@@ -473,10 +473,17 @@ impl ChatCarry {
             let Some((b"data", payload)) = sse::parse_field(sse::trim_eol(line)) else {
                 return;
             };
-            if payload == b"[DONE]" {
+            let Ok(payload) = std::str::from_utf8(payload) else {
+                return;
+            };
+            // Escaped JSON keys can spell either field without a literal match.
+            if !payload.contains('\\')
+                && !payload.contains("\"reasoning_content\"")
+                && !payload.contains("\"tool_calls\"")
+            {
                 return;
             }
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
                 return;
             };
             let Some(choice) = value
@@ -774,6 +781,23 @@ pub(super) async fn pump_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carry_handles_escaped_keys_among_plain_deltas() {
+        let mut carry = ChatCarry::new();
+        carry.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"text\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning\\u005fcontent\":\"think\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool\\u005fcalls\":[{\"id\":\"a\"}]}}]}\n\n",
+                "data: {\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"b\"}]}}]}\n\n",
+                "data: [DONE]\n\n",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(carry.text, "think");
+        assert_eq!(carry.calls, ["a", "b"]);
+    }
 
     #[test]
     fn carry_decodes_complete_utf8_lines_only() {

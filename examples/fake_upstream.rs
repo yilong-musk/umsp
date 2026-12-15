@@ -16,6 +16,7 @@ use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
@@ -34,10 +35,12 @@ async fn main() {
         chunk_ms: 4,
     };
     let mut listen = "127.0.0.1:19999".to_string();
+    let mut nodelay = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--listen" => listen = args.next().expect("--listen needs a value"),
+            "--nodelay" => nodelay = true,
             "--delay-ms" => {
                 opts.delay_ms = args
                     .next()
@@ -74,6 +77,11 @@ async fn main() {
         json!({"event": "ready", "addr": listener.local_addr().unwrap().to_string(),
                "delay_ms": opts.delay_ms, "chunks": opts.chunks, "chunk_ms": opts.chunk_ms})
     );
+    let listener = listener.tap_io(move |socket| {
+        if nodelay {
+            socket.set_nodelay(true).expect("set TCP_NODELAY");
+        }
+    });
     axum::serve(listener, app).await.unwrap();
 }
 

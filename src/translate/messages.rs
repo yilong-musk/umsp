@@ -340,8 +340,8 @@ fn split_assistant_blocks(content: Option<&Value>) -> (Vec<Part>, Vec<ToolCall>)
     };
     let mut parts = Vec::new();
     let mut calls = Vec::new();
-    for block in blocks {
-        let Some(block) = block.as_object() else {
+    for item in blocks {
+        let Some(block) = item.as_object() else {
             continue;
         };
         match block.get("type").and_then(Value::as_str) {
@@ -397,7 +397,7 @@ fn split_assistant_blocks(content: Option<&Value>) -> (Vec<Part>, Vec<ToolCall>)
                 });
             }
             _ => {
-                if let Some(part) = part_of(&Value::Object(block.clone()), Proto::Messages) {
+                if let Some(part) = part_of(item, Proto::Messages) {
                     parts.push(part);
                 }
             }
@@ -555,5 +555,7 @@ fn push_messages_turn(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>)
         content.extend(blocks);
         return;
     }
-    messages.push(json!({"role": role, "content": blocks}));
+    let mut message = json!({"role": role});
+    message["content"] = Value::Array(blocks);
+    messages.push(message);
 }

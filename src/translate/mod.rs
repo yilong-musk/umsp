@@ -191,9 +191,9 @@ pub fn translate_request_with_budget(
             notes: Vec::new(),
         });
     }
-    let canon = parse_request(body, from)?;
-    let mut notes = canon.notes.clone();
-    let emitted = emit_request(&canon, to, &mut notes, model_max_output);
+    let mut canon = parse_request(body, from)?;
+    let mut notes = std::mem::take(&mut canon.notes);
+    let emitted = emit_request(canon, to, &mut notes, model_max_output);
     Ok(RequestTranslation {
         body: emitted,
         notes,
@@ -295,7 +295,7 @@ fn parse_request(body: &Value, from: Proto) -> Result<CanonRequest, String> {
 }
 
 fn emit_request(
-    canon: &CanonRequest,
+    canon: CanonRequest,
     to: Proto,
     notes: &mut Vec<String>,
     model_max_output: Option<u64>,
@@ -305,7 +305,7 @@ fn emit_request(
         // sampling knobs live under `options`, so the generic envelope below
         // does not apply.
         let mut obj = Map::new();
-        pi::emit_request(canon, &mut obj, notes, model_max_output);
+        pi::emit_request(&canon, &mut obj, notes, model_max_output);
         return Value::Object(obj);
     }
     let mut obj = Map::new();
@@ -331,8 +331,8 @@ fn emit_request(
     }
     match to {
         Proto::Chat => chat::emit_request(canon, &mut obj, notes),
-        Proto::Responses => responses::emit_request(canon, &mut obj, notes),
-        Proto::Messages => messages::emit_request(canon, &mut obj, notes, model_max_output),
+        Proto::Responses => responses::emit_request(&canon, &mut obj, notes),
+        Proto::Messages => messages::emit_request(&canon, &mut obj, notes, model_max_output),
         // Handled by the early return above; `pi` is upstream-only.
         Proto::Pi => {}
     }

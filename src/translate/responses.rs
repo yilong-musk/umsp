@@ -97,11 +97,9 @@ pub(super) fn emit_request(
     let mut reasoning_index = 0usize;
     for turn in &canon.turns {
         match turn {
-            Turn::User { parts } => input.push(json!({
-                "type": "message",
-                "role": "user",
-                "content": responses_content(parts, true),
-            })),
+            Turn::User { parts } => {
+                input.push(input_message("user", responses_content(parts, true)));
+            }
             Turn::Assistant { parts, calls } => {
                 for part in parts {
                     match part {
@@ -126,11 +124,7 @@ pub(super) fn emit_request(
                 let content = responses_content(parts, false);
                 let has_blocks = content.as_array().is_some_and(|blocks| !blocks.is_empty());
                 if has_blocks {
-                    input.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": content,
-                    }));
+                    input.push(input_message("assistant", content));
                 } else if parts.iter().any(|part| matches!(part, Part::ImageUrl(_))) {
                     notes.push("dropped_assistant_image".into());
                 }
@@ -552,6 +546,12 @@ fn responses_tool_choice(choice: &ToolChoice) -> Value {
         ToolChoice::Required => json!("required"),
         ToolChoice::Named(name) => json!({"type": "function", "name": name}),
     }
+}
+
+fn input_message(role: &str, content: Value) -> Value {
+    let mut message = json!({"type": "message", "role": role});
+    message["content"] = content;
+    message
 }
 
 fn responses_content(parts: &[Part], input: bool) -> Value {
