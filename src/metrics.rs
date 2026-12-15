@@ -45,7 +45,7 @@ impl Histogram {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Data {
     requests: BTreeMap<RequestKey, u64>,
     durations: BTreeMap<SeriesKey, Histogram>,
@@ -71,8 +71,12 @@ impl Metrics {
     /// Account one finished request. `model` is the logical model the client
     /// asked for; `provider` is the backend that actually served it.
     pub fn observe(&self, record: &RequestRecord) {
+        self.observe_model(record, &record.requested_model);
+    }
+
+    pub(crate) fn observe_model(&self, record: &RequestRecord, model: &str) {
         let provider = label_or_dash(&record.provider);
-        let model = label_or_dash(&record.requested_model);
+        let model = label_or_dash(model);
         let protocol = label_or_dash(&record.protocol);
         let series = (provider.clone(), model.clone(), protocol.clone());
 
@@ -157,7 +161,7 @@ impl Metrics {
     /// Render the Prometheus text exposition format. `circuits` carries the
     /// configured providers and whether their breaker is open right now.
     pub fn render(&self, circuits: &[(String, bool)]) -> String {
-        let data = self.inner.lock().expect("metrics lock poisoned");
+        let data = self.inner.lock().expect("metrics lock poisoned").clone();
         let mut out = String::with_capacity(4096);
 
         out.push_str(

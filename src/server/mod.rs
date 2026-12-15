@@ -3,6 +3,7 @@
 mod accounting;
 mod admission;
 mod background;
+mod buffer;
 mod buffered;
 mod client;
 mod error;
@@ -125,15 +126,22 @@ pub async fn serve(config_path: &std::path::Path, listen_override: Option<String
             Err(_) => return,
         };
         while hup.recv().await.is_some() {
-            let result = Config::load_checked(&config_path_owned).and_then(|cfg| {
+            let state = reload_state.clone();
+            let path = config_path_owned.clone();
+            let env_path = env_path_owned.clone();
+            let pid_path = pid_path.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let cfg = Config::load_checked(&path)?;
                 if cfg.server.pid_file() != pid_path {
                     return Err(UmspError::other(
                         "STATE_DIR_RESTART_REQUIRED",
                         "changing state_dir requires a restart",
                     ));
                 }
-                reload_state.reload(cfg, EnvFile::load_checked(&env_path_owned)?)
-            });
+                state.reload(cfg, EnvFile::load_checked(&env_path)?)
+            })
+            .await
+            .unwrap_or_else(|err| Err(UmspError::other("RELOAD_TASK", err.to_string())));
             match result {
                 Ok(()) => plog("info", "config_reloaded", "-", None, None, None),
                 Err(err) => plog(

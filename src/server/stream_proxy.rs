@@ -8,7 +8,7 @@ use super::accounting::RequestGuard;
 use crate::stream;
 use crate::usage::Usage;
 
-use super::client::{ChatOutcome, ChatStream, ProxyError};
+use super::client::{ChatOutcome, ChatStream};
 use super::error::{
     Protocol, circuit_open_response, gateway_error, mapped_upstream_status, protocol_gateway_error,
     upstream_failure_response,
@@ -20,6 +20,7 @@ use super::failover::{
 use super::log::{plog, plog_health, plog_route};
 use super::prepare::Prepared;
 use super::state::AppState;
+use crate::sse::{self, LineFramer, LinePiece};
 
 /// Which protocol a streaming proxy is carrying, and how its bytes are shaped.
 #[derive(Clone, Copy, Debug)]
@@ -61,12 +62,19 @@ impl StreamProtocol {
 /// unaggregated byte stream to the client.
 pub(super) async fn proxy_stream(
     state: AppState,
-    prepared: Prepared,
+    mut prepared: Prepared,
     request_quirks: Vec<String>,
     protocol: StreamProtocol,
 ) -> Response {
-    let mut guard = RequestGuard::new(&state, &prepared, protocol.name(), true, &request_quirks);
+    let mut guard = RequestGuard::new(
+        &state,
+        &mut prepared,
+        protocol.name(),
+        true,
+        &request_quirks,
+    );
     let Prepared {
+        input_lease: _input_lease,
         cfg,
         client,
         request_id,
@@ -195,27 +203,20 @@ pub(super) async fn proxy_stream(
                             attempt_started.elapsed().as_millis() as u64,
                             Some(format!("http_{status}")),
                         );
-                        let body =
-                            match tokio::time::timeout(Duration::from_secs(10), response.bytes())
-                                .await
-                            {
-                                Ok(Ok(body)) => body,
-                                Ok(Err(err)) => {
-                                    return AttemptResult::Error(ProxyError::Network(format!(
-                                        "cannot read upstream error body: {err}"
-                                    )));
-                                }
-                                Err(_) => {
-                                    return AttemptResult::Error(ProxyError::Timeout(
-                                        "upstream error body timed out".to_string(),
-                                    ));
-                                }
-                            };
+                        let (body, lease) = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            super::buffer::upstream_body(response, &up.cfg.server),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
                         AttemptResult::Failure(ChatOutcome {
                             status,
                             upstream_status,
                             headers,
-                            body: body.to_vec(),
+                            body,
+                            lease,
                             usage: None,
                             quirks: Vec::new(),
                             upstream_request_id,
@@ -239,7 +240,7 @@ pub(super) async fn proxy_stream(
     .await;
 
     let Some((result, target, inflight)) = last else {
-        return guard.reject_plan(exhausted);
+        return guard.reject_plan(exhausted).await;
     };
 
     let stream = match result {
@@ -251,7 +252,7 @@ pub(super) async fn proxy_stream(
                 record.status = status.as_u16();
                 record.error_code = Some(code.to_string());
             }
-            guard.commit();
+            guard.commit().await;
             plog(
                 "warn",
                 "upstream_error",
@@ -268,7 +269,7 @@ pub(super) async fn proxy_stream(
                 record.status = StatusCode::SERVICE_UNAVAILABLE.as_u16();
                 record.error_code = Some("provider_circuit_open".to_string());
             }
-            guard.commit();
+            guard.commit().await;
             plog(
                 "warn",
                 "circuit_open_reject",
@@ -285,7 +286,7 @@ pub(super) async fn proxy_stream(
                 record.status = StatusCode::BAD_REQUEST.as_u16();
                 record.error_code = Some("translation_failed".to_string());
             }
-            guard.commit();
+            guard.commit().await;
             return protocol_gateway_error(
                 protocol_name,
                 StatusCode::BAD_REQUEST,
@@ -300,7 +301,7 @@ pub(super) async fn proxy_stream(
             record.upstream_status = Some(outcome.upstream_status);
             record.upstream_request_id = outcome.upstream_request_id;
             record.error_code = Some(format!("upstream_{}", outcome.status));
-            guard.commit();
+            guard.commit().await;
             return upstream_failure_response(protocol_name, outcome.status, &request_id);
         }
         AttemptResult::Response(_) => {
@@ -443,37 +444,47 @@ impl PumpObserver {
 /// Collect enough of a Chat SSE stream to remember the assistant reasoning by
 /// tool call id. The client may drop `reasoning_content`, so the next request
 /// only carries the ids.
-#[derive(Default)]
 struct ChatCarry {
-    line: String,
+    lines: LineFramer,
     text: String,
     calls: Vec<String>,
+    incomplete: bool,
 }
 
 impl ChatCarry {
+    fn new() -> Self {
+        Self {
+            lines: LineFramer::new(sse::MAX_OBSERVER_LINE_BYTES),
+            text: String::new(),
+            calls: Vec::new(),
+            incomplete: false,
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) {
-        self.line.push_str(&String::from_utf8_lossy(bytes));
-        while let Some(index) = self.line.find('\n') {
-            let mut line = self.line[..index].to_string();
-            self.line.drain(..=index);
-            if line.ends_with('\r') {
-                line.pop();
-            }
-            let Some(payload) = line.strip_prefix("data: ") else {
-                continue;
+        if self.incomplete {
+            return;
+        }
+        self.lines.push(bytes, |piece| {
+            let LinePiece::Line(line) = piece else {
+                self.incomplete = true;
+                return;
             };
-            if payload == "[DONE]" {
-                continue;
+            let Some((b"data", payload)) = sse::parse_field(sse::trim_eol(line)) else {
+                return;
+            };
+            if payload == b"[DONE]" {
+                return;
             }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
-                continue;
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+                return;
             };
             let Some(choice) = value
                 .get("choices")
                 .and_then(serde_json::Value::as_array)
                 .and_then(|choices| choices.first())
             else {
-                continue;
+                return;
             };
             for key in ["delta", "message"] {
                 let Some(message) = choice.get(key) else {
@@ -483,6 +494,10 @@ impl ChatCarry {
                     .get("reasoning_content")
                     .and_then(serde_json::Value::as_str)
                 {
+                    if self.text.len() + text.len() > sse::MAX_EVENT_BYTES {
+                        self.incomplete = true;
+                        return;
+                    }
                     self.text.push_str(text);
                 }
                 for call in message
@@ -493,19 +508,45 @@ impl ChatCarry {
                 {
                     if let Some(id) = call.get("id").and_then(serde_json::Value::as_str) {
                         if !self.calls.iter().any(|known| known == id) {
+                            if self.calls.len() >= 128 || id.len() > 1024 {
+                                self.incomplete = true;
+                                return;
+                            }
                             self.calls.push(id.to_string());
                         }
                     }
                 }
             }
-        }
+        });
     }
 
     fn remember(self, conversation: &str, provider: &str) {
-        if !self.text.is_empty() && !self.calls.is_empty() {
+        if !self.incomplete && !self.text.is_empty() && !self.calls.is_empty() {
             crate::reasoning::remember_carry_text(conversation, provider, &self.calls, &self.text);
         }
     }
+}
+
+type Downstream = tokio::sync::mpsc::Sender<std::io::Result<Bytes>>;
+
+async fn deliver(tx: &Downstream, data: Bytes, timeout: Duration) -> Result<(), &'static str> {
+    tokio::time::timeout(timeout, tx.send(Ok(data)))
+        .await
+        .map_err(|_| "downstream_write_timeout")?
+        .map_err(|_| "client_disconnected")
+}
+
+async fn deliver_buffer(
+    tx: &Downstream,
+    data: Vec<u8>,
+    limit: usize,
+    timeout: Duration,
+) -> Result<(), &'static str> {
+    let mut lease = super::buffer::Lease::default();
+    lease
+        .cover(data.len(), limit)
+        .map_err(|_| "buffer_capacity")?;
+    deliver(tx, lease.into_bytes(data), timeout).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,7 +555,7 @@ pub(super) async fn pump_stream(
     provider_id: String,
     conversation: Option<String>,
     resp: reqwest::Response,
-    tx: tokio::sync::mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
+    tx: Downstream,
     mut guard: RequestGuard,
     started: Instant,
     idle: Duration,
@@ -529,14 +570,18 @@ pub(super) async fn pump_stream(
     use stream::StreamEnd;
 
     let record = guard.record_mut();
+    let config = state.cfg();
+    let timeout = Duration::from_secs(config.server.stream_write_timeout_s);
+    let budget = config.server.max_buffered_bytes;
+    let mut delivery_error = None;
     let mut upstream = resp.bytes_stream();
     let mut observer = match bridge {
         Some(bridge) => PumpObserver::Bridge(Box::new(bridge)),
         None => PumpObserver::Native(Box::new(protocol.observer())),
     };
     let keepalive_frame = observer.keepalive();
-    let mut carry = (conversation.is_some() && matches!(protocol, StreamProtocol::Chat))
-        .then(ChatCarry::default);
+    let mut carry =
+        (conversation.is_some() && matches!(protocol, StreamProtocol::Chat)).then(ChatCarry::new);
     let mut bytes_out: u64 = 0;
     let mut tail = Vec::new();
     let openai = matches!(
@@ -554,7 +599,8 @@ pub(super) async fn pump_stream(
             biased;
             _ = tx.closed() => break StreamEnd::Disconnected,
             _ = tokio::time::sleep_until(ka_deadline) => {
-                if tx.send(Ok(Bytes::from_static(keepalive_frame))).await.is_err() {
+                if let Err(code) = deliver(&tx, Bytes::from_static(keepalive_frame), timeout).await {
+                    delivery_error = Some(code);
                     break StreamEnd::Disconnected;
                 }
                 bytes_out += keepalive_frame.len() as u64;
@@ -580,8 +626,11 @@ pub(super) async fn pump_stream(
                         if let Some(carry) = &mut carry {
                             carry.push(&out);
                         }
-                        if !out.is_empty() && tx.send(Ok(Bytes::from(out))).await.is_err() {
-                            break StreamEnd::Disconnected;
+                        if !out.is_empty() {
+                            if let Err(code) = deliver_buffer(&tx, out, budget, timeout).await {
+                                delivery_error = Some(code);
+                                break StreamEnd::Disconnected;
+                            }
                         }
                         bytes_out += len;
                         ka_deadline = tokio::time::Instant::now() + keepalive;
@@ -617,14 +666,17 @@ pub(super) async fn pump_stream(
     if !disconnected && openai && (failure.is_some() || !observer.done()) {
         tail.extend_from_slice(stream::DONE_EVENT);
     }
-    if !tail.is_empty() {
+    if !tail.is_empty() && !disconnected {
         let len = tail.len() as u64;
         if let Some(carry) = &mut carry {
             carry.push(&tail);
         }
-        match tokio::time::timeout(Duration::from_secs(5), tx.send(Ok(Bytes::from(tail)))).await {
-            Ok(Ok(())) => bytes_out += len,
-            _ => disconnected = true,
+        match deliver_buffer(&tx, tail, budget, timeout.min(Duration::from_secs(5))).await {
+            Ok(()) => bytes_out += len,
+            Err(code) => {
+                delivery_error = Some(code);
+                disconnected = true;
+            }
         }
     }
 
@@ -704,14 +756,44 @@ pub(super) async fn pump_stream(
         );
     }
     if disconnected {
+        if let Some(code) = delivery_error {
+            record.error_code.get_or_insert_with(|| code.into());
+        }
         plog(
             "info",
-            "client_disconnected",
+            delivery_error.unwrap_or("client_disconnected"),
             &record.request_id,
             Some(&record.client),
             Some(&provider_id),
             None,
         );
     }
-    guard.commit();
+    guard.commit().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carry_decodes_complete_utf8_lines_only() {
+        let mut carry = ChatCarry::new();
+        let frame = "data:{\"choices\":[{\"delta\":{\"reasoning_content\":\"\u{e9}\"}}]}\r\n";
+        for byte in frame.as_bytes() {
+            carry.push(&[*byte]);
+        }
+        assert_eq!(carry.text, "\u{e9}");
+        carry.push(&vec![b'x'; sse::MAX_OBSERVER_LINE_BYTES + 1]);
+        assert!(carry.incomplete);
+    }
+
+    #[tokio::test]
+    async fn a_full_downstream_queue_has_a_deadline() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(Ok(Bytes::new())).unwrap();
+        assert_eq!(
+            deliver(&tx, Bytes::new(), Duration::from_millis(1)).await,
+            Err("downstream_write_timeout")
+        );
+    }
 }

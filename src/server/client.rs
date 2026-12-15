@@ -17,6 +17,7 @@ use crate::usage::Usage;
 /// Result of one upstream Chat Completions call.
 #[derive(Debug)]
 pub struct ChatOutcome {
+    pub(super) lease: super::buffer::Lease,
     pub upstream_status: u16,
     pub status: u16,
     pub headers: Vec<(HeaderName, HeaderValue)>,
@@ -48,6 +49,8 @@ pub enum ProxyError {
     Auth(String),
     Timeout(String),
     Network(String),
+    ResponseTooLarge,
+    Capacity,
 }
 
 impl ProxyError {
@@ -57,6 +60,8 @@ impl ProxyError {
             ProxyError::Auth(_) => "upstream_auth_failed",
             ProxyError::Timeout(_) => "upstream_timeout",
             ProxyError::Network(_) => "upstream_unreachable",
+            ProxyError::ResponseTooLarge => "upstream_response_too_large",
+            ProxyError::Capacity => "buffer_capacity",
         }
     }
 
@@ -65,6 +70,8 @@ impl ProxyError {
             ProxyError::MissingKey { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             ProxyError::Auth(_) | ProxyError::Network(_) => StatusCode::BAD_GATEWAY,
             ProxyError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            ProxyError::ResponseTooLarge => StatusCode::BAD_GATEWAY,
+            ProxyError::Capacity => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -78,6 +85,8 @@ impl ProxyError {
             ProxyError::Auth(_) => "the gateway could not authenticate with the upstream service",
             ProxyError::Timeout(_) => "the upstream service did not respond in time",
             ProxyError::Network(_) => "the upstream service could not be reached",
+            ProxyError::ResponseTooLarge => "the upstream response exceeds the byte limit",
+            ProxyError::Capacity => "gateway buffer capacity exceeded",
         }
     }
 }
@@ -213,7 +222,7 @@ impl Upstream {
         if response.status().as_u16() == 401 && provider.uses_oauth() {
             match self.sessions.refresh_rejected(&provider.id, &token).await {
                 Ok(fresh) => {
-                    let _ = response.bytes().await;
+                    drop(response);
                     return self
                         .send_with_token(
                             http,
@@ -356,17 +365,14 @@ impl Upstream {
             .get("x-request-id")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let body_out = resp
-            .bytes()
-            .await
-            .map_err(|e| ProxyError::Network(format!("cannot read upstream response body: {e}")))?
-            .to_vec();
+        let (body_out, lease) = super::buffer::upstream_body(resp, &self.cfg.server).await?;
         let (complete, usage) = if (200..300).contains(&status) {
             crate::translate::pi_terminal_usage(&body_out)
         } else {
             (false, None)
         };
         Ok(ChatOutcome {
+            lease,
             upstream_status: status,
             status: if status < 400 && !complete {
                 502
@@ -457,12 +463,9 @@ impl Upstream {
             .or_else(|| resp.headers().get("x-ds-trace-id"))
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let raw_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| ProxyError::Network(format!("cannot read upstream response body: {e}")))?;
+        let (raw_bytes, mut lease) = super::buffer::upstream_body(resp, &self.cfg.server).await?;
         let adapter = adapter::for_provider(provider);
-        let bytes = adapter.normalize_response_bytes(raw_bytes.to_vec());
+        let bytes = adapter.normalize_response_bytes(raw_bytes);
 
         let mut quirks_applied = Vec::new();
         let mut usage = None;
@@ -503,7 +506,12 @@ impl Upstream {
             bytes
         };
 
+        if body_out.len() > self.cfg.server.max_response_bytes {
+            return Err(ProxyError::ResponseTooLarge);
+        }
+        lease.cover(body_out.len(), self.cfg.server.max_buffered_bytes)?;
         Ok(ChatOutcome {
+            lease,
             upstream_status,
             status,
             headers,

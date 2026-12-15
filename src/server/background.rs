@@ -67,6 +67,9 @@ pub(super) async fn probe_provider_with_timeout(
                 json!({"status": "degraded", "http_status": outcome.status, "latency_ms": outcome.duration_ms})
             }
         }
+        Err(err @ (ProxyError::Capacity | ProxyError::ResponseTooLarge)) => {
+            return json!({"status":"error","error":err.code()});
+        }
         Err(err) => {
             let latency = started.elapsed().as_millis() as u64;
             state.note_health(&provider.id, None, latency, Some(err.code().to_string()));
@@ -171,23 +174,43 @@ pub(super) async fn refresh_catalog(state: &AppState) -> Vec<Value> {
         async move {
             if !adapter::for_provider(&provider).has_catalog() {
                 plog_health("catalog_skipped", &provider.id, "", "no_model_list");
-                return json!({"id": provider.id, "models": 0, "skipped": "no_model_list"});
+                return (provider.id, None);
             }
-            match fetch_model_ids(&state, &provider).await {
-                Ok(models) => {
-                    let count = models.len();
-                    state.note_catalog(&provider.id, models);
-                    plog_health("catalog", &provider.id, "", &format!("models_{count}"));
-                    json!({"id": provider.id, "models": count})
-                }
-                Err(err) => {
-                    plog_health("catalog_failed", &provider.id, "", &err);
-                    json!({"id": provider.id, "error": err})
-                }
-            }
+            let result = fetch_model_ids(&state, &provider).await;
+            (provider.id, Some(result))
         }
     });
-    futures_util::future::join_all(futs).await
+    let mut updates = HashMap::new();
+    let mut results = Vec::new();
+    for (id, result) in futures_util::future::join_all(futs).await {
+        let summary = result.map(|result| {
+            result.map(|models| {
+                let count = models.len();
+                updates.insert(id.clone(), models);
+                count
+            })
+        });
+        results.push((id, summary));
+    }
+    let published = updates.is_empty()
+        || tokio::task::spawn_blocking(move || state.publish_catalog(updates))
+            .await
+            .unwrap_or(false);
+    results
+        .into_iter()
+        .map(|(id, result)| match result {
+            None => json!({"id": id, "models": 0, "skipped": "no_model_list"}),
+            Some(Ok(count)) if published => {
+                plog_health("catalog", &id, "", &format!("models_{count}"));
+                json!({"id": id, "models": count})
+            }
+            Some(Ok(_)) => json!({"id": id, "error": "catalog refresh superseded"}),
+            Some(Err(err)) => {
+                plog_health("catalog_failed", &id, "", &err);
+                json!({"id": id, "error": err})
+            }
+        })
+        .collect()
 }
 
 pub(super) async fn fetch_model_ids(
@@ -226,10 +249,11 @@ pub(super) async fn fetch_model_ids(
     if !status.is_success() {
         return Err(format!("http_{}", status.as_u16()));
     }
-    let body: Value = response
-        .json()
+    let (body, _lease) = super::buffer::upstream_body(response, &rt.cfg.server)
         .await
-        .map_err(|err| format!("invalid json: {err}"))?;
+        .map_err(|err| err.code().to_string())?;
+    let body: Value =
+        serde_json::from_slice(&body).map_err(|err| format!("invalid json: {err}"))?;
     crate::catalog::parse_models(&body).ok_or_else(|| "unrecognized model list".to_string())
 }
 
@@ -397,6 +421,7 @@ pub(super) async fn health_tick_provider(
             );
             note_circuit_result(&state, &target, outcome.status, Some(probe_gen));
         }
+        Err(ProxyError::Capacity | ProxyError::ResponseTooLarge) => {}
         Err(err) => {
             state.note_health(
                 &target.provider.id,
@@ -552,7 +577,7 @@ mod tests {
         cfg.server.state_dir = dir.display().to_string();
         let state = AppState::new(cfg.clone(), EnvFile::load(&env)).unwrap();
         let models = crate::catalog::parse_models(&json!({"data":[{"id":"dynamic"}]})).unwrap();
-        state.note_catalog("messages", models.clone());
+        assert!(state.publish_catalog([("messages".into(), models.clone())].into()));
         state
             .circuits()
             .force_open("messages", "auth_failed", Duration::ZERO);
@@ -570,7 +595,7 @@ mod tests {
         assert_eq!(state.circuits().view("messages").state, CircuitState::Open);
         cfg.providers.clear();
         state.reload(cfg, EnvFile::load(&env)).unwrap();
-        old.note_catalog("messages", models);
+        assert!(!old.publish_catalog([("messages".into(), models)].into()));
         assert!(state.catalog_snapshot().is_empty());
         assert!(state.provider_health("messages").last_error.is_none());
         assert_eq!(

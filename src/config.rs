@@ -58,6 +58,22 @@ fn default_max_body_bytes() -> usize {
     DEFAULT_MAX_BODY_BYTES
 }
 
+fn default_max_response_bytes() -> usize {
+    16 * 1024 * 1024
+}
+
+fn default_max_buffered_bytes() -> usize {
+    128 * 1024 * 1024
+}
+
+fn default_body_read_timeout_s() -> u64 {
+    60
+}
+
+fn default_stream_write_timeout_s() -> u64 {
+    30
+}
+
 fn default_request_timeout_s() -> u64 {
     DEFAULT_REQUEST_TIMEOUT_S
 }
@@ -119,6 +135,14 @@ pub struct ServerConfig {
     pub listen: String,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: usize,
+    #[serde(default = "default_max_buffered_bytes")]
+    pub max_buffered_bytes: usize,
+    #[serde(default = "default_body_read_timeout_s")]
+    pub body_read_timeout_s: u64,
+    #[serde(default = "default_stream_write_timeout_s")]
+    pub stream_write_timeout_s: u64,
     #[serde(default = "default_request_timeout_s")]
     pub request_timeout_s: u64,
     #[serde(default = "default_stream_idle_timeout_s")]
@@ -140,6 +164,10 @@ impl Default for ServerConfig {
         Self {
             listen: default_listen(),
             max_body_bytes: default_max_body_bytes(),
+            max_response_bytes: default_max_response_bytes(),
+            max_buffered_bytes: default_max_buffered_bytes(),
+            body_read_timeout_s: default_body_read_timeout_s(),
+            stream_write_timeout_s: default_stream_write_timeout_s(),
             request_timeout_s: default_request_timeout_s(),
             stream_idle_timeout_s: default_stream_idle_timeout_s(),
             stream_header_timeout_s: default_stream_header_timeout_s(),
@@ -434,6 +462,22 @@ impl Config {
         }
         if self.server.max_body_bytes == 0 {
             issues.push(err("max_body_invalid", "server.max_body_bytes must be > 0"));
+        }
+        for (name, invalid) in [
+            ("max_response_bytes", self.server.max_response_bytes == 0),
+            ("max_buffered_bytes", self.server.max_buffered_bytes == 0),
+            ("body_read_timeout_s", self.server.body_read_timeout_s == 0),
+            (
+                "stream_write_timeout_s",
+                self.server.stream_write_timeout_s == 0,
+            ),
+        ] {
+            if invalid {
+                issues.push(err(
+                    "server_limit_invalid",
+                    format!("server.{name} must be > 0"),
+                ));
+            }
         }
         if self.server.request_timeout_s == 0 {
             issues.push(err(
@@ -817,6 +861,10 @@ pub const CONFIG_TEMPLATE: &str = r#"# umsp — AI Gateway configuration
 [server]
 listen = "127.0.0.1:3460"
 max_body_bytes = 52428800
+max_response_bytes = 16777216
+max_buffered_bytes = 134217728
+body_read_timeout_s = 60
+stream_write_timeout_s = 30
 request_timeout_s = 600
 stream_idle_timeout_s = 300
 stream_header_timeout_s = 300

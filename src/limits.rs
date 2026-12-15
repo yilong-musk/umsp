@@ -220,14 +220,46 @@ impl BudgetStore {
             .map_or(0, |(amount, _)| amount)
     }
 
-    pub fn charge(&self, client: &str, tokens: u64) -> std::io::Result<u64> {
-        let _io = self.io_lock();
-        {
-            let mut inner = self.lock();
-            add_tokens(&mut inner.used, client, tokens);
-            add_tokens(&mut inner.unpersisted, client, tokens);
+    pub(crate) fn settle_charge(
+        &self,
+        request_id: &str,
+        client: &str,
+        reported: u64,
+        use_reservation: bool,
+    ) -> bool {
+        let mut inner = self.lock();
+        let held = inner
+            .pending
+            .remove(request_id)
+            .map_or(0, |(amount, _)| amount);
+        let tokens = if use_reservation {
+            reported.max(held)
+        } else {
+            reported
+        };
+        if tokens == 0 {
+            return false;
         }
-        self.sync_usage(None)?;
+        Self::stage_charge(&mut inner, client, tokens);
+        true
+    }
+
+    fn stage_charge(inner: &mut BudgetInner, client: &str, tokens: u64) {
+        add_tokens(&mut inner.used, client, tokens);
+        add_tokens(&mut inner.unpersisted, client, tokens);
+    }
+
+    pub(crate) fn flush(&self) -> std::io::Result<()> {
+        let _io = self.io_lock();
+        if self.lock().unpersisted.is_empty() {
+            return Ok(());
+        }
+        self.sync_usage(None).map(|_| ())
+    }
+
+    pub fn charge(&self, client: &str, tokens: u64) -> std::io::Result<u64> {
+        Self::stage_charge(&mut self.lock(), client, tokens);
+        self.flush()?;
         Ok(self.used(client))
     }
 
@@ -239,29 +271,35 @@ impl BudgetStore {
     // The caller holds the I/O lock. Only replay deltas missing from disk so
     // a concurrent CLI reset is preserved and failed writes never lose charges.
     fn sync_usage(&self, reset: Option<&str>) -> std::io::Result<bool> {
-        let path = self.lock().path.clone();
+        let (path, pending) = {
+            let mut inner = self.lock();
+            (inner.path.clone(), std::mem::take(&mut inner.unpersisted))
+        };
         let result = (|| {
             let _file = UsageFileLock::acquire(&path)?;
             let mut used = read_usage(&path)?;
-            let dirty = {
-                let inner = self.lock();
-                for (client, tokens) in &inner.unpersisted {
-                    add_tokens(&mut used, client, *tokens);
-                }
-                !inner.unpersisted.is_empty()
-            };
+            for (client, tokens) in &pending {
+                add_tokens(&mut used, client, *tokens);
+            }
             let removed = reset.is_some_and(|client| used.remove(client).is_some());
-            if dirty || removed {
+            if !pending.is_empty() || removed {
                 write_usage(&path, &used)?;
             }
             let mut inner = self.lock();
+            // Charges arriving during the write belong to the next batch.
+            for (client, tokens) in &inner.unpersisted {
+                add_tokens(&mut used, client, *tokens);
+            }
             inner.used = used;
-            inner.unpersisted.clear();
             inner.unavailable = false;
             Ok(removed)
         })();
         if result.is_err() {
-            self.lock().unavailable = true;
+            let mut inner = self.lock();
+            for (client, tokens) in pending {
+                add_tokens(&mut inner.unpersisted, &client, tokens);
+            }
+            inner.unavailable = true;
         }
         result
     }
