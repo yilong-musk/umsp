@@ -126,6 +126,15 @@ umsp usage prune --before 30d        # equivalent form (mutually exclusive with 
 traffic in the window; a provider that was removed from the config still appears while the ledger
 holds rows for it. Tokens are booked to the instance that actually served the request.
 
+`usage summary` and the `usage by-*` commands aggregate records as they scan the daily files.
+Memory grows with the longest line and the number of distinct keys in the output.
+
+These reports and `logs export` skip unreadable files and malformed rows. Invalid UTF-8 now
+affects only the damaged line. Earlier versions skipped the entire file. If a read fails partway
+through a file, the commands retain earlier records and continue with the next file. Archive
+refresh stops on read errors or malformed records, but can defer an incomplete final line.
+Pruning also rejects incomplete records.
+
 The ledger is pruned after `log_retention_days` (30 days by default), so lifetime questions use the
 durable hourly archive instead:
 
@@ -337,6 +346,40 @@ Now a single line is one `write_all` plus an in-process mutex. See
 
 ---
 
+## Usage query benchmark
+
+The table shows medians from three runs on an Intel Core i5-12400 under Linux x86-64
+(WSL2) with Rust 1.94.1 release builds. Each synthetic daily ledger held 1,000,000 rows
+(364,424,299 bytes) across 32 clients, four providers, eight models and three protocols.
+
+| Query | Peak RSS at `4f69e58` | Peak RSS with streaming aggregation | Reduction | Elapsed before / after |
+|---|---:|---:|---:|---:|
+| `usage summary --json` | 1,002,112 KiB | 6,272 KiB | 99.4% | 1.66 s / 0.89 s |
+| `usage by-client --json` | 1,002,240 KiB | 6,144 KiB | 99.4% | 2.86 s / 0.80 s |
+
+To reproduce on Linux, run these commands from the repository root with Python 3 and GNU time
+at `/usr/bin/time`. The first comparison uses 10,000 rows. For the million-row run, allow
+350 MiB for the temporary ledger and at least 1 GiB of free memory for the baseline query.
+
+```bash
+(
+  set -eu
+  base=$(mktemp -d)
+  trap 'rm -rf "$base"' EXIT
+  git archive 4f69e58 | tar -x -C "$base"
+  cargo build --release --locked --manifest-path "$base/Cargo.toml" --target-dir "$base/target"
+  cargo build --release --locked --target-dir target
+  python3 scripts/bench-usage.py "$base/target/release/umsp" target/release/umsp
+  for run in 1 2 3; do
+    python3 scripts/bench-usage.py "$base/target/release/umsp" target/release/umsp --rows 1000000
+  done
+)
+```
+
+The script runs both binaries against the same temporary JSONL file. It checks the request
+and client counts, then compares the JSON responses after removing only `until`. Both queries
+matched at both sizes. Timings exclude data generation and depend on the host and file cache.
+
 ## Build verification
 
 CI runs the workspace tests on stable Rust and the minimum version from `Cargo.toml`.
@@ -348,9 +391,8 @@ for local commands.
 
 - `/metrics` aggregates only in process memory and resets on restart; there is no remote storage and
   no multi-replica aggregation (single-instance gateway, within this milestone's scope).
-- `umsp usage` scans JSONL synchronously; at the million-lines-per-day level it gets slow (measured
-  about 0.4 s for 128k lines). Log retention relies on manually/scheduled
-  `umsp usage prune --days N`.
+- Usage queries scan the selected JSONL files synchronously. Wider date ranges cost more time.
+  Run or schedule `umsp usage prune --days N` to limit how much raw data stays on disk.
 - The gateway does not terminate TLS or enforce request-rate limits (RPM); put it behind a reverse
   proxy (see [source IP attribution](configuration.md#source-ip-attribution) for the
   `X-Forwarded-For` requirements). Multi-replica/Redis aggregation and a UI are not implemented.
