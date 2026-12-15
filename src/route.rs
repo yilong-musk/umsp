@@ -191,15 +191,15 @@ impl RouteTable {
     pub fn note_conversation(&mut self, key: &str, provider: &str, now: Instant) {
         self.conversations
             .retain(|_, entry| now.saturating_duration_since(entry.recorded_at) < CONVERSATION_TTL);
-        if self.conversations.len() >= CONVERSATION_MAX && !self.conversations.contains_key(key) {
-            if let Some(oldest) = self
+        if self.conversations.len() >= CONVERSATION_MAX
+            && !self.conversations.contains_key(key)
+            && let Some(oldest) = self
                 .conversations
                 .iter()
                 .min_by_key(|(_, entry)| entry.recorded_at)
                 .map(|(key, _)| key.clone())
-            {
-                self.conversations.remove(&oldest);
-            }
+        {
+            self.conversations.remove(&oldest);
         }
         self.conversations.insert(
             key.to_string(),
@@ -299,40 +299,38 @@ impl RouteTable {
     ) -> Plan {
         let mut drop = None;
         let mut live_pin = None;
-        if use_pin {
-            if let Some(pin) = self.pins.get(model) {
-                let reason = if now.saturating_duration_since(pin.recorded_at) > pin.ttl {
-                    Some(PinDrop::Expired)
-                } else if excluded.contains(&pin.provider_id) {
-                    Some(PinDrop::Unreachable)
-                } else if !candidates.iter().any(|id| id == &pin.provider_id) {
-                    Some(PinDrop::Ineligible)
-                } else if !self.healthy(
-                    &pin.provider_id,
-                    closed.get(&pin.provider_id).copied().unwrap_or(false),
-                    now,
-                ) {
-                    Some(PinDrop::Unhealthy)
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    drop = Some((pin.provider_id.clone(), reason));
-                } else {
-                    live_pin = Some(pin.provider_id.clone());
-                }
+        if use_pin && let Some(pin) = self.pins.get(model) {
+            let reason = if now.saturating_duration_since(pin.recorded_at) > pin.ttl {
+                Some(PinDrop::Expired)
+            } else if excluded.contains(&pin.provider_id) {
+                Some(PinDrop::Unreachable)
+            } else if !candidates.iter().any(|id| id == &pin.provider_id) {
+                Some(PinDrop::Ineligible)
+            } else if !self.healthy(
+                &pin.provider_id,
+                closed.get(&pin.provider_id).copied().unwrap_or(false),
+                now,
+            ) {
+                Some(PinDrop::Unhealthy)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                drop = Some((pin.provider_id.clone(), reason));
+            } else {
+                live_pin = Some(pin.provider_id.clone());
             }
         }
 
-        if let Some(preferred) = preferred {
-            if self.selectable(preferred, candidates, excluded, closed, now) {
-                let mut plan = self.ranked(candidates, billing, excluded, closed, now, drop);
-                if let Some(position) = plan.provider_ids.iter().position(|id| id == preferred) {
-                    let id = plan.provider_ids.remove(position);
-                    plan.provider_ids.insert(0, id);
-                }
-                return plan;
+        if let Some(preferred) = preferred
+            && self.selectable(preferred, candidates, excluded, closed, now)
+        {
+            let mut plan = self.ranked(candidates, billing, excluded, closed, now, drop);
+            if let Some(position) = plan.provider_ids.iter().position(|id| id == preferred) {
+                let id = plan.provider_ids.remove(position);
+                plan.provider_ids.insert(0, id);
             }
+            return plan;
         }
 
         if let Some(pin) = live_pin {
@@ -437,10 +435,10 @@ impl RouteTable {
         if !windows.is_empty() {
             return windows.iter().all(|window| window.remaining_fraction > 0.0);
         }
-        if let Some(balance) = fresh_balance(capacity, now) {
-            if !balance.is_available || balance.total.is_some_and(|total| total <= 0.0) {
-                return false;
-            }
+        if let Some(balance) = fresh_balance(capacity, now)
+            && (!balance.is_available || balance.total.is_some_and(|total| total <= 0.0))
+        {
+            return false;
         }
         true
     }

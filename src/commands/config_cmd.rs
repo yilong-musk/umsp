@@ -24,15 +24,14 @@ pub fn run(path: &Path, cmd: ConfigCmd, json: bool) -> Result<i32> {
                     UmspError::other("CONFIG", format!("cannot serialize config: {e}"))
                 })?
             };
-            if redact {
-                if let Some(clients) = value.get_mut("clients").and_then(|c| c.as_array_mut()) {
-                    for client in clients {
-                        if let Some(obj) = client.as_object_mut() {
-                            if let Some(hash) = obj.get("key_hash").and_then(|v| v.as_str()) {
-                                let prefix: String = hash.chars().take(14).collect();
-                                obj.insert("key_hash".to_string(), json!(format!("{prefix}…")));
-                            }
-                        }
+            if redact && let Some(clients) = value.get_mut("clients").and_then(|c| c.as_array_mut())
+            {
+                for client in clients {
+                    if let Some(obj) = client.as_object_mut()
+                        && let Some(hash) = obj.get("key_hash").and_then(|v| v.as_str())
+                    {
+                        let prefix: String = hash.chars().take(14).collect();
+                        obj.insert("key_hash".to_string(), json!(format!("{prefix}…")));
                     }
                 }
             }

@@ -333,6 +333,13 @@ Now a single line is one `write_all` plus an in-process mutex. See
 
 ---
 
+## Build verification
+
+CI runs the workspace tests on stable Rust and the minimum version from `Cargo.toml`.
+Both jobs use the committed lockfile. The static Linux musl release build depends on
+both test jobs and the dependency policy check. See [Contributing](../CONTRIBUTING.md)
+for local commands.
+
 ## Known limitations
 
 - `/metrics` aggregates only in process memory and resets on restart; there is no remote storage and

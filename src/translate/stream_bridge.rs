@@ -268,10 +268,10 @@ impl StreamDecoder {
         }
         // Pi tool-call events carry an `id` at the top level; treating it as a
         // response id would rename the client response after a tool call.
-        if self.from != Proto::Pi {
-            if let Some(id) = extract_response_id(&value) {
-                out.push(StreamEvent::ResponseId(id));
-            }
+        if self.from != Proto::Pi
+            && let Some(id) = extract_response_id(&value)
+        {
+            out.push(StreamEvent::ResponseId(id));
         }
         let kind = event
             .name
@@ -448,34 +448,33 @@ impl StreamDecoder {
                 }
             }
             "response.output_text.done" => {
-                if !self.responses_text_seen {
-                    if let Some(text) = value
+                if !self.responses_text_seen
+                    && let Some(text) = value
                         .get("text")
                         .and_then(Value::as_str)
                         .filter(|t| !t.is_empty())
-                    {
-                        self.responses_text_seen = true;
-                        out.push(StreamEvent::TextDelta(text.to_string()));
-                    }
+                {
+                    self.responses_text_seen = true;
+                    out.push(StreamEvent::TextDelta(text.to_string()));
                 }
             }
             "response.output_item.added" => {
-                if let Some(item) = value.get("item").and_then(Value::as_object) {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let id = item
-                            .get("call_id")
-                            .or_else(|| item.get("id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("call_unknown")
-                            .to_string();
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("function")
-                            .to_string();
-                        self.responses_open_tool = Some((id.clone(), String::new()));
-                        out.push(StreamEvent::ToolStart { id, name });
-                    }
+                if let Some(item) = value.get("item").and_then(Value::as_object)
+                    && item.get("type").and_then(Value::as_str) == Some("function_call")
+                {
+                    let id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_unknown")
+                        .to_string();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("function")
+                        .to_string();
+                    self.responses_open_tool = Some((id.clone(), String::new()));
+                    out.push(StreamEvent::ToolStart { id, name });
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -535,12 +534,11 @@ impl StreamDecoder {
                     .as_ref()
                     .is_some_and(|(open_id, _)| call_id == Some(open_id.as_str()));
                 if matched {
-                    if let Some((_, streamed)) = self.responses_open_tool.take() {
-                        if let Some(rest) = arguments.strip_prefix(&streamed) {
-                            if !rest.is_empty() {
-                                out.push(StreamEvent::ToolArgs(rest.to_string()));
-                            }
-                        }
+                    if let Some((_, streamed)) = self.responses_open_tool.take()
+                        && let Some(rest) = arguments.strip_prefix(&streamed)
+                        && !rest.is_empty()
+                    {
+                        out.push(StreamEvent::ToolArgs(rest.to_string()));
                     }
                     out.push(StreamEvent::ToolEnd);
                 } else if !arguments.is_empty() || item.get("name").is_some() {
@@ -743,14 +741,13 @@ impl StreamDecoder {
                     .get(&content_index)
                     .copied()
                     .unwrap_or(false);
-                if !seen {
-                    if let Some(content) = value
+                if !seen
+                    && let Some(content) = value
                         .get("content")
                         .and_then(Value::as_str)
                         .filter(|content| !content.is_empty())
-                    {
-                        out.push(StreamEvent::TextDelta(content.to_string()));
-                    }
+                {
+                    out.push(StreamEvent::TextDelta(content.to_string()));
                 }
                 self.pi_text_seen.remove(&content_index);
             }
@@ -797,15 +794,15 @@ impl StreamDecoder {
                         other => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
                     });
                 if let Some((index, _, _, streamed)) = self.pi_open_tool.take() {
-                    if index == content_index {
-                        if let Some(full) = full {
-                            // `toolcall_end` is authoritative; emit only the
-                            // suffix the deltas did not already cover.
-                            if let Some(rest) = full.strip_prefix(streamed.as_str()) {
-                                if !rest.is_empty() {
-                                    out.push(StreamEvent::ToolArgs(rest.to_string()));
-                                }
-                            }
+                    if index == content_index
+                        && let Some(full) = full
+                    {
+                        // `toolcall_end` is authoritative; emit only the
+                        // suffix the deltas did not already cover.
+                        if let Some(rest) = full.strip_prefix(streamed.as_str())
+                            && !rest.is_empty()
+                        {
+                            out.push(StreamEvent::ToolArgs(rest.to_string()));
                         }
                     }
                     // Close the open block even if the indexes disagree; an

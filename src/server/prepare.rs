@@ -256,16 +256,15 @@ pub(super) async fn prepare_request(
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok())
+        && len > max_body
     {
-        if len > max_body {
-            return Err(reject(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request_too_large",
-                "",
-                len as u64,
-                format!("request body {len} bytes exceeds the {max_body} byte limit"),
-            ));
-        }
+        return Err(reject(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+            "",
+            len as u64,
+            format!("request body {len} bytes exceeds the {max_body} byte limit"),
+        ));
     }
 
     use super::buffer::{ReadError, collect};

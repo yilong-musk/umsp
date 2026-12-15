@@ -60,7 +60,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let bytes = s.as_bytes();
@@ -303,14 +303,13 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8], mode: u32) -> std::io:
 /// are client-controlled and never consulted.
 pub fn effective_client_ip(peer: Option<IpAddr>, xff: Option<&str>) -> IpAddr {
     let peer = peer.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    if peer.is_loopback() {
-        if let Some(ip) = xff
+    if peer.is_loopback()
+        && let Some(ip) = xff
             .and_then(|value| value.rsplit(',').next())
             .map(str::trim)
             .and_then(|entry| entry.parse::<IpAddr>().ok())
-        {
-            return ip;
-        }
+    {
+        return ip;
     }
     peer
 }

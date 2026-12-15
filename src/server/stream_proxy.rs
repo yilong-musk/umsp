@@ -506,14 +506,14 @@ impl ChatCarry {
                     .into_iter()
                     .flatten()
                 {
-                    if let Some(id) = call.get("id").and_then(serde_json::Value::as_str) {
-                        if !self.calls.iter().any(|known| known == id) {
-                            if self.calls.len() >= 128 || id.len() > 1024 {
-                                self.incomplete = true;
-                                return;
-                            }
-                            self.calls.push(id.to_string());
+                    if let Some(id) = call.get("id").and_then(serde_json::Value::as_str)
+                        && !self.calls.iter().any(|known| known == id)
+                    {
+                        if self.calls.len() >= 128 || id.len() > 1024 {
+                            self.incomplete = true;
+                            return;
                         }
+                        self.calls.push(id.to_string());
                     }
                 }
             }
@@ -626,11 +626,11 @@ pub(super) async fn pump_stream(
                         if let Some(carry) = &mut carry {
                             carry.push(&out);
                         }
-                        if !out.is_empty() {
-                            if let Err(code) = deliver_buffer(&tx, out, budget, timeout).await {
-                                delivery_error = Some(code);
-                                break StreamEnd::Disconnected;
-                            }
+                        if !out.is_empty()
+                            && let Err(code) = deliver_buffer(&tx, out, budget, timeout).await
+                        {
+                            delivery_error = Some(code);
+                            break StreamEnd::Disconnected;
                         }
                         bytes_out += len;
                         ka_deadline = tokio::time::Instant::now() + keepalive;

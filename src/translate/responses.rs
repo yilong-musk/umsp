@@ -200,11 +200,11 @@ pub(super) fn parse_response(obj: &Map<String, Value>) -> Result<super::ParsedRe
                     namespace: None,
                 }),
                 Some("reasoning") => {
-                    if let Some(envelope) = item.get("encrypted_content").and_then(Value::as_str) {
-                        if let Some(blocks) = super::decode_claude_envelope(envelope) {
-                            thinking.extend(blocks);
-                            continue;
-                        }
+                    if let Some(envelope) = item.get("encrypted_content").and_then(Value::as_str)
+                        && let Some(blocks) = super::decode_claude_envelope(envelope)
+                    {
+                        thinking.extend(blocks);
+                        continue;
                     }
                     let summary = text_of(item.get("summary"));
                     if !summary.is_empty() {
@@ -421,17 +421,17 @@ fn parse_responses_item(item: &Value, canon: &mut CanonRequest) {
 }
 
 fn reasoning_parts(obj: &Map<String, Value>) -> Vec<Part> {
-    if let Some(envelope) = obj.get("encrypted_content").and_then(Value::as_str) {
-        if let Some(blocks) = super::decode_claude_envelope(envelope) {
-            return blocks
-                .into_iter()
-                .map(|block| Part::Thinking {
-                    text: block.text,
-                    signature: block.signature,
-                    redacted: block.redacted,
-                })
-                .collect();
-        }
+    if let Some(envelope) = obj.get("encrypted_content").and_then(Value::as_str)
+        && let Some(blocks) = super::decode_claude_envelope(envelope)
+    {
+        return blocks
+            .into_iter()
+            .map(|block| Part::Thinking {
+                text: block.text,
+                signature: block.signature,
+                redacted: block.redacted,
+            })
+            .collect();
     }
     let summary = text_of(obj.get("summary"));
     if summary.is_empty() {

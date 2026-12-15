@@ -121,18 +121,16 @@ fn timestamp_text(value: Option<&Value>) -> Option<DateTime<Utc>> {
 /// 5-hour window (300 minutes).
 pub fn parse_kimi(value: &Value) -> Vec<QuotaWindow> {
     let mut windows = Vec::new();
-    if let Some(usage) = value.get("usage") {
-        if let (Some(limit), Some(remaining)) =
+    if let Some(usage) = value.get("usage")
+        && let (Some(limit), Some(remaining)) =
             (number(usage.get("limit")), number(usage.get("remaining")))
-        {
-            if let Some(remaining_fraction) = fraction(remaining, limit) {
-                windows.push(QuotaWindow {
-                    duration: WEEK,
-                    remaining_fraction,
-                    reset_at: timestamp_rfc3339(usage.get("resetTime")),
-                });
-            }
-        }
+        && let Some(remaining_fraction) = fraction(remaining, limit)
+    {
+        windows.push(QuotaWindow {
+            duration: WEEK,
+            remaining_fraction,
+            reset_at: timestamp_rfc3339(usage.get("resetTime")),
+        });
     }
     if let Some(limits) = value.get("limits").and_then(Value::as_array) {
         for entry in limits {

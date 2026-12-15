@@ -147,14 +147,14 @@ fn update_day(
             && source.len > p.source.len
             && p.offset <= p.source.len
     });
-    if let Some(previous) = prior {
-        if boundary(&mut file, previous.offset)? == previous.boundary {
-            for line in io::BufReader::new(fs::File::open(archive)?).lines() {
-                let row: HourRow = serde_json::from_str(&line?).map_err(io::Error::other)?;
-                buckets.insert((row.hour.clone(), row.provider.clone()), row);
-            }
-            offset = previous.offset;
+    if let Some(previous) = prior
+        && boundary(&mut file, previous.offset)? == previous.boundary
+    {
+        for line in io::BufReader::new(fs::File::open(archive)?).lines() {
+            let row: HourRow = serde_json::from_str(&line?).map_err(io::Error::other)?;
+            buckets.insert((row.hour.clone(), row.provider.clone()), row);
         }
+        offset = previous.offset;
     }
     file.seek(SeekFrom::Start(offset))?;
     let mut reader = io::BufReader::new((&mut file).take(source.len - offset));

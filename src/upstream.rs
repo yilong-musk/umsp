@@ -101,24 +101,23 @@ fn with_env_proxy(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder
     let http = env_proxy(&["HTTP_PROXY", "http_proxy"]);
     let all = env_proxy(&["ALL_PROXY", "all_proxy"]);
     let mut installed = false;
-    if let Some(url) = https {
-        if let Ok(proxy) = reqwest::Proxy::https(url) {
-            builder = builder.proxy(proxy.no_proxy(loopback_no_proxy()));
-            installed = true;
-        }
+    if let Some(url) = https
+        && let Ok(proxy) = reqwest::Proxy::https(url)
+    {
+        builder = builder.proxy(proxy.no_proxy(loopback_no_proxy()));
+        installed = true;
     }
-    if let Some(url) = http {
-        if let Ok(proxy) = reqwest::Proxy::http(url) {
-            builder = builder.proxy(proxy.no_proxy(loopback_no_proxy()));
-            installed = true;
-        }
+    if let Some(url) = http
+        && let Ok(proxy) = reqwest::Proxy::http(url)
+    {
+        builder = builder.proxy(proxy.no_proxy(loopback_no_proxy()));
+        installed = true;
     }
-    if !installed {
-        if let Some(url) = all {
-            if let Ok(proxy) = reqwest::Proxy::all(url) {
-                builder = builder.proxy(proxy.no_proxy(loopback_no_proxy()));
-            }
-        }
+    if !installed
+        && let Some(url) = all
+        && let Ok(proxy) = reqwest::Proxy::all(url)
+    {
+        builder = builder.proxy(proxy.no_proxy(loopback_no_proxy()));
     }
     builder
 }
@@ -265,15 +264,15 @@ fn content_text(value: Option<&Value>) -> Option<String> {
     }
     let parts = value.as_array()?;
     for part in parts {
-        if let Some(text) = part.get("text").and_then(Value::as_str).map(str::trim) {
-            if !text.is_empty() {
-                return Some(text.to_string());
-            }
+        if let Some(text) = part.get("text").and_then(Value::as_str).map(str::trim)
+            && !text.is_empty()
+        {
+            return Some(text.to_string());
         }
-        if let Some(text) = part.as_str().map(str::trim) {
-            if !text.is_empty() {
-                return Some(text.to_string());
-            }
+        if let Some(text) = part.as_str().map(str::trim)
+            && !text.is_empty()
+        {
+            return Some(text.to_string());
         }
     }
     None
@@ -301,10 +300,10 @@ pub fn normalize_retry_after(headers: &mut [(HeaderName, HeaderValue)]) {
         if text.trim().parse::<u64>().is_ok() {
             continue;
         }
-        if let Some(seconds) = http_date_seconds_from_now(text) {
-            if let Ok(new_value) = HeaderValue::from_str(&seconds.to_string()) {
-                *value = new_value;
-            }
+        if let Some(seconds) = http_date_seconds_from_now(text)
+            && let Ok(new_value) = HeaderValue::from_str(&seconds.to_string())
+        {
+            *value = new_value;
         }
     }
 }

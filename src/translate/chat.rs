@@ -468,10 +468,10 @@ fn chat_tool_choice(choice: &ToolChoice) -> Value {
 }
 
 fn chat_content(parts: &[Part]) -> Value {
-    if parts.len() == 1 {
-        if let Part::Text(text) = &parts[0] {
-            return json!(text);
-        }
+    if parts.len() == 1
+        && let Part::Text(text) = &parts[0]
+    {
+        return json!(text);
     }
     if parts.is_empty() {
         return json!("");

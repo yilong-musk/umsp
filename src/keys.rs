@@ -56,26 +56,26 @@ pub fn authenticate<'a>(clients: &'a [Client], presented: &str) -> Option<&'a Cl
 
 /// Pull a key from `Authorization: Bearer ...` or `x-api-key: ...`.
 pub fn extract_presented_key(headers: &axum::http::HeaderMap) -> Option<String> {
-    if let Some(value) = headers.get(axum::http::header::AUTHORIZATION) {
-        if let Ok(text) = value.to_str() {
-            let text = text.trim();
-            if let Some(rest) = text
-                .strip_prefix("Bearer ")
-                .or_else(|| text.strip_prefix("bearer "))
-            {
-                let rest = rest.trim();
-                if !rest.is_empty() {
-                    return Some(rest.to_string());
-                }
+    if let Some(value) = headers.get(axum::http::header::AUTHORIZATION)
+        && let Ok(text) = value.to_str()
+    {
+        let text = text.trim();
+        if let Some(rest) = text
+            .strip_prefix("Bearer ")
+            .or_else(|| text.strip_prefix("bearer "))
+        {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
             }
         }
     }
-    if let Some(value) = headers.get("x-api-key") {
-        if let Ok(text) = value.to_str() {
-            let text = text.trim();
-            if !text.is_empty() {
-                return Some(text.to_string());
-            }
+    if let Some(value) = headers.get("x-api-key")
+        && let Ok(text) = value.to_str()
+    {
+        let text = text.trim();
+        if !text.is_empty() {
+            return Some(text.to_string());
         }
     }
     None

@@ -63,10 +63,10 @@ impl EnvFile {
 
     /// Look up a secret: process env first, then the env file.
     pub fn get(&self, key: &str) -> Option<String> {
-        if let Ok(v) = std::env::var(key) {
-            if !v.trim().is_empty() {
-                return Some(v);
-            }
+        if let Ok(v) = std::env::var(key)
+            && !v.trim().is_empty()
+        {
+            return Some(v);
         }
         self.vars.get(key).cloned().filter(|v| !v.trim().is_empty())
     }
@@ -108,20 +108,19 @@ impl EnvFile {
         for line in existing.lines() {
             let trimmed = line.trim_start();
             let candidate = trimmed.strip_prefix("export ").unwrap_or(trimmed);
-            if let Some((k, _)) = candidate.split_once('=') {
-                if k.trim() == key {
-                    out.push_str(&format!("{key}={value}\n"));
-                    replaced = true;
-                    continue;
-                }
+            if let Some((k, _)) = candidate.split_once('=')
+                && k.trim() == key
+            {
+                out.push_str(&format!("{key}={value}\n"));
+                replaced = true;
+                continue;
             }
             // Drop a commented placeholder for the same key.
-            if let Some(rest) = trimmed.strip_prefix('#') {
-                if let Some((k, _)) = rest.split_once('=') {
-                    if k.trim() == key {
-                        continue;
-                    }
-                }
+            if let Some(rest) = trimmed.strip_prefix('#')
+                && let Some((k, _)) = rest.split_once('=')
+                && k.trim() == key
+            {
+                continue;
             }
             out.push_str(line);
             out.push('\n');
@@ -145,19 +144,18 @@ impl EnvFile {
             let trimmed = line.trim_start();
             let candidate = trimmed.strip_prefix("export ").unwrap_or(trimmed);
             if !candidate.starts_with('#') {
-                if let Some((k, _)) = candidate.split_once('=') {
-                    if k.trim() == key {
-                        removed = true;
-                        continue;
-                    }
+                if let Some((k, _)) = candidate.split_once('=')
+                    && k.trim() == key
+                {
+                    removed = true;
+                    continue;
                 }
-            } else if let Some(rest) = candidate.strip_prefix('#') {
-                if let Some((k, _)) = rest.split_once('=') {
-                    if k.trim() == key {
-                        removed = true;
-                        continue;
-                    }
-                }
+            } else if let Some(rest) = candidate.strip_prefix('#')
+                && let Some((k, _)) = rest.split_once('=')
+                && k.trim() == key
+            {
+                removed = true;
+                continue;
             }
             out.push_str(line);
             out.push('\n');

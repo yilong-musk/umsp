@@ -95,11 +95,12 @@ impl Drop for ProbeGuard {
             Ok(map) => map,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(circuit) = map.get_mut(&self.provider) {
-            if circuit.probe_in_flight && circuit.probe_generation == self.generation {
-                circuit.probe_in_flight = false;
-                circuit.probe_started_at = None;
-            }
+        if let Some(circuit) = map.get_mut(&self.provider)
+            && circuit.probe_in_flight
+            && circuit.probe_generation == self.generation
+        {
+            circuit.probe_in_flight = false;
+            circuit.probe_started_at = None;
         }
     }
 }

@@ -418,23 +418,23 @@ pub fn strip_seals(body: &mut Value, seals: &HashSet<[u8; 32]>) -> bool {
         for mut item in input.drain(..) {
             if item.get("type").and_then(Value::as_str) == Some("reasoning") {
                 let mut removed = false;
-                if let Some(seal) = item.get("encrypted_content").and_then(Value::as_str) {
-                    if seals.contains(&seal_hash(seal)) {
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.remove("encrypted_content");
-                        }
-                        removed = true;
+                if let Some(seal) = item.get("encrypted_content").and_then(Value::as_str)
+                    && seals.contains(&seal_hash(seal))
+                {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("encrypted_content");
                     }
+                    removed = true;
                 }
                 if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
                     for part in parts {
-                        if let Some(seal) = part.get("signature").and_then(Value::as_str) {
-                            if seals.contains(&seal_hash(seal)) {
-                                if let Some(obj) = part.as_object_mut() {
-                                    obj.remove("signature");
-                                }
-                                removed = true;
+                        if let Some(seal) = part.get("signature").and_then(Value::as_str)
+                            && seals.contains(&seal_hash(seal))
+                        {
+                            if let Some(obj) = part.as_object_mut() {
+                                obj.remove("signature");
                             }
+                            removed = true;
                         }
                     }
                 }
@@ -524,14 +524,14 @@ pub fn remember_refused(conversation: &str, provider: &str, seals: &HashSet<[u8;
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     table.retain(|_, entry| now.duration_since(entry.at) < REFUSAL_TTL);
-    if table.len() >= REFUSAL_MAX && !table.contains_key(&key) {
-        if let Some(oldest) = table
+    if table.len() >= REFUSAL_MAX
+        && !table.contains_key(&key)
+        && let Some(oldest) = table
             .iter()
             .min_by_key(|(_, entry)| entry.at)
             .map(|(key, _)| key.clone())
-        {
-            table.remove(&oldest);
-        }
+    {
+        table.remove(&oldest);
     }
     let entry = table.entry(key).or_insert_with(|| Refusal {
         at: now,
@@ -593,14 +593,14 @@ fn remember_carry(conversation: &str, provider: &str, call_id: &str, blocks: Vec
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     table.retain(|_, entry| now.duration_since(entry.at) < CARRY_TTL);
-    if table.len() >= CARRY_MAX && !table.contains_key(&key) {
-        if let Some(oldest) = table
+    if table.len() >= CARRY_MAX
+        && !table.contains_key(&key)
+        && let Some(oldest) = table
             .iter()
             .min_by_key(|(_, entry)| entry.at)
             .map(|(key, _)| key.clone())
-        {
-            table.remove(&oldest);
-        }
+    {
+        table.remove(&oldest);
     }
     if blocks.is_empty() {
         table.remove(&key);

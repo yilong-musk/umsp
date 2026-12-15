@@ -73,13 +73,13 @@ pub fn run_check(path: &Path, json: bool) -> Result<i32> {
                 env_ok = false;
             }
         }
-        if let Some(mode) = envfile::file_mode(&env_path) {
-            if mode & 0o077 != 0 {
-                warnings.push(json!({
-                    "code": "env_file_mode",
-                    "message": format!("{} has mode {:o}; expected 600", env_path.display(), mode)
-                }));
-            }
+        if let Some(mode) = envfile::file_mode(&env_path)
+            && mode & 0o077 != 0
+        {
+            warnings.push(json!({
+                "code": "env_file_mode",
+                "message": format!("{} has mode {:o}; expected 600", env_path.display(), mode)
+            }));
         }
         match state_dir_writable(cfg) {
             Ok(()) => {}

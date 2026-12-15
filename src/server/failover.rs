@@ -391,18 +391,17 @@ pub(super) fn note_circuit_result(
             // 400/403/404/422 and friends: never a circuit failure. A probe that
             // got an answer at all closes the circuit (the provider is reachable
             // and the key works).
-            if let Some(generation) = probe_gen {
-                if circuits
+            if let Some(generation) = probe_gen
+                && circuits
                     .record_probe_success(&target.provider.id, generation)
                     .is_some()
-                {
-                    plog_health(
-                        "circuit_close",
-                        &target.provider.id,
-                        &target.upstream,
-                        &format!("probe_reachable:http_{status}"),
-                    );
-                }
+            {
+                plog_health(
+                    "circuit_close",
+                    &target.provider.id,
+                    &target.upstream,
+                    &format!("probe_reachable:http_{status}"),
+                );
             }
         }
     }
@@ -790,10 +789,10 @@ where
                         }
                     }
                 }
-                if matches!(result, AttemptResult::Stream(_)) {
-                    if let Admission::Probe(guard) = admission {
-                        stream_probe = Some(guard);
-                    }
+                if matches!(result, AttemptResult::Stream(_))
+                    && let Admission::Probe(guard) = admission
+                {
+                    stream_probe = Some(guard);
                 }
                 (result, Some(inflight), attempt_quirks)
             }
@@ -805,42 +804,41 @@ where
                 .metrics()
                 .note_upstream_error(&target.provider.id, &code);
         }
-        if ctx.translate_buffered_response {
-            if let AttemptResult::Response(outcome) = &mut result {
-                if (200..300).contains(&outcome.status) && target.upstream_protocol != protocol_name
-                {
-                    match crate::translate::translate_response(
-                        &outcome.body,
-                        &target.upstream_protocol,
-                        protocol_name,
-                        &target.model.id,
-                    ) {
-                        Ok(body) => {
-                            let cfg = ctx.state.cfg();
-                            if body.len() > cfg.server.max_response_bytes {
-                                result = AttemptResult::Error(ProxyError::ResponseTooLarge);
-                            } else if outcome
-                                .lease
-                                .cover(body.len(), cfg.server.max_buffered_bytes)
-                                .is_err()
-                            {
-                                result = AttemptResult::Error(ProxyError::Capacity);
-                            } else {
-                                outcome.body = body;
-                            }
-                        }
-                        Err(message) => {
-                            cursor.skip_backend(&target.provider.id, &target.upstream);
-                            previous_reason = Some("translation_failed".to_string());
-                            if cursor.has_more() {
-                                previous = Some(target);
-                                continue;
-                            }
-                            translation_error = Some(message);
-                            last = Some((result, target, inflight));
-                            break;
-                        }
+        if ctx.translate_buffered_response
+            && let AttemptResult::Response(outcome) = &mut result
+            && (200..300).contains(&outcome.status)
+            && target.upstream_protocol != protocol_name
+        {
+            match crate::translate::translate_response(
+                &outcome.body,
+                &target.upstream_protocol,
+                protocol_name,
+                &target.model.id,
+            ) {
+                Ok(body) => {
+                    let cfg = ctx.state.cfg();
+                    if body.len() > cfg.server.max_response_bytes {
+                        result = AttemptResult::Error(ProxyError::ResponseTooLarge);
+                    } else if outcome
+                        .lease
+                        .cover(body.len(), cfg.server.max_buffered_bytes)
+                        .is_err()
+                    {
+                        result = AttemptResult::Error(ProxyError::Capacity);
+                    } else {
+                        outcome.body = body;
                     }
+                }
+                Err(message) => {
+                    cursor.skip_backend(&target.provider.id, &target.upstream);
+                    previous_reason = Some("translation_failed".to_string());
+                    if cursor.has_more() {
+                        previous = Some(target);
+                        continue;
+                    }
+                    translation_error = Some(message);
+                    last = Some((result, target, inflight));
+                    break;
                 }
             }
         }
@@ -848,10 +846,9 @@ where
             && translation_error.is_none()
             && result.is_success()
             && !matches!(result, AttemptResult::Stream(_))
+            && let Some(key) = cursor.conversation.as_deref()
         {
-            if let Some(key) = cursor.conversation.as_deref() {
-                ctx.state.note_conversation(key, &target.provider.id);
-            }
+            ctx.state.note_conversation(key, &target.provider.id);
         }
         previous_reason = Some(result.reason());
         let proceed = advance_route(
@@ -870,13 +867,13 @@ where
         break;
     }
 
-    if fallbacks_used > 0 {
-        if let Some(from) = first_provider {
-            guard
-                .record_mut()
-                .quirks
-                .push(format!("fallback_from:{from}"));
-        }
+    if fallbacks_used > 0
+        && let Some(from) = first_provider
+    {
+        guard
+            .record_mut()
+            .quirks
+            .push(format!("fallback_from:{from}"));
     }
     AttemptsOutcome {
         conversation: cursor.conversation,

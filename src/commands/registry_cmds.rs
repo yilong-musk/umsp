@@ -432,15 +432,14 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
     let previous = doc.doc.to_string();
     doc.ensure_table("providers").push(table);
     doc.save()?;
-    if let Some(key) = &new_key {
-        if let Err(err) =
+    if let Some(key) = &new_key
+        && let Err(err) =
             crate::envfile::EnvFile::set(&Config::resolve_env_path(), &api_key_env, key)
-        {
-            util::atomic_write(path, previous.as_bytes(), 0o600).map_err(|rollback| {
-                UmspError::config(format!("{err}; cannot restore config: {rollback}"))
-            })?;
-            return Err(err);
-        }
+    {
+        util::atomic_write(path, previous.as_bytes(), 0o600).map_err(|rollback| {
+            UmspError::config(format!("{err}; cannot restore config: {rollback}"))
+        })?;
+        return Err(err);
     }
     after_edit(path, no_reload)?;
 
