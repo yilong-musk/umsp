@@ -142,8 +142,17 @@ pub fn plan_claims_ok(
     if claims.get("iss").and_then(Value::as_str) != Some(ISSUER) {
         return Err("id token issuer is not auth.openai.com".into());
     }
-    if claims.get("aud").and_then(Value::as_str) != Some(audience) {
-        return Err("id token audience does not match the issued client".into());
+    // RFC 7519 allows aud to be a string or an array of strings.
+    let aud_matches = match claims.get("aud") {
+        Some(Value::String(aud)) => aud.as_str() == audience,
+        Some(Value::Array(items)) => items.iter().any(|item| item.as_str() == Some(audience)),
+        _ => false,
+    };
+    if !aud_matches {
+        return Err(format!(
+            "id token audience does not match the issued client ({})",
+            aud_shape(claims.get("aud"))
+        ));
     }
     if claims.get("nonce").and_then(Value::as_str) != Some(nonce) {
         return Err("id token nonce does not match this login".into());
@@ -162,6 +171,19 @@ pub fn plan_claims_ok(
         return Err("id token has no subject".into());
     }
     Ok(())
+}
+
+/// Shape-only diagnosis for rejection messages; never include claim values.
+fn aud_shape(aud: Option<&Value>) -> String {
+    match aud {
+        None => "aud is missing".to_string(),
+        Some(Value::String(_)) => "aud is string".to_string(),
+        Some(Value::Array(items)) => format!("aud is array(len={})", items.len()),
+        Some(Value::Null) => "aud is null".to_string(),
+        Some(Value::Bool(_)) => "aud is bool".to_string(),
+        Some(Value::Number(_)) => "aud is number".to_string(),
+        Some(Value::Object(_)) => "aud is object".to_string(),
+    }
 }
 
 pub fn scope_allows_plan(scope: &str) -> bool {
@@ -497,6 +519,75 @@ mod tests {
         assert!(plan_claims_ok(&token, "other", "oaiapp_1").is_err());
         let none = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
         assert!(plan_claims_ok(&format!("{none}.{payload}.x"), "nonce", "oaiapp_1").is_err());
+    }
+
+    fn plan_token(claims: Value) -> String {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
+        format!("{header}.{payload}.sig")
+    }
+
+    fn plan_claims_with_aud(aud: Value) -> Value {
+        let exp = crate::util::now_utc().as_second() + 600;
+        serde_json::json!({
+            "iss": ISSUER,
+            "aud": aud,
+            "nonce": "nonce",
+            "exp": exp,
+            "sub": "user",
+        })
+    }
+
+    #[test]
+    fn plan_claims_accept_an_array_audience_containing_the_issued_client() {
+        let token = plan_token(plan_claims_with_aud(serde_json::json!(["oaiapp_1"])));
+        assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_ok());
+        let token = plan_token(plan_claims_with_aud(serde_json::json!([
+            "oaiapp_other",
+            "oaiapp_1"
+        ])));
+        assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_ok());
+    }
+
+    #[test]
+    fn plan_claims_reject_an_array_audience_without_the_issued_client() {
+        let token = plan_token(plan_claims_with_aud(serde_json::json!(["oaiapp_other"])));
+        let err = plan_claims_ok(&token, "nonce", "oaiapp_1").unwrap_err();
+        assert!(err.contains("aud is array(len=1)"));
+        assert!(!err.contains("oaiapp_other"));
+        assert!(!err.contains("oaiapp_1"));
+        let token = plan_token(plan_claims_with_aud(serde_json::json!([])));
+        assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_err());
+        let token = plan_token(plan_claims_with_aud(serde_json::json!([7, true])));
+        assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_err());
+        let token = plan_token(plan_claims_with_aud(serde_json::json!(["oaiapp_1"])));
+        assert!(plan_claims_ok(&token, "other", "oaiapp_1").is_err());
+    }
+
+    #[test]
+    fn plan_claims_reject_a_mismatched_string_audience() {
+        let token = plan_token(plan_claims_with_aud(serde_json::json!("oaiapp_other")));
+        let err = plan_claims_ok(&token, "nonce", "oaiapp_1").unwrap_err();
+        assert!(err.contains("aud is string"));
+        assert!(!err.contains("oaiapp_other"));
+        assert!(!err.contains("oaiapp_1"));
+    }
+
+    #[test]
+    fn plan_claims_reject_missing_or_malformed_audience() {
+        let mut claims = plan_claims_with_aud(serde_json::json!("oaiapp_1"));
+        claims.as_object_mut().unwrap().remove("aud");
+        let err = plan_claims_ok(&plan_token(claims), "nonce", "oaiapp_1").unwrap_err();
+        assert!(err.contains("aud is missing"));
+        for aud in [
+            serde_json::json!(null),
+            serde_json::json!(7),
+            serde_json::json!(true),
+            serde_json::json!({"client": "oaiapp_1"}),
+        ] {
+            let token = plan_token(plan_claims_with_aud(aud));
+            assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_err());
+        }
     }
 
     #[test]
