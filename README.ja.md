@@ -176,6 +176,8 @@ umsp provider add --vendor grok && umsp login grok
 umsp provider add --vendor chatgpt && umsp login chatgpt
 ```
 
+ChatGPT のログイン結果はターミナルで確認してください。旧セッションでは、案内が表示された場合のみ、元のアカウントで `umsp login chatgpt --bind-legacy` を実行してください。
+
 Grok は CLI プロキシのサブスクリプション連携であり、公式 API ではありません。予告なく壊れることがあり、xAI の利用規約に反する可能性があり、アカウント停止を含みます。リスクを受け入れられるアカウントでのみ使ってください。ChatGPT は Sign in with ChatGPT を使います（`127.0.0.1` 上の PKCE）。詳細: [docs/model-routing.md](docs/model-routing.md)。
 
 ## ドキュメント

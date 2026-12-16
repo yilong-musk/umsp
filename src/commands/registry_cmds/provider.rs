@@ -7,6 +7,7 @@ use crate::cli::{ProviderAddArgs, ProviderCmd, ProviderTestArgs, VendorCmd};
 use crate::commands::config_edit::{self, ConfigDoc};
 use crate::config::{Config, PROTOCOLS};
 use crate::error::{Result, UmspError};
+use crate::sessions::{SessionFileLock, session_path};
 use crate::util;
 
 use super::after_edit;
@@ -128,20 +129,36 @@ pub fn run_provider(path: &Path, cmd: ProviderCmd, json: bool, no_reload: bool) 
         }
         ProviderCmd::Add(args) => add_provider(path, args, json, no_reload),
         ProviderCmd::Remove { id } => {
+            // Config-only ids such as `work..account` cannot have a session.
+            let file = session_path(&crate::config::sessions_dir(path), &id).ok();
+            let _lifecycle = file
+                .as_deref()
+                .map(SessionFileLock::try_lifecycle)
+                .transpose()?;
             let mut doc = ConfigDoc::load(path)?;
-            if !config_edit::remove_from_table_array(&mut doc.doc, "providers", "id", &id) {
-                return Err(UmspError::not_found(format!("provider '{id}' not found")));
-            }
+            let not_found = || UmspError::not_found(format!("provider '{id}' not found"));
+            let providers = doc
+                .doc
+                .get_mut("providers")
+                .and_then(|item| item.as_array_of_tables_mut())
+                .ok_or_else(not_found)?;
+            let (index, provider) = providers
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.get("id").and_then(|v| v.as_str()) == Some(&id))
+                .ok_or_else(not_found)?;
+            let oauth =
+                provider.get("auth").and_then(|v| v.as_str()) == Some(crate::config::AUTH_OAUTH);
+            let session = match file {
+                Some(file) if oauth => Some(SessionFileLock::try_acquire(file)?),
+                Some(file) => SessionFileLock::try_existing(file)?,
+                None => None,
+            };
+            providers.remove(index);
             doc.save()?;
+            let cleanup = session.map(|lock| lock.remove()).transpose();
             after_edit(path, no_reload)?;
-            if let Err(err) =
-                crate::sessions::remove_session(&crate::config::sessions_dir(path), &id)
-            {
-                eprintln!(
-                    "warning: provider '{id}' was removed but its session file could not be deleted: {}",
-                    err.message
-                );
-            }
+            cleanup?;
             crate::commands::emit(json, json!({"removed": id}), || {
                 format!("removed provider {id}")
             })
@@ -363,6 +380,8 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
         }
     };
     let id = unique_provider_id(&existing, &requested);
+    let file = session_path(&crate::config::sessions_dir(path), &id)?;
+    let _lifecycle = SessionFileLock::try_lifecycle(&file)?;
     let renamed_from = (id != requested).then(|| requested.clone());
     let oauth = spec.oauth;
     if oauth && args.api_key_env.is_some() {
@@ -393,6 +412,13 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
         Some(secret)
     };
 
+    let session = if oauth {
+        let lock = SessionFileLock::try_acquire(file)?;
+        lock.ensure_absent()?;
+        Some(lock)
+    } else {
+        None
+    };
     let protocols = spec.protocols.clone();
     let mut doc = ConfigDoc::load(path)?;
     let mut table = Table::new();
@@ -417,6 +443,7 @@ fn add_provider(path: &Path, args: ProviderAddArgs, json: bool, no_reload: bool)
     let previous = doc.doc.to_string();
     doc.ensure_table("providers").push(table);
     doc.save()?;
+    drop(session);
     if let Some(key) = &new_key
         && let Err(err) =
             crate::envfile::EnvFile::set(&Config::resolve_env_path(), &api_key_env, key)

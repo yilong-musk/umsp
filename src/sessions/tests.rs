@@ -18,8 +18,10 @@ fn debug_output_redacts_tokens() {
         client_id: String::new(),
         token_url: String::new(),
         resource: String::new(),
+        subject: Some("private-subject".into()),
     };
     let text = format!("{session:?}");
+    assert!(!text.contains("private-subject"));
     assert!(!text.contains("secret-access"), "{text}");
     assert!(!text.contains("secret-refresh"), "{text}");
     assert!(text.contains("redacted"), "{text}");
@@ -30,6 +32,131 @@ fn temp_dir(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn plan_store(tag: &str) -> SessionStore {
+    SessionStore::new(
+        temp_dir(tag),
+        crate::upstream::build_login_client().unwrap(),
+    )
+}
+
+fn plan_response() -> serde_json::Value {
+    serde_json::json!({"access_token":"test-access", "refresh_token":"test-refresh"})
+}
+
+#[tokio::test]
+async fn chatgpt_never_replaces_an_existing_registration() {
+    let store = plan_store("chatgpt-registration");
+    let token = plan_response();
+    store
+        .save_chatgpt("chatgpt", &token, "client", "account", None)
+        .await
+        .unwrap();
+    let saved = store
+        .chatgpt_registration("chatgpt", false)
+        .unwrap()
+        .unwrap();
+    let path = session_path(store.dir(), "chatgpt").unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for (client, subject, expected) in [
+        ("other", "account", Some(&saved)),
+        ("client", "wrong", Some(&saved)),
+        ("client", "account", None),
+    ] {
+        assert!(
+            store
+                .save_chatgpt("chatgpt", &token, client, subject, expected)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    store
+        .save_chatgpt("chatgpt", &token, "client", "account", Some(&saved))
+        .await
+        .unwrap();
+    let session = store.read(&path).unwrap();
+    let fresh = oauth::session_from_token(&token, Some(&session)).unwrap();
+    assert_eq!(fresh.subject.as_deref(), Some("account"));
+    assert_eq!(fresh.client_id, "client");
+    remove_session(store.dir(), "chatgpt").unwrap();
+    assert!(
+        store
+            .save_chatgpt("chatgpt", &token, "client", "account", Some(&saved))
+            .await
+            .is_err()
+    );
+    assert!(!path.exists());
+    std::fs::remove_dir_all(store.dir()).unwrap();
+}
+
+#[tokio::test]
+async fn logout_does_not_race_session_write() {
+    let store = plan_store("chatgpt-logout");
+    store
+        .save_chatgpt("chatgpt", &plan_response(), "client", "account", None)
+        .await
+        .unwrap();
+    let path = session_path(store.dir(), "chatgpt").unwrap();
+    let guard = acquire_file_lock("chatgpt", &path).await.unwrap();
+    assert!(remove_session(store.dir(), "chatgpt").is_err());
+    assert!(path.exists());
+    drop(guard);
+    assert!(remove_session(store.dir(), "chatgpt").unwrap());
+    std::fs::remove_dir_all(store.dir()).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_chatgpt_binding_is_explicit_and_one_time() {
+    let store = plan_store("legacy-chatgpt");
+    let path = session_path(store.dir(), "chatgpt").unwrap();
+    assert!(store.chatgpt_registration("chatgpt", true).is_err());
+    let mut legacy = plan_response();
+    legacy["expires_at"] = "2099-01-01T00:00:00Z".into();
+    legacy["client_id"] = "client".into();
+    legacy["token_url"] = crate::chatgpt_oauth::TOKEN_URL.into();
+    legacy["resource"] = crate::chatgpt_oauth::RESOURCE.into();
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    assert_eq!(store.access_token("chatgpt").await.unwrap(), "test-access");
+    assert!(store.chatgpt_registration("chatgpt", false).is_err());
+    let pending = store
+        .chatgpt_registration("chatgpt", true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.client_id, "client");
+    store
+        .save_chatgpt(
+            "chatgpt",
+            &plan_response(),
+            "client",
+            "account",
+            Some(&pending),
+        )
+        .await
+        .unwrap();
+    assert!(store.chatgpt_registration("chatgpt", true).is_err());
+    assert!(
+        store
+            .chatgpt_registration("chatgpt", false)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .save_chatgpt(
+                "chatgpt",
+                &plan_response(),
+                "client",
+                "other",
+                Some(&pending)
+            )
+            .await
+            .is_err()
+    );
+    std::fs::write(&path, "invalid").unwrap();
+    assert!(store.chatgpt_registration("chatgpt", false).is_err());
+    std::fs::remove_dir_all(store.dir()).unwrap();
 }
 
 #[test]

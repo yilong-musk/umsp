@@ -10,9 +10,12 @@ use serde_json::json;
 use crate::cli::{LoginArgs, LogoutArgs};
 use crate::config::Config;
 use crate::error::{Result, UmspError};
-use crate::sessions::SessionStore;
+use crate::sessions::{SessionFileLock, SessionStore, session_path};
 
 pub fn login(config_path: &Path, args: LoginArgs, json: bool) -> Result<i32> {
+    let dir = crate::config::sessions_dir(config_path);
+    let session = session_path(&dir, &args.provider)?;
+    let _lifecycle = SessionFileLock::try_lifecycle(&session)?;
     let cfg = Config::load(config_path)?;
     let provider = cfg.provider(&args.provider).ok_or_else(|| {
         UmspError::not_found(format!(
@@ -27,9 +30,8 @@ pub fn login(config_path: &Path, args: LoginArgs, json: bool) -> Result<i32> {
         )));
     }
     let provider_id = provider.id.clone();
-    let dir = crate::config::sessions_dir(config_path);
     let http = crate::upstream::build_login_client()?;
-    let store = SessionStore::new(dir.clone(), http);
+    let store = SessionStore::new(dir, http);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -38,14 +40,22 @@ pub fn login(config_path: &Path, args: LoginArgs, json: bool) -> Result<i32> {
     rt.block_on(async {
         match auth_flow {
             crate::adapter::AuthFlow::ChatGptOAuth => {
-                store.login_chatgpt(&provider_id, !args.no_browser).await
+                crate::chatgpt_oauth::login_with_binding(
+                    &store,
+                    &provider_id,
+                    !args.no_browser,
+                    args.bind_legacy,
+                )
+                .await
             }
             crate::adapter::AuthFlow::GrokOAuth | crate::adapter::AuthFlow::ApiKey => {
+                if args.bind_legacy {
+                    return Err(UmspError::usage("--bind-legacy is only for ChatGPT"));
+                }
                 store.login(&provider_id, !args.no_browser).await
             }
         }
     })?;
-    let session = dir.join(format!("{provider_id}.json"));
     crate::commands::emit(
         json,
         json!({

@@ -200,31 +200,12 @@ impl SessionStore {
         self.post_form(url, form).await
     }
 
-    pub(crate) fn save_chatgpt(
-        &self,
-        provider_id: &str,
-        token: &Value,
-        client_id: &str,
-    ) -> Result<()> {
-        let mut session = session_from_token(token, None).ok_or_else(|| {
-            UmspError::upstream(
-                "oauth_token",
-                format!("chatgpt token response for provider '{provider_id}' had no tokens"),
-            )
-        })?;
-        session.client_id = client_id.to_string();
-        session.token_url = crate::chatgpt_oauth::TOKEN_URL.to_string();
-        session.resource = crate::chatgpt_oauth::RESOURCE.to_string();
-        let path = session_path(&self.inner.dir, provider_id)?;
-        self.write(&path, &session)
-    }
-
     pub async fn login_chatgpt(&self, provider_id: &str, open_browser: bool) -> Result<()> {
         crate::chatgpt_oauth::login(self, provider_id, open_browser).await
     }
 }
 
-fn session_from_token(value: &Value, previous: Option<&Session>) -> Option<Session> {
+pub(super) fn session_from_token(value: &Value, previous: Option<&Session>) -> Option<Session> {
     let access_token = json_str(value, "access_token")?;
     if access_token.is_empty() {
         return None;
@@ -248,6 +229,7 @@ fn session_from_token(value: &Value, previous: Option<&Session>) -> Option<Sessi
         scope: json_str(value, "scope")
             .or_else(|| previous.map(|session| session.scope.clone()))
             .unwrap_or_default(),
+        subject: previous.and_then(|session| session.subject.clone()),
         client_id: previous
             .map(|session| session.client_id.clone())
             .unwrap_or_default(),

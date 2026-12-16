@@ -177,6 +177,8 @@ umsp provider add --vendor grok && umsp login grok
 umsp provider add --vendor chatgpt && umsp login chatgpt
 ```
 
+ChatGPT 登入結果以終端機為準。舊工作階段僅在終端機提示時執行 `umsp login chatgpt --bind-legacy`，並選擇原帳號。
+
 Grok 是 CLI 代理的訂閱整合，不是官方 API：它可能不經通知就壞掉，也可能違反 xAI 的服務條款，包括停用帳號。只在你願意承擔風險的帳號上使用。ChatGPT 走 Sign in with ChatGPT（在 `127.0.0.1` 上做 PKCE）。細節見 [docs/model-routing.md](docs/model-routing.md)。
 
 ## 文件

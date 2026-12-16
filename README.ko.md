@@ -194,6 +194,8 @@ umsp provider add --vendor grok && umsp login grok
 umsp provider add --vendor chatgpt && umsp login chatgpt
 ```
 
+ChatGPT 로그인 결과는 터미널에서 확인하세요. 이전 세션은 안내가 표시될 때만 원래 계정으로 `umsp login chatgpt --bind-legacy`를 실행하세요.
+
 Grok은 공식 API가 아니라 CLI 프록시 구독 통합입니다. 예고 없이 깨질 수 있고 xAI 서비스
 약관을 어길 수 있으며, 계정 정지를 포함합니다. 위험을 감수할 계정에서만 사용하세요. ChatGPT는
 Sign in with ChatGPT를 사용합니다(PKCE는

@@ -195,6 +195,8 @@ umsp provider add --vendor grok && umsp login grok
 umsp provider add --vendor chatgpt && umsp login chatgpt
 ```
 
+Check the terminal for the ChatGPT sign-in result. For older sessions, use `umsp login chatgpt --bind-legacy` only when prompted and only with the original account.
+
 Grok is a CLI-proxy subscription integration, not an official API: it can break without
 notice and may violate xAI's terms of service, including account suspension. Use it only
 with an account you are willing to risk. ChatGPT uses Sign in with ChatGPT (PKCE on

@@ -101,6 +101,21 @@ umsp provider add --vendor chatgpt
 umsp login chatgpt
 ```
 
+The browser only acknowledges the callback. Wait for the terminal to confirm that the
+session was saved. UMSP checks the RS256 signature against OpenAI's published keys,
+the issuer, expiry, nonce, issued client ID and plan scope. The issued client is the
+only trusted audience (string or nonempty array); `azp`, if present, must match it.
+Public keys are cached for one hour. A cache miss or signature failure triggers one
+fetch from the fixed issuer endpoint; expired keys are not used offline.
+
+Repeat `umsp login <id>` to reauthorize the same account. UMSP reuses the registration
+and `sessions/chatgpt-host-id`, then checks the verified subject before replacing
+credentials. Existing sessions still work and refresh. Older sessions have no verified
+subject: only when prompted, run `umsp login <id> --bind-legacy` and select the original
+account. This first binding cannot prove the previous identity. If unsure, or to use
+another account, add a second provider and log in with its new id instead. To deliberately
+replace a registration, `umsp logout <id>` removes the local session before a new login.
+
 - **Vendors are built in, custom endpoints are explicit**: `provider add --vendor ID` takes only an id from `umsp vendor list`; endpoint, protocols, and quirks come from `src/vendors.rs`, and an unknown vendor fails outright (exit code 2). Endpoints outside the catalogue are added with `provider add --base-url URL --protocols …`, which writes `vendor = "custom"` and keeps the instance's own endpoint, protocols, and optional quirks (`opendesign`, `deepseek`); custom providers are `auth = "api_key"` only, because the transport adapters stay vendor-bound. An entry with neither a catalogue vendor nor `custom` is a validation error (`provider_vendor_missing`), so a hand-written half-provider cannot slip through. Adding a catalogue vendor = one record in `src/vendors.rs`.
 - **A provider is an independent instance**: every `provider add --vendor X` allocates a unique id (`X`, `X-2`, `X-3`…). The same vendor / same key can be added multiple times; each entry has its own id, circuit state, and metric labels, and none overwrites another. Without `--api-key-env` it defaults to `<ID>_API_KEY`; `--id` is only a readability hint.
 - `provider list` also probes the local `/healthz` once and shows each provider's `circuit` / `failures` / `last_status`; when the gateway is not running it notes `gateway: not running`, the circuit column shows `-`, and the command itself does not fail.

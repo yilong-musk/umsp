@@ -6,6 +6,7 @@
 //! client against `auth.x.ai` (device code, then refresh). Inference uses the
 //! access token plus the CLI proxy headers.
 
+mod chatgpt;
 mod oauth;
 mod refresh;
 mod storage;
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use oauth::launch_browser;
 use refresh::CachedSession;
+pub(crate) use storage::{SessionFileLock, acquire_file_lock};
 pub use storage::{remove_session, session_path, session_ready, write_session};
 
 /// Public client id shipped with the Grok CLI. xAI rejects unregistered clients.
@@ -91,6 +93,9 @@ struct Session {
     /// OAuth resource indicator. Set for ChatGPT plan tokens.
     #[serde(default)]
     resource: String,
+    /// Verified ChatGPT identity. Absent on legacy and Grok sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
 }
 
 impl std::fmt::Debug for Session {
@@ -101,7 +106,7 @@ impl std::fmt::Debug for Session {
             .field("expires_at", &self.expires_at)
             .field("token_type", &self.token_type)
             .field("scope", &self.scope)
-            .field("client_id", &self.client_id)
+            .field("client_id", &"<redacted>")
             .finish()
     }
 }
