@@ -94,6 +94,13 @@ The Grok data plane speaks Responses only and adds the CLI proxy headers (`X-XAI
 
 ## ChatGPT subscription accounts
 
+For prompt cache affinity, the ChatGPT adapter uses the request's `prompt_cache_key`
+as `session-id` when neither `session-id` nor `session_id` is present. Only keys of
+1 to 64 visible ASCII characters without spaces are eligible. Use a stable opaque
+key per conversation. UMSP does not invent a shared key or change the request key.
+This is an upstream hint, not a guarantee of cache reuse. Use native Responses
+for this behavior: translation from Chat Completions does not preserve the body key.
+
 A ChatGPT provider also uses `auth = "oauth"`, but the grant is Sign in with ChatGPT (PKCE, loopback `127.0.0.1`, callback `/auth/callback`). It does not share a refresh token with a Grok session. The data plane is Responses on `https://api.openai.com/v1`: every request sets `store` to false and forces a stream, then the gateway returns the completed response as one JSON object. On a host without a browser, forward the printed callback port and open the URL elsewhere.
 
 ```bash
