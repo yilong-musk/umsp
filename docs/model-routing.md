@@ -94,12 +94,34 @@ The Grok data plane speaks Responses only and adds the CLI proxy headers (`X-XAI
 
 ## ChatGPT subscription accounts
 
+For prompt cache affinity, the ChatGPT adapter uses the request's `prompt_cache_key`
+as `session-id` when neither `session-id` nor `session_id` is present. Only keys of
+1 to 64 visible ASCII characters without spaces are eligible. Use a stable opaque
+key per conversation. UMSP does not invent a shared key or change the request key.
+This is an upstream hint, not a guarantee of cache reuse. Use native Responses
+for this behavior: translation from Chat Completions does not preserve the body key.
+
 A ChatGPT provider also uses `auth = "oauth"`, but the grant is Sign in with ChatGPT (PKCE, loopback `127.0.0.1`, callback `/auth/callback`). It does not share a refresh token with a Grok session. The data plane is Responses on `https://api.openai.com/v1`: every request sets `store` to false and forces a stream, then the gateway returns the completed response as one JSON object. On a host without a browser, forward the printed callback port and open the URL elsewhere.
 
 ```bash
 umsp provider add --vendor chatgpt
 umsp login chatgpt
 ```
+
+The browser only acknowledges the callback. Wait for the terminal to confirm that the
+session was saved. UMSP checks the RS256 signature against OpenAI's published keys,
+the issuer, expiry, nonce, issued client ID and plan scope. The issued client is the
+only trusted audience (string or nonempty array); `azp`, if present, must match it.
+Public keys are cached for one hour. A cache miss or signature failure triggers one
+fetch from the fixed issuer endpoint; expired keys are not used offline.
+
+Repeat `umsp login <id>` to reauthorize the same account. UMSP reuses the registration
+and `sessions/chatgpt-host-id`, then checks the verified subject before replacing
+credentials. Existing sessions still work and refresh. Older sessions have no verified
+subject: only when prompted, run `umsp login <id> --bind-legacy` and select the original
+account. This first binding cannot prove the previous identity. If unsure, or to use
+another account, add a second provider and log in with its new id instead. To deliberately
+replace a registration, `umsp logout <id>` removes the local session before a new login.
 
 - **Vendors are built in, custom endpoints are explicit**: `provider add --vendor ID` takes only an id from `umsp vendor list`; endpoint, protocols, and quirks come from `src/vendors.rs`, and an unknown vendor fails outright (exit code 2). Endpoints outside the catalogue are added with `provider add --base-url URL --protocols …`, which writes `vendor = "custom"` and keeps the instance's own endpoint, protocols, and optional quirks (`opendesign`, `deepseek`); custom providers are `auth = "api_key"` only, because the transport adapters stay vendor-bound. An entry with neither a catalogue vendor nor `custom` is a validation error (`provider_vendor_missing`), so a hand-written half-provider cannot slip through. Adding a catalogue vendor = one record in `src/vendors.rs`.
 - **A provider is an independent instance**: every `provider add --vendor X` allocates a unique id (`X`, `X-2`, `X-3`…). The same vendor / same key can be added multiple times; each entry has its own id, circuit state, and metric labels, and none overwrites another. Without `--api-key-env` it defaults to `<ID>_API_KEY`; `--id` is only a readability hint.

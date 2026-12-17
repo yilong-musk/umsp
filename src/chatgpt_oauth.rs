@@ -4,6 +4,8 @@
 //! Inference stays on `https://api.openai.com/v1/responses` with the access
 //! token. This module does not call ChatGPT's private `backend-api`.
 
+mod keys;
+
 use std::time::Duration;
 
 use base64::Engine;
@@ -93,17 +95,18 @@ pub fn parse_callback_target(request_line: &str) -> std::result::Result<Callback
     let mut state = None;
     let mut client_id = None;
     let mut error = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
+    let mut url = reqwest::Url::parse("http://127.0.0.1/").expect("static loopback URL");
+    url.set_query(Some(query));
+    for (key, value) in url.query_pairs() {
+        let slot = match key.as_ref() {
+            "code" => &mut code,
+            "state" => &mut state,
+            "client_id" => &mut client_id,
+            "error" => &mut error,
+            _ => continue,
         };
-        let value = decode(value);
-        match key {
-            "code" => code = Some(value),
-            "state" => state = Some(value),
-            "client_id" => client_id = Some(value),
-            "error" => error = Some(value),
-            _ => {}
+        if slot.replace(value.into_owned()).is_some() {
+            return Err("duplicate callback parameter".into());
         }
     }
     let state = state.ok_or_else(|| "callback is missing state".to_string())?;
@@ -115,37 +118,21 @@ pub fn parse_callback_target(request_line: &str) -> std::result::Result<Callback
     })
 }
 
-/// Checks the claims the Sign in with ChatGPT docs require before a plan token
-/// is stored. Signature verification against the issuer JWKS is not done here:
-/// the callback is accepted only on the loopback listener this process bound.
-pub fn plan_claims_ok(
-    id_token: &str,
+fn plan_claims_ok(
+    claims: &Value,
     nonce: &str,
     audience: &str,
-) -> std::result::Result<(), String> {
-    let mut parts = id_token.split('.');
-    let header = parts
-        .next()
-        .ok_or_else(|| "id token is not a jwt".to_string())?;
-    let payload = parts
-        .next()
-        .ok_or_else(|| "id token is not a jwt".to_string())?;
-    if parts.next().is_none() {
-        return Err("id token is not a jwt".into());
-    }
-    let header: Value = decode_json(header)?;
-    let alg = header.get("alg").and_then(Value::as_str).unwrap_or("");
-    if alg.eq_ignore_ascii_case("none") || alg.is_empty() {
-        return Err("id token algorithm is not allowed".into());
-    }
-    let claims: Value = decode_json(payload)?;
+) -> std::result::Result<String, String> {
     if claims.get("iss").and_then(Value::as_str) != Some(ISSUER) {
         return Err("id token issuer is not auth.openai.com".into());
     }
     // RFC 7519 allows aud to be a string or an array of strings.
     let aud_matches = match claims.get("aud") {
         Some(Value::String(aud)) => aud.as_str() == audience,
-        Some(Value::Array(items)) => items.iter().any(|item| item.as_str() == Some(audience)),
+        // The issued client is the only trusted audience for this registration.
+        Some(Value::Array(items)) => {
+            !items.is_empty() && items.iter().all(|item| item.as_str() == Some(audience))
+        }
         _ => false,
     };
     if !aud_matches {
@@ -153,6 +140,12 @@ pub fn plan_claims_ok(
             "id token audience does not match the issued client ({})",
             aud_shape(claims.get("aud"))
         ));
+    }
+    if claims
+        .get("azp")
+        .is_some_and(|party| party.as_str() != Some(audience))
+    {
+        return Err("id token authorized party does not match the issued client".into());
     }
     if claims.get("nonce").and_then(Value::as_str) != Some(nonce) {
         return Err("id token nonce does not match this login".into());
@@ -162,15 +155,9 @@ pub fn plan_claims_ok(
     if exp <= now {
         return Err("id token is expired".into());
     }
-    if claims
-        .get("sub")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .is_empty()
-    {
-        return Err("id token has no subject".into());
-    }
-    Ok(())
+    json_str(claims, "sub")
+        .filter(|sub| !sub.trim().is_empty())
+        .ok_or_else(|| "id token has no subject".into())
 }
 
 /// Shape-only diagnosis for rejection messages; never include claim values.
@@ -215,7 +202,34 @@ pub fn collapse_responses_stream(bytes: &[u8]) -> Option<Value> {
 }
 
 pub async fn login(store: &SessionStore, provider_id: &str, open_browser: bool) -> Result<()> {
-    let host_id = load_or_create_host_id(store.dir())?;
+    login_with_binding(store, provider_id, open_browser, false).await
+}
+
+fn issued_client<'a>(saved: Option<&'a str>, returned: Option<&'a str>) -> Result<&'a str> {
+    match (saved, returned) {
+        (Some(old), Some(new)) if old != new => Err(UmspError::upstream(
+            "oauth_client",
+            "ChatGPT callback changed the registered client",
+        )),
+        (Some(id), _) | (None, Some(id)) if !id.trim().is_empty() && id != REGISTRATION_CLIENT => {
+            Ok(id)
+        }
+        _ => Err(UmspError::upstream(
+            "oauth_client",
+            "ChatGPT registration returned no issued client id",
+        )),
+    }
+}
+
+pub(crate) async fn login_with_binding(
+    store: &SessionStore,
+    provider_id: &str,
+    open_browser: bool,
+    bind_legacy: bool,
+) -> Result<()> {
+    let registration = store.chatgpt_registration(provider_id, bind_legacy)?;
+    let saved = registration.as_ref().map(|r| r.client_id.as_str());
+    let host_id = load_or_create_host_id(store.dir(), saved.is_some()).await?;
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|err| UmspError::network(format!("chatgpt callback listen failed: {err}")))?;
@@ -233,7 +247,7 @@ pub async fn login(store: &SessionStore, provider_id: &str, open_browser: bool) 
         &state,
         &nonce,
         &pkce_challenge(&verifier),
-        None,
+        saved,
     );
     eprintln!("Sign in provider '{provider_id}' with the ChatGPT subscription.");
     eprintln!("Open: {url}");
@@ -243,25 +257,8 @@ pub async fn login(store: &SessionStore, provider_id: &str, open_browser: bool) 
         crate::sessions::launch_browser(&url);
     }
     let callback = accept_callback(&listener, &state).await?;
-    if let Some(error) = callback.error {
-        return Err(UmspError::upstream(
-            "oauth_denied",
-            format!("chatgpt login for provider '{provider_id}' was not approved: {error}"),
-        ));
-    }
-    let issued = callback.client_id.ok_or_else(|| {
-        UmspError::upstream(
-            "oauth_client",
-            format!("chatgpt registration for provider '{provider_id}' returned no client_id"),
-        )
-    })?;
-    if issued == REGISTRATION_CLIENT || issued.is_empty() {
-        return Err(UmspError::upstream(
-            "oauth_client",
-            format!("chatgpt registration for provider '{provider_id}' did not issue a client id"),
-        ));
-    }
-    let form = token_exchange_form(&issued, &callback.code, &verifier, &redirect_uri);
+    let issued = issued_client(saved, callback.client_id.as_deref())?;
+    let form = token_exchange_form(issued, &callback.code, &verifier, &redirect_uri);
     let token = store
         .post_form_public(TOKEN_URL, &form)
         .await
@@ -276,12 +273,14 @@ pub async fn login(store: &SessionStore, provider_id: &str, open_browser: bool) 
             format!("chatgpt token response for provider '{provider_id}' has no id_token"),
         )
     })?;
-    plan_claims_ok(&id_token, &nonce, &issued).map_err(|reason| {
-        UmspError::upstream(
-            "oauth_id_token",
-            format!("chatgpt id token for provider '{provider_id}' was rejected: {reason}"),
-        )
-    })?;
+    let subject = keys::verify(store.dir(), &id_token, &nonce, issued)
+        .await
+        .map_err(|reason| {
+            UmspError::upstream(
+                "oauth_id_token",
+                format!("chatgpt id token for provider '{provider_id}' was rejected: {reason}"),
+            )
+        })?;
     let scope = json_str(&token, "scope").unwrap_or_default();
     if !scope_allows_plan(&scope) {
         return Err(UmspError::upstream(
@@ -289,8 +288,9 @@ pub async fn login(store: &SessionStore, provider_id: &str, open_browser: bool) 
             format!("chatgpt login for provider '{provider_id}' did not grant {PLAN_SCOPE}"),
         ));
     }
-    store.save_chatgpt(provider_id, &token, &issued)?;
-    Ok(())
+    store
+        .save_chatgpt(provider_id, &token, issued, &subject, registration.as_ref())
+        .await
 }
 
 pub fn token_exchange_form(
@@ -309,32 +309,28 @@ pub fn token_exchange_form(
     ])
 }
 
-fn load_or_create_host_id(dir: &std::path::Path) -> Result<String> {
+async fn load_or_create_host_id(dir: &std::path::Path, returning: bool) -> Result<String> {
     let path = dir.join("chatgpt-host-id");
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let existing = existing.trim();
-        if existing.starts_with("urn:uuid:") {
-            return Ok(existing.to_string());
+    let _guard = crate::sessions::acquire_file_lock("chatgpt", &path)
+        .await
+        .map_err(|_| UmspError::other("IO", "cannot lock ChatGPT host id"))?;
+    match std::fs::read_to_string(&path) {
+        Ok(existing) if existing.trim().starts_with("urn:uuid:") => Ok(existing.trim().to_owned()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && !returning
+                && !SessionStore::has_chatgpt_registration(dir)? =>
+        {
+            let id = format!("urn:uuid:{}", uuid_v4());
+            crate::util::atomic_write(&path, id.as_bytes(), 0o600)
+                .map_err(|err| UmspError::other("IO", format!("cannot write host id: {err}")))?;
+            Ok(id)
         }
+        _ => Err(UmspError::other(
+            "IO",
+            "cannot reuse ChatGPT host id; restore chatgpt-host-id before signing in",
+        )),
     }
-    std::fs::create_dir_all(dir)
-        .map_err(|err| UmspError::other("IO", format!("cannot create {}: {err}", dir.display())))?;
-    let id = format!("urn:uuid:{}", uuid_v4());
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|err| UmspError::other("IO", format!("cannot write host id: {err}")))?;
-    use std::io::Write;
-    file.write_all(id.as_bytes())
-        .map_err(|err| UmspError::other("IO", format!("cannot write host id: {err}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(id)
 }
 
 fn uuid_v4() -> String {
@@ -374,43 +370,50 @@ async fn accept_callback(listener: &TcpListener, expected_state: &str) -> Result
         })?
         .map_err(|err| UmspError::network(format!("chatgpt callback accept failed: {err}")))?;
     let mut socket = accept.0;
-    let mut buf = vec![0u8; 8192];
-    let n = tokio::time::timeout(Duration::from_secs(10), socket.read(&mut buf))
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut line = Vec::new();
+    let mut reader = BufReader::new((&mut socket).take(8192));
+    tokio::time::timeout(Duration::from_secs(10), reader.read_until(b'\n', &mut line))
         .await
         .map_err(|_| UmspError::network("chatgpt callback read timed out".to_string()))?
         .map_err(|err| UmspError::network(format!("chatgpt callback read failed: {err}")))?;
-    let text = String::from_utf8_lossy(&buf[..n]);
-    let request_line = text.lines().next().unwrap_or("");
-    let callback = parse_callback_target(request_line)
-        .map_err(|reason| UmspError::upstream("oauth_callback", reason))?;
-    let page = if callback.state != expected_state {
-        "Login failed: state did not match. Close this tab and try again."
-    } else if callback.error.is_some() {
-        "Login was not approved. You can close this tab."
-    } else {
-        "UMSP signed in with ChatGPT. You can close this tab."
+    let request_line = std::str::from_utf8(&line)
+        .ok()
+        .filter(|s| s.starts_with("GET ") && s.ends_with('\n'))
+        .unwrap_or_default();
+    let result = match parse_callback_target(request_line) {
+        Err(_) => Err(UmspError::upstream(
+            "oauth_callback",
+            "Invalid ChatGPT callback.",
+        )),
+        Ok(cb) if cb.state != expected_state => Err(UmspError::upstream(
+            "oauth_state",
+            "Login failed: state did not match.",
+        )),
+        Ok(cb) if cb.error.is_some() => Err(UmspError::upstream(
+            "oauth_denied",
+            "Login was not approved.",
+        )),
+        Ok(cb) if cb.code.is_empty() => Err(UmspError::upstream(
+            "oauth_callback",
+            "Missing authorization code.",
+        )),
+        Ok(cb) => Ok(cb),
+    };
+    let (status, page) = match &result {
+        Ok(_) => (
+            "200 OK",
+            "Callback received. Check the terminal for the sign-in result.",
+        ),
+        Err(err) => ("400 Bad Request", err.message.as_str()),
     };
     let body = format!("<html><body><p>{page}</p></body></html>");
     let response = format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\ncache-control: no-store\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = socket.write_all(response.as_bytes()).await;
-    if callback.state != expected_state {
-        return Err(UmspError::upstream(
-            "oauth_state",
-            "chatgpt callback state did not match this login".to_string(),
-        ));
-    }
-    Ok(callback)
-}
-
-fn decode_json(segment: &str) -> std::result::Result<Value, String> {
-    let bytes = URL_SAFE_NO_PAD
-        .decode(segment)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(segment))
-        .map_err(|_| "id token segment is not base64url".to_string())?;
-    serde_json::from_slice(&bytes).map_err(|_| "id token segment is not json".to_string())
+    result
 }
 
 fn json_str(value: &Value, key: &str) -> Option<String> {
@@ -428,29 +431,6 @@ fn encode(value: &str) -> String {
         }
     }
     out
-}
-
-fn decode(value: &str) -> String {
-    let mut out = Vec::new();
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&value[i + 1..i + 3], 16)
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn form_encode(pairs: &[(&str, &str)]) -> String {
@@ -494,6 +474,70 @@ mod tests {
     }
 
     #[test]
+    fn callback_respects_the_selected_registration() {
+        for invalid in [None, Some(""), Some(REGISTRATION_CLIENT)] {
+            assert!(issued_client(None, invalid).is_err());
+        }
+        assert_eq!(issued_client(None, Some("issued")).unwrap(), "issued");
+        assert_eq!(issued_client(Some("issued"), None).unwrap(), "issued");
+        assert_eq!(
+            issued_client(Some("issued"), Some("issued")).unwrap(),
+            "issued"
+        );
+        assert!(issued_client(Some("issued"), Some("other")).is_err());
+        let url = authorize_url(
+            "redirect",
+            "host",
+            "state",
+            "nonce",
+            "challenge",
+            Some("issued"),
+        );
+        assert!(url.contains("client_id=issued&"));
+        assert!(!url.contains("agent_name_hint"));
+    }
+
+    #[tokio::test]
+    async fn simultaneous_logins_reuse_a_single_host_id() {
+        let dir = std::env::temp_dir().join(random_token());
+        assert!(load_or_create_host_id(&dir, true).await.is_err());
+        let (first, second) = tokio::join!(
+            load_or_create_host_id(&dir, false),
+            load_or_create_host_id(&dir, false)
+        );
+        let id = first.unwrap();
+        assert_eq!(id, second.unwrap());
+        assert_eq!(id, load_or_create_host_id(&dir, true).await.unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_provider_cannot_replace_a_missing_shared_host_id() {
+        let dir = std::env::temp_dir().join(random_token());
+        crate::sessions::write_session(&dir, "grok", "access", "refresh", "expired").unwrap();
+        std::fs::write(dir.join("chatgpt-jwks.cache"), "{}").unwrap();
+        std::fs::write(dir.join("work.json.lock"), "").unwrap();
+        load_or_create_host_id(&dir, false).await.unwrap();
+        let host = dir.join("chatgpt-host-id");
+        std::fs::remove_file(&host).unwrap();
+
+        let mut session = serde_json::json!({
+            "access_token": "access", "refresh_token": "refresh", "expires_at": "expired",
+            "client_id": "issued", "token_url": TOKEN_URL, "resource": RESOURCE
+        });
+        for legacy in [true, false] {
+            if !legacy {
+                session["subject"] = "account".into();
+            }
+            std::fs::write(dir.join("work.json"), session.to_string()).unwrap();
+            let err = load_or_create_host_id(&dir, false).await.unwrap_err();
+            assert!(err.to_string().contains("restore chatgpt-host-id"));
+            assert!(!host.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn callback_rejects_the_wrong_path_and_keeps_the_issued_client() {
         let callback = parse_callback_target(
             "GET /auth/callback?code=abc&state=state&client_id=oaiapp_1 HTTP/1.1",
@@ -505,26 +549,78 @@ mod tests {
     }
 
     #[test]
-    fn plan_claims_accept_a_matching_token_and_reject_none() {
-        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
-        let exp = crate::util::now_utc().as_second() + 600;
-        let payload = URL_SAFE_NO_PAD.encode(
-            format!(
-                r#"{{"iss":"{ISSUER}","aud":"oaiapp_1","nonce":"nonce","exp":{exp},"sub":"user"}}"#
-            )
-            .as_bytes(),
-        );
-        let token = format!("{header}.{payload}.sig");
-        assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_ok());
-        assert!(plan_claims_ok(&token, "other", "oaiapp_1").is_err());
-        let none = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
-        assert!(plan_claims_ok(&format!("{none}.{payload}.x"), "nonce", "oaiapp_1").is_err());
+    fn plan_claims_reject_another_authorized_party() {
+        let mut claims = plan_claims_with_aud(serde_json::json!("oaiapp_1"));
+        claims["azp"] = "other".into();
+        assert!(plan_claims_ok(&claims, "nonce", "oaiapp_1").is_err());
     }
 
-    fn plan_token(claims: Value) -> String {
-        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
-        let payload = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
-        format!("{header}.{payload}.sig")
+    async fn browser_callback(query: &str) -> (Result<Callback>, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let browser = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(format!("GET /auth/callback?{query} HTTP/1.1\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        tokio::join!(accept_callback(&listener, "state"), browser)
+    }
+
+    #[test]
+    fn callback_rejects_ambiguous_parameters() {
+        for query in [
+            "code=a&code=b&state=x",
+            "code=a&%63ode=b&state=x",
+            "state=x&state=y",
+            "client_id=a&client_id=b&state=x",
+        ] {
+            assert!(
+                parse_callback_target(&format!("GET /auth/callback?{query} HTTP/1.1")).is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_acknowledges_receipt_not_login_success() {
+        for query in [
+            "code=test&state=wrong",
+            "state=state&error=access_denied",
+            "state=state",
+            "code=test",
+        ] {
+            let (outcome, page) = browser_callback(query).await;
+            assert!(outcome.is_err());
+            assert!(page.starts_with("HTTP/1.1 400"));
+            assert!(!page.contains("Callback received"));
+        }
+        let (outcome, page) = browser_callback("code=test&state=state").await;
+        assert_eq!(outcome.unwrap().code, "test");
+        assert!(!page.contains("signed in"));
+        assert!(page.contains("terminal"));
+    }
+
+    #[test]
+    fn plan_claims_validate_identity_and_time() {
+        let original = plan_claims_with_aud(serde_json::json!("oaiapp_1"));
+        assert_eq!(
+            plan_claims_ok(&original, "nonce", "oaiapp_1").unwrap(),
+            "user"
+        );
+        for (field, invalid) in [
+            ("iss", "wrong".into()),
+            ("nonce", "other".into()),
+            ("exp", 0.into()),
+            ("sub", "".into()),
+        ] {
+            let mut claims = original.clone();
+            claims[field] = invalid;
+            assert!(plan_claims_ok(&claims, "nonce", "oaiapp_1").is_err());
+        }
     }
 
     fn plan_claims_with_aud(aud: Value) -> Value {
@@ -540,34 +636,43 @@ mod tests {
 
     #[test]
     fn plan_claims_accept_an_array_audience_containing_the_issued_client() {
-        let token = plan_token(plan_claims_with_aud(serde_json::json!(["oaiapp_1"])));
-        assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_ok());
-        let token = plan_token(plan_claims_with_aud(serde_json::json!([
-            "oaiapp_other",
-            "oaiapp_1"
-        ])));
-        assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_ok());
+        let claims = plan_claims_with_aud(serde_json::json!(["oaiapp_1"]));
+        assert!(plan_claims_ok(&claims, "nonce", "oaiapp_1").is_ok());
+        let claims = plan_claims_with_aud(serde_json::json!(["oaiapp_1", "oaiapp_1"]));
+        assert!(plan_claims_ok(&claims, "nonce", "oaiapp_1").is_ok());
     }
 
     #[test]
     fn plan_claims_reject_an_array_audience_without_the_issued_client() {
-        let token = plan_token(plan_claims_with_aud(serde_json::json!(["oaiapp_other"])));
-        let err = plan_claims_ok(&token, "nonce", "oaiapp_1").unwrap_err();
+        let claims = plan_claims_with_aud(serde_json::json!(["oaiapp_other"]));
+        let err = plan_claims_ok(&claims, "nonce", "oaiapp_1").unwrap_err();
         assert!(err.contains("aud is array(len=1)"));
         assert!(!err.contains("oaiapp_other"));
         assert!(!err.contains("oaiapp_1"));
-        let token = plan_token(plan_claims_with_aud(serde_json::json!([])));
-        assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_err());
-        let token = plan_token(plan_claims_with_aud(serde_json::json!([7, true])));
-        assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_err());
-        let token = plan_token(plan_claims_with_aud(serde_json::json!(["oaiapp_1"])));
-        assert!(plan_claims_ok(&token, "other", "oaiapp_1").is_err());
+        let claims = plan_claims_with_aud(serde_json::json!([]));
+        assert!(plan_claims_ok(&claims, "nonce", "oaiapp_1").is_err());
+        let claims = plan_claims_with_aud(serde_json::json!([7, true]));
+        assert!(plan_claims_ok(&claims, "nonce", "oaiapp_1").is_err());
+        let claims = plan_claims_with_aud(serde_json::json!(["oaiapp_1"]));
+        assert!(plan_claims_ok(&claims, "other", "oaiapp_1").is_err());
+    }
+
+    #[test]
+    fn plan_claims_reject_mixed_or_untrusted_audiences() {
+        for aud in [
+            serde_json::json!(["oaiapp_1", 7]),
+            serde_json::json!([null, "oaiapp_1"]),
+            serde_json::json!(["unknown", "oaiapp_1"]),
+        ] {
+            let claims = plan_claims_with_aud(aud);
+            assert!(plan_claims_ok(&claims, "nonce", "oaiapp_1").is_err());
+        }
     }
 
     #[test]
     fn plan_claims_reject_a_mismatched_string_audience() {
-        let token = plan_token(plan_claims_with_aud(serde_json::json!("oaiapp_other")));
-        let err = plan_claims_ok(&token, "nonce", "oaiapp_1").unwrap_err();
+        let claims = plan_claims_with_aud(serde_json::json!("oaiapp_other"));
+        let err = plan_claims_ok(&claims, "nonce", "oaiapp_1").unwrap_err();
         assert!(err.contains("aud is string"));
         assert!(!err.contains("oaiapp_other"));
         assert!(!err.contains("oaiapp_1"));
@@ -577,7 +682,7 @@ mod tests {
     fn plan_claims_reject_missing_or_malformed_audience() {
         let mut claims = plan_claims_with_aud(serde_json::json!("oaiapp_1"));
         claims.as_object_mut().unwrap().remove("aud");
-        let err = plan_claims_ok(&plan_token(claims), "nonce", "oaiapp_1").unwrap_err();
+        let err = plan_claims_ok(&claims, "nonce", "oaiapp_1").unwrap_err();
         assert!(err.contains("aud is missing"));
         for aud in [
             serde_json::json!(null),
@@ -585,8 +690,8 @@ mod tests {
             serde_json::json!(true),
             serde_json::json!({"client": "oaiapp_1"}),
         ] {
-            let token = plan_token(plan_claims_with_aud(aud));
-            assert!(plan_claims_ok(&token, "nonce", "oaiapp_1").is_err());
+            let claims = plan_claims_with_aud(aud);
+            assert!(plan_claims_ok(&claims, "nonce", "oaiapp_1").is_err());
         }
     }
 

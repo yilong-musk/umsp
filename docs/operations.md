@@ -98,6 +98,9 @@ upstream_request_id, client_disconnected, fallbacks, quirks
 ```
 
 - No prompt/body is recorded by default.
+- Responses `input_tokens_details.cached_tokens` and `cache_write_tokens` populate
+  `cached_tokens` and `cache_creation_tokens` respectively. Both are already part
+  of `prompt_tokens`. Missing details count as zero, not proof of a cache miss.
 - `client_ip` is the effective source IP resolved at auth time (proxy-aware);
   it is attribution only and never restricts a request. Absent on pre-routing
   error rows.

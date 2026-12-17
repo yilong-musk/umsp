@@ -302,6 +302,139 @@ fn grok_accounts_are_independent_of_each_other_and_of_api_keys() {
     assert!(err.contains("grok-2"), "{err}");
 }
 
+#[cfg(unix)]
+fn hold_session_lock(sb: &Sandbox, name: &str) -> std::fs::File {
+    use std::os::fd::AsRawFd;
+
+    let sessions = sb.dir.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let lock = std::fs::File::create(sessions.join(name)).unwrap();
+    // SAFETY: the file stays open for the simulated login or refresh.
+    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0);
+    lock
+}
+
+#[cfg(unix)]
+#[test]
+fn oauth_provider_login_locks_before_reading_config() {
+    let sb = Sandbox::new("login-config");
+    let lock = hold_session_lock(&sb, "chatgpt.login.lock");
+    std::fs::remove_file(&sb.config).unwrap();
+    let login = ["login", "chatgpt", "--no-browser"];
+    let out = sb.run(&login, None);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("[SESSION]"),
+        "{out:?}"
+    );
+    drop(lock);
+    let _refresh = hold_session_lock(&sb, "chatgpt.json.lock");
+    let out = sb.run(&login, None);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("[CONFIG_INVALID]"),
+        "{out:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn oauth_provider_first_login_blocks_removal() {
+    let sb = Sandbox::new("login-remove");
+    let add = ["--no-reload", "provider", "add", "--vendor", "chatgpt"];
+    let remove = ["--no-reload", "provider", "remove", "chatgpt"];
+    sb.ok(&add, None);
+    let before = sb.read_config();
+    let lock = hold_session_lock(&sb, "chatgpt.login.lock");
+    let out = sb.run(&remove, None);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(sb.read_config(), before);
+    drop(lock);
+    sb.ok(&remove, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn oauth_provider_add_respects_login_lock_for_selected_id() {
+    let sb = Sandbox::new("login-add");
+    let add = [
+        "--no-reload",
+        "provider",
+        "add",
+        "--vendor=grok",
+        "--id=work",
+    ];
+    let before = sb.read_config();
+    let lock = hold_session_lock(&sb, "work.login.lock");
+    let out = sb.run(&add, None);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(sb.read_config(), before);
+    drop(lock);
+    sb.ok(&add, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn oauth_provider_remove_retries_without_changes_during_refresh() {
+    let sb = Sandbox::new("oauth-remove");
+    let add = ["--no-reload", "provider", "add", "--vendor", "chatgpt"];
+    let remove = ["--no-reload", "provider", "remove", "chatgpt"];
+    sb.ok(&add, None);
+    let before = sb.read_config();
+    let sessions = sb.dir.join("sessions");
+    umsp::sessions::write_session(&sessions, "chatgpt", "a", "r", "2099-01-01T00:00:00Z").unwrap();
+    let path = sessions.join("chatgpt.json");
+    let original = std::fs::read(&path).unwrap();
+    let lock = hold_session_lock(&sb, "chatgpt.json.lock");
+
+    let out = sb.run(&remove, None);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(sb.read_config(), before);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    drop(lock);
+    sb.ok(&remove, None);
+    assert!(!path.exists());
+    assert!(sb.ok(&add, None).contains("umsp login chatgpt`"));
+}
+
+#[test]
+fn oauth_provider_remove_skips_invalid_session_paths() {
+    let sb = Sandbox::new("oauth-config-only");
+    sb.ok(
+        &["--no-reload", "provider", "add", "--vendor", "grok"],
+        None,
+    );
+    let id = "work..account";
+    let cfg = sb
+        .read_config()
+        .replace("\nid = \"grok\"", &format!("\nid = \"{id}\""));
+    std::fs::write(&sb.config, cfg).unwrap();
+    let cfg = umsp::config::Config::load_checked(&sb.config).unwrap();
+    assert!(cfg.provider(id).unwrap().uses_oauth());
+    let sessions = sb.dir.join("sessions");
+    assert!(umsp::sessions::session_path(&sessions, id).is_err());
+    let file = sessions.join("work..account.json");
+    std::fs::write(&file, "untouched").unwrap();
+    sb.ok(&["--no-reload", "provider", "remove", id], None);
+    assert!(!sb.read_config().contains(id));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "untouched");
+}
+
+#[test]
+fn oauth_provider_add_refuses_an_orphaned_session_for_the_selected_id() {
+    let sb = Sandbox::new("oauth-orphan");
+    let add = ["--no-reload", "provider", "add", "--vendor", "grok"];
+    sb.ok(&add, None);
+    let before = sb.read_config();
+    let sessions = sb.dir.join("sessions");
+    umsp::sessions::write_session(&sessions, "grok-2", "a", "r", "2099-01-01T00:00:00Z").unwrap();
+
+    let out = sb.run(&add, None);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(sb.read_config(), before);
+    assert!(umsp::sessions::session_ready(&sessions, "grok-2"));
+}
+
 #[test]
 fn provider_add_needs_a_known_vendor() {
     let sb = Sandbox::new("unknown-vendor");

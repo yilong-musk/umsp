@@ -220,6 +220,30 @@ impl ProviderAdapter for GrokAdapter {
 }
 
 impl ProviderAdapter for ChatGptAdapter {
+    fn inference_headers(
+        &self,
+        _provider: &Provider,
+        _env: &EnvFile,
+        body: &Value,
+        client_headers: &HeaderMap,
+    ) -> std::result::Result<Vec<(HeaderName, HeaderValue)>, String> {
+        // Plan requests can lose prompt affinity when only the body key is sent.
+        if client_headers.contains_key("session-id") || client_headers.contains_key("session_id") {
+            return Ok(Vec::new());
+        }
+        let Some(key) = body.get("prompt_cache_key").and_then(Value::as_str) else {
+            return Ok(Vec::new());
+        };
+        if !(1..=64).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Ok(Vec::new());
+        }
+        let Ok(mut value) = HeaderValue::from_str(key) else {
+            return Ok(Vec::new());
+        };
+        value.set_sensitive(true);
+        Ok(vec![(HeaderName::from_static("session-id"), value)])
+    }
+
     fn auth_flow(&self) -> AuthFlow {
         AuthFlow::ChatGptOAuth
     }
@@ -411,6 +435,68 @@ mod tests {
                 .any(|(k, v)| k == "x-grok-model-override" && v == "grok-3")
         );
         assert!(headers.iter().any(|(k, _)| k == "x-xai-token-auth"));
+    }
+
+    #[test]
+    fn chatgpt_cache_session_follows_the_supplied_key() {
+        let p = provider(Some("chatgpt"), None);
+        for key in ["pck_a", "other:client-2.1", "pck_a"] {
+            let body = json!({"prompt_cache_key": key});
+            let headers = for_provider(&p)
+                .inference_headers(&p, &EnvFile::default(), &body, &HeaderMap::new())
+                .unwrap();
+            assert_eq!(headers.len(), 1);
+            assert_eq!(headers[0].0, "session-id");
+            assert_eq!(headers[0].1, key);
+        }
+    }
+
+    #[test]
+    fn chatgpt_cache_session_respects_explicit_headers_and_provider_scope() {
+        let env = EnvFile::default();
+        let body = json!({"prompt_cache_key": "pck_a"});
+        let p = provider(Some("chatgpt"), None);
+        for name in ["Session-Id", "session_id"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_static("client"));
+            assert!(
+                for_provider(&p)
+                    .inference_headers(&p, &env, &body, &headers)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let openai = provider(Some("openai"), None);
+        assert!(
+            for_provider(&openai)
+                .inference_headers(&openai, &env, &body, &HeaderMap::new())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn chatgpt_cache_session_skips_unusable_keys() {
+        let p = provider(Some("chatgpt"), None);
+        let headers = |body: Value| {
+            for_provider(&p)
+                .inference_headers(&p, &EnvFile::default(), &body, &HeaderMap::new())
+                .unwrap()
+        };
+        assert!(headers(json!({})).is_empty());
+        for key in [
+            json!(null),
+            json!(123),
+            json!(""),
+            json!(" a"),
+            json!("a\tb"),
+            json!("a\r\nb"),
+            json!("\u{e9}"),
+            json!("a".repeat(65)),
+        ] {
+            assert!(headers(json!({"prompt_cache_key":key})).is_empty());
+        }
+        assert_eq!(headers(json!({"prompt_cache_key":"a".repeat(64)})).len(), 1);
     }
 
     #[test]

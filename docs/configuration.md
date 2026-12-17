@@ -7,6 +7,11 @@ This is the full reference for `config.toml` and the command-line interface. For
 Every subcommand supports `--json` (one line of valid JSON on stdout); `--config PATH` overrides the
 config path globally.
 
+`login`, `provider add` and `provider remove` use per-provider locks in the `sessions/`
+directory next to the configuration file. This directory must be writable even for
+API-key provider edits. If a login or refresh is in progress, retry a blocked edit
+after it finishes. Do not delete lock files to bypass a busy session.
+
 | Command | Description |
 |---|---|
 | `umsp serve [--listen ADDR]` | Start the data plane; prints the ready line to stdout and flushes it; logs go to stderr |
@@ -16,7 +21,7 @@ config path globally.
 | `umsp doctor [--online] [--json]` | More detailed diagnostics; `--online` actually probes upstreams |
 | `umsp vendor list` | List built-in vendors (id, endpoint, protocols, quirks, auth, billing class, number of configured instances) |
 | `umsp provider list\|add\|remove\|test` | Manage upstream providers; `add --vendor ID` takes the vendor id + key (endpoint/protocol come from the built-in catalog), `add --base-url URL --protocols …` adds an endpoint outside the catalog (`vendor = "custom"`), and every add gets a unique id; `list` merges circuit-breaker/recent status from `/healthz` |
-| `umsp login <provider>` | Device-code sign-in for one Grok subscription provider. Each id has its own session file |
+| `umsp login <provider>` | Sign in to ChatGPT (browser) or Grok (device code). Each id has its own session file |
 | `umsp logout <provider>` | Delete that provider's session file |
 | `umsp env list\|set\|unset` | Manage upstream keys in the env file (masked display only; `set` hides input on a TTY) |
 | `umsp model list [--aliases]\|add\|remove` | Manage the local model registry (logical id + aliases) |
@@ -70,6 +75,10 @@ umsp model add --id grok-4.7 --backend grok:grok-4.7 --backend grok-2:grok-4.7
 # 127.0.0.1 callback port and open the URL on a machine that has a browser.
 umsp provider add --vendor chatgpt
 umsp login chatgpt
+# The callback page confirms receipt only. Check the terminal for success.
+# Existing sessions keep working. Only if prompted, select the original account:
+# umsp login chatgpt --bind-legacy
+# For a different account, add another ChatGPT provider and log in with its id.
 
 # Experimental / account risk: Grok support uses a public CLI OAuth client and the
 # `cli-chat-proxy` subscription endpoint. It is not an official xAI API integration: it can

@@ -102,7 +102,10 @@ impl Usage {
             output_tokens: output,
             cached_tokens: cached,
             reasoning_tokens: reasoning,
-            cache_creation_tokens: 0,
+            cache_creation_tokens: usage
+                .pointer("/input_tokens_details/cache_write_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             total_tokens: total,
         })
     }
@@ -674,6 +677,21 @@ mod tests {
         let event =
             json!({"type": "response.completed", "response": {"id": "resp_1", "usage": usage}});
         assert_eq!(Usage::from_responses(&event), Some(from_body));
+    }
+
+    #[test]
+    fn responses_cache_writes_are_part_of_input() {
+        let usage = json!({
+            "input_tokens": 100, "output_tokens": 7,
+            "input_tokens_details": {"cached_tokens": 30, "cache_write_tokens": 50}
+        });
+        let parsed = Usage::from_responses(&json!({"usage": usage})).unwrap();
+        assert_eq!(parsed.cache_creation_tokens, 50);
+        assert_eq!(parsed.cached_tokens, 30);
+        assert_eq!(parsed.input_tokens, 100);
+        assert_eq!(parsed.total_tokens, 107);
+        let event = json!({"type":"response.completed", "response":{"usage":usage}});
+        assert_eq!(Usage::from_responses(&event), Some(parsed));
     }
 
     #[test]

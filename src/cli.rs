@@ -110,7 +110,7 @@ pub enum Command {
     Probe(ProbeArgs),
     /// One Chat Completions call through the configured upstream
     Call(CallArgs),
-    /// Sign one Grok subscription provider in (device code). Each provider id is its own account.
+    /// Sign in to ChatGPT (browser) or Grok (device code). Each provider has its own session.
     Login(LoginArgs),
     /// Delete one provider's stored subscription session
     Logout(LogoutArgs),
@@ -132,9 +132,12 @@ pub enum Command {
 pub struct LoginArgs {
     /// Provider id of an oauth instance (`umsp provider list`)
     pub provider: String,
-    /// Do not try to open a browser; print the URL and code only
+    /// Print sign-in instructions without opening a browser
     #[arg(long)]
     pub no_browser: bool,
+    /// Bind a legacy ChatGPT session to the original account selected in the browser
+    #[arg(long)]
+    pub bind_legacy: bool,
 }
 
 #[derive(Debug, clap::Args)]
